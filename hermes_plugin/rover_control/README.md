@@ -1,0 +1,258 @@
+# rover_control Hermes plugin
+
+## Deploying (on the Pi, where Hermes and PL3.7.py actually run)
+
+1. Copy this whole folder to `~/.hermes/plugins/rover_control/`.
+2. Set `ROVER_PROJECT_DIR` to wherever this project (`PL/`) lives on the Pi,
+   e.g. `export ROVER_PROJECT_DIR=/home/pi/PL` - `tools.py` adds it to
+   `sys.path` to import `ARrobots`, `ar4_v8_client`, and read
+   `ar4_v8_defaults.json` from there. This must be set in whatever actually
+   starts the Hermes PROCESS, not just your interactive shell:
+   - If Hermes is started from a login shell (`hermes serve` typed by
+     hand), adding the `export` line to `~/.bashrc` (or `~/.profile`) and
+     opening a fresh shell is enough.
+   - If Hermes runs as a systemd service, `~/.bashrc` is NOT read -
+     add `Environment=ROVER_PROJECT_DIR=/home/pi/PL` under `[Service]` in
+     its unit file instead, then `sudo systemctl restart <hermes-service>`.
+   - Either way, a variable exported AFTER Hermes already started won't
+     reach it - restart Hermes once the variable is actually in place,
+     and re-run `hermes plugins doctor rover_control` to confirm the
+     import error is gone.
+3. `hermes plugins enable rover_control`
+4. Make sure `PL3.7.py` is already running before any `platform_*` tool is
+   called - its control bridge (`start_control_listener()`) is an HTTP
+   server those tools POST to at `http://127.0.0.1:8765/command` (JSON body
+   `{"cmd": ..., ...}`, same shape as before - only the transport changed).
+   `GET /health` is there too, for a quick liveness check (`curl
+   127.0.0.1:8765/health`) without dispatching a real command. If the
+   server isn't running, every `platform_*` tool returns
+   `{"error": "platform bridge unreachable: ..."}` rather than hanging.
+   The HTTP server runs on its own daemon thread inside `PL3.7.py`,
+   independent of the Tkinter mainloop/motor control loop - one process
+   still owns the RealSense, GPS, and base Arduino connections; the HTTP
+   layer is just how outside callers reach it.
+5. `arm_*`/gripper_* tools don't depend on PL3.7.py running, but they DO
+   need nothing else to be holding those ports at the time (don't run
+   `ar4_v8_bringup.py` or another AR4 script while Hermes is running).
+   Unlike platform_*, these tools share ONE persistent Teensy connection
+   and ONE persistent Nano connection for this plugin process's whole
+   life (connected lazily on first use, never disconnected per call) -
+   see tools.py's header comment for why a connect-per-call design was
+   tried first and found unsafe (it let `robot_stop`/`arm_stop` open a
+   second, uncoordinated connection to the same port while a move was
+   still in flight on the first one). This also means an `arm_stop` or
+   `robot_stop` call can genuinely interrupt an in-flight
+   `arm_move_joints`/`arm_move_cartesian` call, since both now operate
+   on the same object.
+6. `arm_get_ext_axes`/`arm_move_ext_axes` control J7/J8/J9 - a
+   dig/slide carriage mechanism, separate from the 6-DOF arm's J1-J6 -
+   previously only reachable via the standalone `ar4_home_789_run.py`
+   script (still true for the dig sequence/seedling program, but NOT
+   for homing anymore - see point 7 below). Units are
+   firmware "position" values: 0 = homed at the limit switch, the
+   configured `axisLimPos` (from `config_ext_axis`) = fully extended -
+   not raw motor steps or mm. `arm_move_ext_axes` lets any of
+   `j7`/`j8`/`j9` be omitted, holding that axis at its current reading
+   instead of moving it (so moving J9 alone doesn't also re-home J7/J8).
+   Loosely bounds-checked against this robot's saved `config_ext_axis`
+   length values in `ar4_v8_defaults.json` - that same file flags
+   `J9length` as not yet independently bench-confirmed, so treat a
+   rejection near that boundary as "check the real rail length," not
+   necessarily "the agent asked for something impossible."
+
+   **Fixed while adding this**: upstream `ARRobot.move_joint_angles()`
+   always sent `j7`/`j8`/`j9` as hardcoded `0` in every `move_joints`
+   call (the firmware's `j` field is 9 absolute targets at once, not
+   6 + "leave the rest alone"). That was harmless only because nothing
+   previously moved the external axes off zero - once `arm_move_ext_axes`
+   exists, every subsequent `arm_move_joints` call would otherwise
+   silently snap J7/J8/J9 back to 0 mid-task. `ar4_v8_client.py` now
+   overrides `move_joint_angles()` to read and echo back the live
+   ext-axis position instead, so a plain 6-DOF move leaves J7/J8/J9
+   wherever they actually are.
+7. `arm_home` runs the full homing/calibration sequence over the v8.1
+   JSON `calibrate` command (`AR4RobotV8.home_robot()`) instead of
+   `ar4_home_789_run.py`'s old "LL" serial commands - the first part of
+   that script to actually move to the shared `ARRobot`/`AR4RobotV8`
+   client. Runs each axis group as its own `calibrate()` call, in the
+   one fixed order `ar4_v8_defaults.json`'s
+   `_calibration_call_order_DO_NOT_COMBINE` documents as required: J9
+   alone, then J7+J8 together, then J2 alone (**must** run before J1 -
+   homing J1 and J2 together risks a real collision on this robot),
+   then J1+J3+J4+J5+J6 together with this robot's real `J1calOff=12.0`.
+   Deliberately does NOT expose raw `calibrate(stage1=..., offsets=...)`
+   to the agent - that would let an unsafe grouping/order be requested
+   by mistake, which is exactly what the fixed sequence exists to
+   prevent. Stops after the first stage that errors or times out rather
+   than continuing past a faulted stage; set `include_ext_axes=false`
+   to home only the 6-DOF arm and skip J9/J7/J8.
+8. `arm_home_ordered` - **"ordered homing"** - homes one or more
+   SPECIFIC joints independently (`AR4RobotV8.home_joints_ordered()`)
+   instead of the full sequence - e.g. just rehome J3 if its position
+   looks wrong, without touching the rest. Each requested joint runs
+   as its own separate `calibrate()` call (never combined with another
+   axis in the same call), always in the fixed relative order
+   `9,7,8,2,1,3,4,5,6` regardless of what order they're passed in - so
+   J2 is always homed before J1 if both are requested, same safety
+   requirement as `arm_home`, just enforced by never combining them
+   instead of by a specific batching. Prefer `arm_home` for a full
+   homing pass (fewer round trips, uses the documented-safe groupings);
+   use this one for a partial/arbitrary rehome where that J1/J2 ordering
+   still matters (i.e. the robot is set up as a digger).
+9. `arm_home_joints` homes a single joint, or any number together, in
+   ONE combined `calibrate()` call (`AR4RobotV8.home_joints()`) -
+   exactly the set given, no forced order, no splitting.
+   **Deliberately skips the J1/J2 safety ordering `arm_home_ordered`
+   enforces** - only use this when the robot is NOT currently set up
+   as a digger (no dig/slide carriage attached), i.e. when that
+   specific collision geometry doesn't apply. This exists for
+   non-digger configurations where arm_home_ordered's one-axis-at-a-time
+   approach is unnecessary overhead; if there's any doubt about the
+   current setup, use `arm_home_ordered` or `arm_home` instead.
+
+## Deliberately NOT included as tools (see plugin.yaml's trailing comment)
+
+- Dig sequence / seedling program - still on the old
+  `ar4_home_789_run.py` client, not migrated to `ARRobot`/`AR4RobotV8` yet.
+  (Homing itself has been migrated - see `arm_home` above.)
+- `calibrate`/`update_params`/`config_ext_axis`/`zero_j7-9` - setup-only,
+  bench-test territory (`ar4_v8_bringup.py`), never LLM-callable. (Normal
+  J7/J8/J9 motion IS callable - see `arm_get_ext_axes`/`arm_move_ext_axes`
+  above - just not re-configuring the axis length/rotation/steps or
+  re-zeroing it.)
+- Raw continuous drive/third-motor - the bridge caps every pulse at 2s
+  regardless of what's requested; there's no "drive forever" tool.
+
+## Vision (platform_capture_image / platform_get_depth / platform_describe_image)
+
+1. Call `platform_capture_image` - saves a color JPEG and a colorized
+   depth-visualization PNG under `PL/captures/` on the Pi, returns a
+   `capture_id` along with both paths.
+2. For object recognition/description, call `platform_describe_image`
+   with `color_image_path` (or call it with no `image_path` at all -
+   it captures its own fresh image first, so it doesn't require step 1
+   to have happened). This sends the image to Moondream, a
+   vision-language model running via Ollama on a SEPARATE machine on the
+   network (a laptop, not the Pi - see `OLLAMA_URL`/`OLLAMA_MODEL` env
+   vars in `tools.py`), and returns a natural-language description.
+   Deliberately reads the already-saved file (raw bytes -> base64) rather
+   than opening its own RealSense connection the way a standalone capture
+   script would - a second, independent `pipeline.start()` while
+   `PL3.7.py`'s is already running would race it, the same class of
+   problem the Teensy connect-per-call bug was (see tools.py's header
+   comment) - and it never touches PIL/Pillow either, so it's unaffected
+   by dependency issues in any other vision plugin.
+3. For a pixel Moondream (or any other description) calls out, call
+   `platform_get_depth(capture_id, x, y)` - **always pass the same
+   capture_id**, not an assumption that it was the latest capture - to
+   get the real-world distance at that pixel, read from that exact
+   capture's depth frame.
+
+### Why `capture_id`, not "the last capture"
+
+An earlier version of this just kept one "most recent capture" slot, so
+a second `platform_capture_image` call (from this tool or anything else
+sharing `PL3.7.py`'s bridge) would silently invalidate an in-flight depth
+lookup for the first one. `PL3.7.py`'s bridge now keeps a small cache of
+recent captures keyed by `capture_id` (`_captures` dict), so multiple
+captures can be outstanding at once without clobbering each other.
+
+### Cleanup
+
+Each cached capture (in-memory depth frame + its two files on disk) is
+evicted together - one policy, not two separate ones to keep in sync:
+- age: older than `CAPTURE_TTL_S` (300s / 5 min)
+- count: oldest beyond `MAX_CAPTURES` (10), regardless of age
+
+Eviction runs lazily at the start of every `capture_image` call (no
+separate cleanup thread/timer). A `capture_id` outside that window comes
+back from `platform_get_depth` as "unknown or expired" - the agent's cue
+to capture again, not an error to retry blindly.
+
+## Mission tracking
+
+Two levels, kept deliberately distinct:
+
+- **Mission-level lifecycle** (`mission_create`, `mission_start`,
+  `mission_pause`, `mission_resume`, `mission_cancel`,
+  `mission_get_progress`): `not_started -> running -> paused -> running
+  -> cancelled/completed`. `mission_pause`/`mission_cancel` also stop the
+  platform for real - not just a status flag - since there's no point
+  calling either while the robot keeps driving. `mission_create` lets the
+  agent define a mission from an explicit task list instead of the
+  `mission.json` file on disk (doesn't touch that file); `mission_reset`
+  reloads `mission.json` fresh instead. Task-level calls
+  (`mission_start_current_task`/`mission_complete_task`) are rejected
+  while the mission isn't `running`.
+- **Task-level status** (`mission_start_current_task`,
+  `mission_complete_task`): `pending -> in_progress ->
+  done/failed/skipped` for whichever task is current. Completing the
+  last task automatically marks the mission itself `completed`.
+
+Both persist together to `PL/mission_state.json` so progress survives a
+restart. Deliberately simpler than - and separate from - `gnss_rtk.py`'s
+old `waypoint_index`/`save_progress()`:
+
+- That old mechanism only ever advanced inside `autonomous_loop()`'s
+  GPS-fix branch (dead today - GPS is stubbed, see
+  `_GNSSDisabled`/`platform_get_gps`) and only tracked a single integer,
+  not per-task status.
+- This one is advanced EXPLICITLY by a tool call
+  (`mission_start_current_task` / `mission_complete_task`), not
+  auto-detected by distance-to-waypoint - works the same whether or not
+  GPS is live, and the agent decides when a step is actually finished
+  rather than the system guessing from position. When GPS comes back,
+  this doesn't need to change; a `"goto"` task's completion would just
+  also be callable from `autonomous_loop()` reaching the waypoint, same
+  as any other completion.
+- `mission_complete_task` writes a `robot_log_event` record automatically
+  (`task: "mission:<task_id>"`) - one call covers both, not two.
+- `mission_reset` reloads `mission.json` fresh and resets every task back
+  to pending - for starting the same mission over, not resuming one.
+  A saved `mission_state.json` is only trusted on startup if its
+  `tasks`/`tasks_spec` lengths still agree with each other (a
+  self-consistency check, not a re-check against the live `mission.json`
+  file - a `mission_create`'d mission is expected to differ from it).
+
+## History (robot_log_event)
+
+Separate from the capture cache above on purpose - `_captures` is a
+short-lived working cache (evicted after 5 min / beyond 10 entries),
+this is a permanent, append-only record of significant moments, meant to
+accumulate indefinitely:
+
+- Each call appends one line to `PL/history/events.jsonl` (JSON Lines -
+  one record per line, safe to append across restarts, easy to load
+  later as a dataset for agent development or to review a run).
+- Pass a `capture_id` from a still-live `platform_capture_image` call to
+  copy that evidence into `PL/history/` permanently (`evt_<id>_color.jpg`
+  / `evt_<id>_depth.png`) - separate copies from the ones in
+  `PL/captures/`, so `_evict_old_captures()` deleting the originals later
+  never touches the archived copies.
+- An expired/unknown `capture_id` still logs the event (task/outcome/
+  notes are never lost), just without images - `images_available: false`
+  in the record says so.
+- Nothing in `PL/history/` is ever auto-deleted. Unlike `PL/captures/`,
+  this WILL grow unbounded by design - it's meant to be reviewed/rotated
+  by a human, not cleaned up automatically, since the whole point is not
+  to lose it.
+
+## Stubbed tools (hardcoded data, not live)
+
+- `platform_get_gps` - the real RTK unit is damaged/disconnected right now.
+  Returns a fixed placeholder dict (`"mock": true`) instead of calling the
+  bridge at all. `tools.py`'s `platform_get_gps()` has the exact 3-step
+  swap-to-live-data instructions in a comment once the hardware is back -
+  do that instead of writing a new tool when the time comes, so Hermes's
+  existing tool-call history/behavior around it carries over unchanged.
+
+## Known gaps carried over from where this was built
+
+- `platform_get_status` doesn't include obstacle distances - they're local
+  to `autonomous_loop()` in `PL3.7.py`, not published anywhere the bridge
+  can read them yet.
+- `NANO_PORT` in `tools.py` is still the same unconfirmed placeholder
+  (`/dev/ttyUSB1`) noted in `planting_sequence.py`.
+- `arm_move_cartesian`'s reach check is a loose ~900mm straight-line sanity
+  bound, not real reachability - the firmware's own kinematic-error
+  reporting is the actual check.

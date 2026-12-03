@@ -1,0 +1,279 @@
+# ar4_v8_client.py
+# Thin subclass of the official ARrobots.ARrobot.ARRobot client, adding the
+# handful of commands the AR4 v8.1 Teensy firmware supports that this
+# version of the vendored client doesn't wrap yet:
+#   - config_ext_axis  (teensy81.ino:5914-5951) - JSON equivalent of the old
+#     "CE" command, configures J7/J8/J9 length/rotation/steps.
+#   - zero_j7 / zero_j8 / zero_j9 (teensy81.ino:5955-5972) - JSON equivalent
+#     of the old "Z7"/"Z8"/"Z9" commands.
+#   - get_ext_axes / move_ext_axes - read/move J7/J8/J9 (e.g. a dig/slide
+#     carriage), reusing the existing move_joints "j" field's 9-axis
+#     layout instead of a separate command.
+#   - home_robot - the safe, fixed-order homing sequence (J9, then J7+J8,
+#     then J2, then J1+J3+J4+J5+J6), built on the inherited calibrate()
+#     method instead of ar4_home_789_run.py's old "LL" serial commands.
+#   - home_joints_ordered - "ordered homing": home an arbitrary subset of
+#     joints independently, one axis per calibrate() call, always in a
+#     fixed safe relative order (J2 before J1).
+#   - home_joints - home a single joint or any number together in ONE
+#     combined calibrate() call, exactly as given, with NO ordering/
+#     splitting guard - for use only when the robot isn't configured as
+#     a digger (see its own docstring for why that matters).
+#
+# Also OVERRIDES move_joint_angles(): upstream always hardcodes j7/j8/j9
+# to 0 in every move_joints call, which is harmless only as long as
+# nothing ever moves the external axes off zero. Once move_ext_axes()
+# exists, that hardcoding would silently undo it on the next plain
+# 6-DOF move - see that method's own docstring below.
+#
+# Kept as a subclass rather than editing ARrobot.py directly, so that file
+# stays a clean, diffable copy of upstream - see its own header comment.
+
+from ARrobots.ARrobot import ARRobot
+
+
+class AR4RobotV8(ARRobot):
+
+    def config_ext_axis(self, j7, j8, j9):
+        """
+        Configure the external axes (J7/J8/J9): length (mm), rotation
+        (motor revolutions for that length), and steps (motor steps per
+        that same rotation) - same three numbers the old "CE" command took
+        per axis. Firmware computes StepDeg = steps/rot and axisLimPos =
+        length from these (teensy81.ino:5919-5947).
+
+        Parameters:
+            j7, j8, j9: each [length_mm, rotations, steps]
+
+        Returns:
+            dict: {"ok": bool, "raw": <raw reply line>}
+
+        NOTE: the firmware's success reply is the literal string
+        "Ext_Axes_Calebrated" - that misspelling is in the firmware itself
+        (teensy81.ino:5950), not a typo here. Matched verbatim below.
+        """
+        self.send_json({
+            "cmd": "config_ext_axis",
+            "j7": list(j7),
+            "j8": list(j8),
+            "j9": list(j9)
+        })
+
+        raw = self.read_response()
+        return {"ok": raw == "Ext_Axes_Calebrated", "raw": raw}
+
+    def _zero_axis(self, cmd):
+        self.send_json({"cmd": cmd})
+        return self._wait_for_message(["robot_pos", "error"], timeout=10)
+
+    def zero_j7(self):
+        """Zero J7's step counter at its current physical position."""
+        return self._zero_axis("zero_j7")
+
+    def zero_j8(self):
+        """Zero J8's step counter at its current physical position."""
+        return self._zero_axis("zero_j8")
+
+    def zero_j9(self):
+        """Zero J9's step counter at its current physical position."""
+        return self._zero_axis("zero_j9")
+
+    def get_ext_axes(self):
+        """
+        Read J7/J8/J9's current position - same "position" units as
+        move_ext_axes()/config_ext_axis's axisLimPos below, NOT raw motor
+        steps or mm. get_position()'s "j" reply already reports all 9
+        axes in one line (see move_joint_angles's j7/j8/j9 fields) - this
+        just slices out the last 3 instead of a separate wire command.
+        """
+        joints = self.get_joints()
+        if joints is None or len(joints) < 9:
+            return None
+        return list(joints[6:9])
+
+    def move_ext_axes(self, j7, j8, j9, speed=25, acc=10, dec=10):
+        """
+        Move external axes J7/J8/J9 to absolute positions, holding the
+        current J1-J6 pose unchanged.
+
+        The firmware's move_joints "j" field takes all 9 axes together
+        as absolute targets - upstream move_joint_angles() always sends
+        zeros for j7/j8/j9, which is why it's overridden below. Reads
+        the live J1-J6 pose first and echoes it straight back, so this
+        call only moves J7/J8/J9 - mirrors ar4_home_789_run.py's
+        move_ext_axes_steps() echo-back guard (there against RJ's
+        closed-loop encoder drift; here just so a J7-J9-only move
+        doesn't also re-target J1-J6).
+        """
+        current = self.get_joints()
+        if current is None or len(current) < 6:
+            raise RuntimeError("could not read current joint position")
+        j1, j2, j3, j4, j5, j6 = current[:6]
+
+        self.send_json({
+            "cmd": "move_joints",
+            "j": [j1, j2, j3, j4, j5, j6, j7, j8, j9],
+            "spd_type": "percent",
+            "spd": speed,
+            "acc": acc,
+            "dec": dec
+        })
+
+        return self._wait_for_message(["robot_pos", "error"], timeout=120)
+
+    def home_robot(self, include_ext_axes=True):
+        """
+        Full homing sequence, via the vendored calibrate() wrapper around
+        the v8.1 JSON "calibrate"/"calibrate_stage2" commands (teensy81.ino's
+        calibrateLimits()) - the JSON-protocol equivalent of the old "LL"
+        command ar4_home_789_run.py's homing() used.
+
+        Runs each axis GROUP in its own separate calibrate() call, in the
+        one order ar4_v8_defaults.json's _calibration_call_order_DO_NOT_COMBINE
+        documents as required (confirmed against firmware behaviour, not
+        just copied from the old script): J9 alone, then J7+J8 together,
+        then J2 ALONE (must run before J1 - homing J1 and J2 together risks
+        a physical collision on this robot, per that file's notes and
+        ar4_home_789_run.py's own J2-before-J1 comment), then finally
+        J1+J3+J4+J5+J6 together with this robot's real J1calOff=12.0 offset.
+
+        Deliberately NOT exposed as a raw calibrate(stage1=..., offsets=...)
+        passthrough - that would let a caller request an unsafe axis
+        grouping/order by mistake, which is exactly the collision risk this
+        method exists to avoid. If a different axis grouping is ever
+        genuinely needed, call self.calibrate() directly instead of adding
+        parameters here that could recreate that risk.
+
+        Parameters:
+            include_ext_axes: if False, skips the J9 and J7+J8 stages -
+                homes only the 6-DOF arm, leaving the dig/slide carriage
+                wherever it currently is.
+
+        Returns:
+            list of {"stage": <name>, "reply": <calibrate() result or None
+            on timeout>}, in the order actually run. Stops after the first
+            stage that times out (reply is None) or returns an "error"
+            message - homing should not continue past a faulted stage.
+        """
+        stages = []
+        if include_ext_axes:
+            stages.append(("home_j9", [0, 0, 0, 0, 0, 0, 0, 0, 1], [0] * 9))
+            stages.append(("home_j7_j8", [0, 0, 0, 0, 0, 0, 1, 1, 0], [0] * 9))
+        stages.append(("home_j2", [0, 1, 0, 0, 0, 0, 0, 0, 0], [0] * 9))
+        stages.append(("home_rest", [1, 0, 1, 1, 1, 1, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0]))
+
+        results = []
+        for name, stage1, offsets in stages:
+            reply = self.calibrate(stage1=stage1, offsets=offsets)
+            results.append({"stage": name, "reply": reply})
+            if reply is None or reply.get("msg") == "error":
+                break
+        return results
+
+    # Flattened, individual-axis version of home_robot()'s 4 documented
+    # groups, used by home_joints_ordered() below. Only the RELATIVE order
+    # here is load-bearing for safety (J2 before J1) - home_joints_ordered()
+    # homes one axis per calibrate() call rather than only the exact 4
+    # groups ar4_v8_defaults.json documents as tested, so there's no need
+    # to also preserve which axes were originally batched together.
+    _HOME_ORDER = (9, 7, 8, 2, 1, 3, 4, 5, 6)
+    _HOME_OFFSETS = {1: 12.0}  # ar4_home_789_run.py's HOME_REST5_CMD "J" field
+
+    @staticmethod
+    def _validate_joint_set(joints):
+        requested = {int(j) for j in joints}
+        if not requested:
+            raise ValueError("joints must not be empty")
+        if any(j < 1 or j > 9 for j in requested):
+            raise ValueError("joints must each be 1-9")
+        return requested
+
+    def home_joints_ordered(self, joints):
+        """
+        Home an arbitrary subset of joints (1-9) INDEPENDENTLY, one axis
+        at a time - each its own separate calibrate() call, never
+        combined with another axis in the same call. Use home_robot()
+        instead for a full homing pass (faster - batches axes already
+        confirmed safe together); use this to rehome a single joint, or
+        an arbitrary combination, without touching the rest, while still
+        guaranteeing the one documented safety requirement below.
+
+        Always runs in _HOME_ORDER's relative order regardless of the
+        order `joints` is given in, so J2 is always homed before J1 if
+        both are requested - homing them simultaneously risks a physical
+        collision on THIS robot's current configuration (dig/slide
+        carriage attached - see home_robot()'s docstring). Homing them
+        one at a time here, rather than together, removes that risk
+        entirely rather than just reordering around it. See the plain
+        home_joints() below for a version that skips this guard
+        entirely, for use when that collision geometry doesn't apply.
+
+        Parameters:
+            joints: iterable of ints, each 1-9 (duplicates ignored).
+
+        Returns:
+            list of {"stage": "home_j<N>", "reply": ...}, in the order
+            actually run. Stops after the first stage that times out
+            (reply is None) or returns an "error" message.
+        """
+        requested = self._validate_joint_set(joints)
+
+        results = []
+        for axis in self._HOME_ORDER:
+            if axis not in requested:
+                continue
+            stage1 = [1 if a == axis else 0 for a in range(1, 10)]
+            offsets = [self._HOME_OFFSETS.get(axis, 0.0) if a == axis else 0.0 for a in range(1, 10)]
+            reply = self.calibrate(stage1=stage1, offsets=offsets)
+            results.append({"stage": f"home_j{axis}", "reply": reply})
+            if reply is None or reply.get("msg") == "error":
+                break
+        return results
+
+    def home_joints(self, joints):
+        """
+        Home a single joint, or any number of joints together, in ONE
+        calibrate() call, exactly as given - no forced order, no
+        splitting into separate calls.
+
+        Unlike home_joints_ordered() above, this does NOT guard against
+        homing J1 and J2 together, which risks a physical collision on
+        this robot's current configuration WITH the dig/slide carriage
+        attached (see home_robot()'s docstring). Use this only when the
+        robot is set up for something other than digging, where that
+        specific collision geometry doesn't apply - otherwise use
+        home_joints_ordered() or home_robot() instead.
+
+        Parameters:
+            joints: iterable of ints, each 1-9 (duplicates ignored).
+
+        Returns:
+            the single calibrate() reply dict, or None on timeout.
+        """
+        requested = sorted(self._validate_joint_set(joints))
+
+        stage1 = [1 if a in requested else 0 for a in range(1, 10)]
+        offsets = [self._HOME_OFFSETS.get(a, 0.0) if a in requested else 0.0 for a in range(1, 10)]
+        return self.calibrate(stage1=stage1, offsets=offsets)
+
+    def move_joint_angles(self, j1, j2, j3, j4, j5, j6, speed=25, acc=10, dec=10):
+        """
+        Override upstream ARRobot.move_joint_angles(): that version
+        always sends j7/j8/j9 as 0, which would silently drive the
+        external axes back to 0 on every plain 6-DOF move, undoing
+        whatever move_ext_axes() above last set them to. Echo the live
+        ext-axis reading back instead, so a J1-J6-only move leaves
+        J7/J8/J9 wherever they actually are.
+        """
+        ext = self.get_ext_axes() or [0, 0, 0]
+
+        self.send_json({
+            "cmd": "move_joints",
+            "j": [j1, j2, j3, j4, j5, j6] + list(ext),
+            "spd_type": "percent",
+            "spd": speed,
+            "acc": acc,
+            "dec": dec
+        })
+
+        return self._wait_for_message(["robot_pos", "error"], timeout=120)

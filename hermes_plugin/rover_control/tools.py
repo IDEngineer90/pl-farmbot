@@ -1,0 +1,650 @@
+# tools.py - handler implementations for rover_control's tools.
+#
+# Two different wiring patterns, because the two subsystems are in
+# different states:
+#
+#   - platform_* tools talk to PL3.7.py's local control bridge (see
+#     start_control_listener() there) over loopback HTTP (POST /command),
+#     since that file already holds the base Arduino's serial port open
+#     for its whole run - this plugin must NOT open a second connection
+#     to it. PL3.7.py's own execution loop (Tkinter mainloop, motor
+#     control) runs independently of that HTTP server, which sits on its
+#     own daemon thread - a slow tool call can't freeze manual steering.
+#
+#   - arm_*/gripper_* tools share ONE persistent AR4RobotV8/ARNano
+#     connection each (_arm/_nano below, connected lazily, never closed
+#     per call) - the opposite of what this comment used to say. A
+#     connect-per-call design was tried first and is NOT safe: pyserial
+#     doesn't set exclusive=True on POSIX, so two independent connections
+#     to the same port (e.g. robot_stop firing while arm_move_joints is
+#     still mid-move, waiting up to 120s for a reply) don't raise, they
+#     silently share the wire - ARRobot.stop()'s own docstring says it's
+#     "sent WITHOUT taking command_lock so it can interrupt a program
+#     thread blocked waiting for an ack", which only works across threads
+#     sharing ONE instance's locks, not across two separate connections.
+#     One shared instance is what makes robot_stop/arm_stop actually able
+#     to interrupt an in-flight move, as the vendored class intends.
+#
+# Every handler follows Hermes's contract: def handler(args, **kw) -> str,
+# returns a JSON string, never raises - errors come back as {"error": "..."}.
+
+import base64
+import http.client
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+_PROJECT_DIR = os.environ.get("ROVER_PROJECT_DIR")
+if _PROJECT_DIR and _PROJECT_DIR not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR)
+
+from ARrobots.ARrobot import ARNano          # noqa: E402
+from ar4_v8_client import AR4RobotV8         # noqa: E402
+
+TEENSY_PORT = "/dev/ttyACM0"
+TEENSY_BAUD = 115200
+NANO_PORT = "/dev/ttyUSB1"   # still TODO/unconfirmed - see planting_sequence.py's GRIPPER_PORT
+NANO_BAUD = 9600
+
+# One shared connection per device for this plugin process's whole life -
+# see the header comment above for why connect-per-call was unsafe. The
+# constructor's timeout is pyserial's low-level per-read timeout, separate
+# from the 120s application-level reply-wait each move call already does
+# via _wait_for_message()/command(); .stop() itself never waits for a
+# reply at all (fire-and-forget send_json), so this value doesn't affect
+# how fast arm_stop/robot_stop respond.
+_arm = AR4RobotV8(port=TEENSY_PORT, baudrate=TEENSY_BAUD, timeout=120)
+_nano = ARNano(port=NANO_PORT, baudrate=NANO_BAUD, timeout=2)
+_arm_connect_lock = threading.Lock()
+_nano_connect_lock = threading.Lock()
+
+
+def _ensure_arm_connected():
+    if _arm.is_connected():
+        return
+    with _arm_connect_lock:
+        if not _arm.is_connected() and not _arm.connect():
+            raise RuntimeError("could not connect to Teensy")
+
+
+def _ensure_nano_connected():
+    if _nano.is_connected():
+        return
+    with _nano_connect_lock:
+        if not _nano.is_connected() and not _nano.connect():
+            raise RuntimeError("could not connect to Nano")
+
+
+BRIDGE_HOST = "127.0.0.1"
+BRIDGE_PORT = 8765
+BRIDGE_TIMEOUT_S = 5.0
+
+_DEFAULTS_PATH = os.path.join(_PROJECT_DIR, "ar4_v8_defaults.json") if _PROJECT_DIR else "ar4_v8_defaults.json"
+
+# Moondream, via Ollama, runs on a separate machine (a laptop on the same
+# network) - not on the Pi. OLLAMA_URL is that laptop's Ollama server, NOT
+# the Pi-local HTTP bridge above. Override both with env vars rather than
+# editing this file if the laptop's address or model name ever changes.
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://10.70.177.108:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "moondream")
+OLLAMA_TIMEOUT_S = 120
+
+# platform_describe_image only reads files PL3.7.py itself already wrote
+# under these two directories - never an arbitrary path the agent names -
+# so this tool can't be turned into a generic "read any file on the Pi"
+# primitive. Mirrors PL3.7.py's own CAPTURES_DIR/HISTORY_DIR.
+_CAPTURES_DIR = os.path.realpath(os.path.join(_PROJECT_DIR, "captures")) if _PROJECT_DIR else None
+_HISTORY_DIR = os.path.realpath(os.path.join(_PROJECT_DIR, "history")) if _PROJECT_DIR else None
+
+
+def _resolve_allowed_image_path(image_path):
+    if not isinstance(image_path, str) or not image_path:
+        raise ValueError("image_path is required")
+    real = os.path.realpath(image_path)
+    allowed = [d for d in (_CAPTURES_DIR, _HISTORY_DIR) if d]
+    if not allowed or not any(real == d or real.startswith(d + os.sep) for d in allowed):
+        raise ValueError(
+            "image_path must be a color_image_path/depth_image_path from a "
+            "platform_capture_image or robot_log_event result, not an "
+            "arbitrary path"
+        )
+    if not os.path.isfile(real):
+        raise ValueError(f"image file not found (may have expired/been evicted): {image_path}")
+    return real
+
+
+def _error(message):
+    return json.dumps({"error": message})
+
+
+def _ok(data):
+    return json.dumps(data)
+
+
+# ------------------------------------------------------------------
+# Platform bridge client
+# ------------------------------------------------------------------
+
+def _bridge_call(command_dict):
+    conn = http.client.HTTPConnection(BRIDGE_HOST, BRIDGE_PORT, timeout=BRIDGE_TIMEOUT_S)
+    try:
+        conn.request(
+            "POST", "/command",
+            body=json.dumps(command_dict),
+            headers={"Content-Type": "application/json"},
+        )
+        raw = conn.getresponse().read()
+        if not raw:
+            raise RuntimeError("empty reply from PL3.7.py control bridge")
+        return json.loads(raw)
+    finally:
+        conn.close()
+
+
+def platform_get_status(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "get_status"}))
+    except Exception as e:
+        return _error(f"platform bridge unreachable: {e}")
+
+
+def platform_get_gps(args, **kw):
+    # STUBBED - the real RTK unit is damaged/disconnected (PL3.7.py's
+    # gnss_rtk import is replaced by _GNSSDisabled, see that file). This
+    # intentionally does NOT call the bridge - there is no real data
+    # behind it yet to call out for.
+    #
+    # TO SWITCH TO LIVE DATA once the unit is repaired:
+    #   1. Restore the real `import gnss_rtk` in PL3.7.py and remove the
+    #      _GNSSDisabled stub.
+    #   2. Add a "get_gps" case to PL3.7.py's _handle_control_command()
+    #      that returns real gnss_rtk.lat/lon/fix_quality/sats and
+    #      gnss_rtk.get_heading(lat, lon).
+    #   3. Replace this function's body with:
+    #        return _ok(_bridge_call({"cmd": "get_gps"}))
+    #      (same pattern as every other platform_* tool here) and delete
+    #      this whole comment block.
+    return _ok({
+        "mock": True,
+        "note": "Hardcoded placeholder - real GPS/RTK unit is currently disconnected.",
+        "lat": 0.0,
+        "lon": 0.0,
+        "fix_quality": 0,
+        "satellites": 0,
+        "heading_deg": None,
+    })
+
+
+def platform_drive(args, **kw):
+    try:
+        reply = _bridge_call({
+            "cmd": "drive",
+            "dir": args["direction"],
+            "duration": args.get("duration_s", 1.0),
+        })
+        return _ok(reply)
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_stop(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "stop"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_set_precision(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "set_precision", "on": bool(args["on"])}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_third_motor(args, **kw):
+    try:
+        reply = _bridge_call({
+            "cmd": "third_motor",
+            "dir": args["direction"],
+            "duration": args.get("duration_s", 1.0),
+        })
+        return _ok(reply)
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_set_third_speed(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "set_third_speed", "speed": args["speed"]}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_capture_image(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "capture_image"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_get_depth(args, **kw):
+    try:
+        return _ok(_bridge_call({
+            "cmd": "get_depth",
+            "capture_id": args["capture_id"],
+            "x": args["x"],
+            "y": args["y"],
+        }))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_describe_image(args, **kw):
+    # Deliberately does NOT open its own RealSense connection the way
+    # camera_app.py's capture() does (import pyrealsense2, pipeline.start()
+    # directly) - PL3.7.py already holds that camera open for its whole
+    # run, behind its own camera_reconfig_lock. A second, independent
+    # pipeline.start() from this process while PL3.7.py's is already
+    # running would race it, the same class of problem the Teensy
+    # connect-per-call bug was. Instead this reads the JPEG/PNG file
+    # platform_capture_image already saved to disk - no PIL needed either
+    # (just raw bytes -> base64), so it's unaffected by the _imaging/PIL
+    # import error seen on the other camera plugin.
+    try:
+        image_path = args.get("image_path")
+        if not image_path:
+            # Independently callable - no prior platform_capture_image call
+            # required. Captures a fresh color image through the same
+            # bridge call platform_capture_image itself uses (so the same
+            # camera_reconfig_lock/eviction rules apply - this isn't a
+            # second, separate capture path).
+            capture = _bridge_call({"cmd": "capture_image"})
+            if capture.get("msg") == "error":
+                return _error(f"capture failed: {capture.get('data')}")
+            image_path = capture.get("color_image_path")
+
+        image_path = _resolve_allowed_image_path(image_path)
+        question = args.get("question") or "Describe the visible objects and scene briefly."
+        if os.path.basename(image_path).startswith("depth_"):
+            question = (
+                "This is a false-color depth visualization (JET colormap) - "
+                "not the real scene colors. Do not infer object colors from "
+                "it, only relative distance (one end of the color range is "
+                "near, the other is far). " + question
+            )
+
+        with open(image_path, "rb") as f:
+            image_b64 = base64.b64encode(f.read()).decode("ascii")
+
+        payload = json.dumps({
+            "model": OLLAMA_MODEL,
+            "stream": False,
+            "keep_alive": "5m",
+            "messages": [{"role": "user", "content": question, "images": [image_b64]}],
+            "options": {"temperature": 0, "num_predict": 256},
+        }).encode()
+
+        request = urllib.request.Request(
+            OLLAMA_URL.rstrip("/") + "/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT_S) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return _error(f"Ollama/Moondream HTTP {e.code} - check OLLAMA_URL/OLLAMA_MODEL and that the laptop is reachable")
+        except urllib.error.URLError as e:
+            return _error(f"Ollama/Moondream unreachable at {OLLAMA_URL}: {e}")
+
+        answer = (result.get("message") or {}).get("content")
+        if not isinstance(answer, str) or not answer.strip():
+            return _error("Moondream returned no description")
+
+        return _ok({
+            "image_path": image_path,
+            "model": OLLAMA_MODEL,
+            "description": answer,
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_create(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_create", "tasks": args["tasks"]}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_start(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_start"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_pause(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_pause"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_resume(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_resume"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_cancel(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_cancel"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_get_progress(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_get_progress"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_start_current_task(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_start_current_task"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_complete_task(args, **kw):
+    try:
+        return _ok(_bridge_call({
+            "cmd": "mission_complete_task",
+            "outcome": args["outcome"],
+            "notes": args.get("notes"),
+            "capture_id": args.get("capture_id"),
+        }))
+    except Exception as e:
+        return _error(str(e))
+
+
+def mission_reset(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "mission_reset"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_log_event(args, **kw):
+    try:
+        return _ok(_bridge_call({
+            "cmd": "log_event",
+            "task": args["task"],
+            "outcome": args["outcome"],
+            "notes": args.get("notes"),
+            "capture_id": args.get("capture_id"),
+        }))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_stop(args, **kw):
+    # Combines platform_stop + arm_stop into one call - deliberately
+    # tries both and reports both results even if one fails, rather than
+    # stopping at the first error, since the whole point is "stop
+    # whatever is moving, don't leave the other subsystem running
+    # because the first stop call had a problem."
+    result = {}
+    try:
+        result["platform"] = _bridge_call({"cmd": "stop"})
+    except Exception as e:
+        result["platform"] = {"error": str(e)}
+
+    try:
+        _ensure_arm_connected()
+        # .stop() bypasses _arm's own command_lock by design (see the
+        # header comment) - it reaches the Teensy even while this same
+        # _arm instance is mid-move from a concurrent arm_move_* call.
+        _arm.stop()
+        result["arm"] = {"status": "stop sent"}
+    except Exception as e:
+        result["arm"] = {"error": str(e)}
+
+    return _ok(result)
+
+
+# ------------------------------------------------------------------
+# Arm joint-limit bounds (loaded once; see ar4_v8_defaults.json's own
+# _CONFLICTS_NEEDING_YOUR_CONFIRMATION notes - J1NegLim in particular is
+# flagged there as not yet bench-confirmed)
+# ------------------------------------------------------------------
+
+def _load_joint_limits():
+    try:
+        with open(_DEFAULTS_PATH) as f:
+            cfg = json.load(f)
+        return [(float(cfg[f"J{i}NegLim"]), float(cfg[f"J{i}PosLim"])) for i in range(1, 7)]
+    except Exception:
+        return None  # bounds-checking degrades to "skip" rather than crash the plugin
+
+
+_JOINT_LIMITS = _load_joint_limits()
+
+
+def _joints_within_limits(joints):
+    if _JOINT_LIMITS is None:
+        return True, None
+    for i, (angle, (neg_lim, pos_lim)) in enumerate(zip(joints, _JOINT_LIMITS), start=1):
+        if angle < -neg_lim or angle > pos_lim:
+            return False, f"J{i}={angle} outside limits [-{neg_lim}, {pos_lim}]"
+    return True, None
+
+
+# ------------------------------------------------------------------
+# External axis (J7/J8/J9) bounds - these are one-ended rails homed at
+# 0, so there's only an upper bound (axisLimPos == config_ext_axis's
+# "length" value), not a +/- pair like J1-J6. ar4_v8_defaults.json's own
+# _CONFLICTS_NEEDING_YOUR_CONFIRMATION flags J9length as not yet
+# bench-confirmed against the physical rail - treat this as a loose
+# sanity bound, same spirit as arm_move_cartesian's reach check, not an
+# exact one.
+# ------------------------------------------------------------------
+
+def _load_ext_axis_limits():
+    try:
+        with open(_DEFAULTS_PATH) as f:
+            cfg = json.load(f)
+        payload = cfg["_ext_axis_config_ext_axis_command"]["payload"]
+        return {axis: float(payload[f"j{axis}"][0]) for axis in (7, 8, 9)}
+    except Exception:
+        return None  # bounds-checking degrades to "skip" rather than crash the plugin
+
+
+_EXT_AXIS_LIMITS = _load_ext_axis_limits()
+
+
+def _ext_axes_within_limits(j7, j8, j9):
+    if _EXT_AXIS_LIMITS is None:
+        return True, None
+    for axis, value in zip((7, 8, 9), (j7, j8, j9)):
+        limit = _EXT_AXIS_LIMITS[axis]
+        if value < 0 or value > limit:
+            return False, f"J{axis}={value} outside limits [0, {limit}]"
+    return True, None
+
+
+# ------------------------------------------------------------------
+# Arm / gripper tools - short-lived connection per call
+# ------------------------------------------------------------------
+
+def arm_get_pose(args, **kw):
+    try:
+        _ensure_arm_connected()
+        return _ok({"pose": _arm.get_pose()})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_get_joints(args, **kw):
+    try:
+        _ensure_arm_connected()
+        return _ok({"joints": _arm.get_joints()})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_move_joints(args, **kw):
+    joints = args["joints"]
+    if len(joints) != 6:
+        return _error("joints must have exactly 6 values")
+
+    ok, reason = _joints_within_limits(joints)
+    if not ok:
+        return _error(f"rejected, not clamped: {reason}")
+
+    try:
+        _ensure_arm_connected()
+        result = _arm.move_joints(joints, speed=args.get("speed", 25))
+        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_move_cartesian(args, **kw):
+    # Loose reach sanity-check only (sum of DH link lengths from
+    # ar4_v8_defaults.json: d1+a2+a3+d4+a6 ~= 169.77+64.2+305+222.63+41 =
+    # ~802mm max straight-line reach from the base) - NOT exact
+    # reachability. The firmware's own kinematic-error reporting is the
+    # real check; this just rejects obviously-absurd requests early.
+    x, y, z = args["x"], args["y"], args["z"]
+    reach = (x**2 + y**2 + z**2) ** 0.5
+    if reach > 900:
+        return _error(f"rejected: distance from base ({reach:.0f}mm) exceeds a loose ~900mm sanity bound")
+
+    try:
+        _ensure_arm_connected()
+        result = _arm.move_cartesian(
+            x, y, z, args["rx"], args["ry"], args["rz"], speed=args.get("speed", 25)
+        )
+        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_get_ext_axes(args, **kw):
+    try:
+        _ensure_arm_connected()
+        return _ok({"ext_axes": _arm.get_ext_axes()})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_move_ext_axes(args, **kw):
+    j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
+    if j7 is None and j8 is None and j9 is None:
+        return _error("at least one of j7/j8/j9 is required")
+
+    try:
+        _ensure_arm_connected()
+        current = _arm.get_ext_axes() or [0, 0, 0]
+        j7 = current[0] if j7 is None else j7
+        j8 = current[1] if j8 is None else j8
+        j9 = current[2] if j9 is None else j9
+
+        ok, reason = _ext_axes_within_limits(j7, j8, j9)
+        if not ok:
+            return _error(f"rejected, not clamped: {reason}")
+
+        result = _arm.move_ext_axes(j7, j8, j9, speed=args.get("speed", 25))
+        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_home(args, **kw):
+    try:
+        _ensure_arm_connected()
+        include_ext = bool(args.get("include_ext_axes", True))
+        stages = _arm.home_robot(include_ext_axes=include_ext)
+
+        last = stages[-1] if stages else None
+        if last is not None:
+            reply = last["reply"]
+            if reply is None:
+                return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
+            if reply.get("msg") == "error":
+                return _error(f"homing stopped at stage '{last['stage']}': {reply}")
+
+        return _ok({"stages": stages})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_home_ordered(args, **kw):
+    joints = args.get("joints")
+    if not joints:
+        return _error("joints is required (non-empty list of ints 1-9)")
+
+    try:
+        _ensure_arm_connected()
+        stages = _arm.home_joints_ordered(joints)
+
+        last = stages[-1] if stages else None
+        if last is not None:
+            reply = last["reply"]
+            if reply is None:
+                return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
+            if reply.get("msg") == "error":
+                return _error(f"homing stopped at stage '{last['stage']}': {reply}")
+
+        return _ok({"stages": stages})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_home_joints(args, **kw):
+    joints = args.get("joints")
+    if not joints:
+        return _error("joints is required (non-empty list of ints 1-9)")
+
+    try:
+        _ensure_arm_connected()
+        reply = _arm.home_joints(joints)
+        if reply is None:
+            return _error("homing timed out waiting for a reply")
+        if reply.get("msg") == "error":
+            return _error(f"homing failed: {reply}")
+        return _ok({"reply": reply})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_stop(args, **kw):
+    try:
+        _ensure_arm_connected()
+        _arm.stop()
+        return _ok({"status": "stop sent"})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_gripper_open(args, **kw):
+    try:
+        _ensure_nano_connected()
+        return _ok({"result": _nano.gripper_open()})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_gripper_close(args, **kw):
+    try:
+        _ensure_nano_connected()
+        return _ok({"result": _nano.gripper_close()})
+    except Exception as e:
+        return _error(str(e))
