@@ -542,3 +542,46 @@ TOOL_SCHEMAS = {
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
 }
+
+# All hardware arm calls now execute in the controller, with tracked results.
+# These tools do not open serial devices in individual Hermes bot processes.
+for _name, _schema in TOOL_SCHEMAS.items():
+    if _name.startswith("arm_") and _name != "arm_stop":
+        _schema["description"] += (
+            " Runs asynchronously in the controller: returns an action_id. "
+            "Poll arm_get_action until completed, failed, or cancelled; accepted "
+            "is not completion. Device results are in the result field. "
+            "A completed command does not independently verify physical success."
+        )
+        _schema["parameters"]["properties"]["request_id"] = {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "description": "Optional retry key. Reuse only for the SAME request on the SAME controller instance while retained. Never automatically retry motion after a restart."
+        }
+
+TOOL_SCHEMAS["arm_get_status"] = {
+    "name": "arm_get_status",
+    "description": "Read controller arm service state and active_action_id without accessing serial. Includes inhibition and controller instance ID. Does not confirm physical stop or homing.",
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+TOOL_SCHEMAS["arm_get_action"] = {
+    "name": "arm_get_action",
+    "description": "Read a tracked arm/gripper operation. accepted/running/stop_requested are nonterminal; completed/failed/cancelled are terminal software states. Results are firmware reports, not independent physical verification. Unknown IDs must not trigger blind motion retries.",
+    "parameters": {"type": "object", "properties": {"action_id": {"type": "string"}}, "required": ["action_id"]},
+}
+TOOL_SCHEMAS["arm_stop"]["description"] = (
+    "Request arm stop outside the execution queue and inhibit further arm/gripper "
+    "commands until operator recovery and controller restart. Stop delivery does "
+    "not confirm physical stopping; firmware may only service stop in streaming mode. "
+    "Does not claim to halt the gripper servo."
+)
+TOOL_SCHEMAS["robot_stop"]["description"] = (
+    "Independently request wheel, third-motor, and arm stops through the controller. "
+    "Inhibit further base and arm motion until operator recovery and restart. "
+    "Returns per-subsystem delivery results, not physical stop confirmation. "
+    "Does not claim to halt the gripper servo."
+)
+TOOL_SCHEMAS["arm_home_joints"]["description"] = (
+    "Home selected joints in one v8 calibration call. Combining J1 and J2 is "
+    "rejected for this digger; use arm_home_ordered for that combination. "
+    "Returns action_id; poll arm_get_action for the firmware result."
+)

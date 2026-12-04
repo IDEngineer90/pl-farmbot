@@ -1,88 +1,21 @@
-# tools.py - handler implementations for rover_control's tools.
-#
-# Two different wiring patterns, because the two subsystems are in
-# different states:
-#
-#   - platform_* tools talk to PL3.7.py's local control bridge (see
-#     start_control_listener() there) over loopback HTTP (POST /command),
-#     since that file already holds the base Arduino's serial port open
-#     for its whole run - this plugin must NOT open a second connection
-#     to it. PL3.7.py's own execution loop (Tkinter mainloop, motor
-#     control) runs independently of that HTTP server, which sits on its
-#     own daemon thread - a slow tool call can't freeze manual steering.
-#
-#   - arm_*/gripper_* tools share ONE persistent AR4RobotV8/ARNano
-#     connection each (_arm/_nano below, connected lazily, never closed
-#     per call) - the opposite of what this comment used to say. A
-#     connect-per-call design was tried first and is NOT safe: pyserial
-#     doesn't set exclusive=True on POSIX, so two independent connections
-#     to the same port (e.g. robot_stop firing while arm_move_joints is
-#     still mid-move, waiting up to 120s for a reply) don't raise, they
-#     silently share the wire - ARRobot.stop()'s own docstring says it's
-#     "sent WITHOUT taking command_lock so it can interrupt a program
-#     thread blocked waiting for an ack", which only works across threads
-#     sharing ONE instance's locks, not across two separate connections.
-#     One shared instance is what makes robot_stop/arm_stop actually able
-#     to interrupt an in-flight move, as the vendored class intends.
-#
-# Every handler follows Hermes's contract: def handler(args, **kw) -> str,
-# returns a JSON string, never raises - errors come back as {"error": "..."}.
+# Hermes handlers are HTTP clients. Only PL3.7.py owns robot connections.
+# Arm operations return tracked action IDs; poll arm_get_action for results.
+# No tool in this module opens a Teensy/Nano serial connection.
 
 import base64
 import http.client
 import json
 import os
-import sys
-import threading
 import urllib.error
 import urllib.request
+import uuid
 
 _PROJECT_DIR = os.environ.get("ROVER_PROJECT_DIR")
-if _PROJECT_DIR and _PROJECT_DIR not in sys.path:
-    sys.path.insert(0, _PROJECT_DIR)
-
-from ARrobots.ARrobot import ARNano          # noqa: E402
-from ar4_v8_client import AR4RobotV8         # noqa: E402
-
-TEENSY_PORT = "/dev/ttyACM0"
-TEENSY_BAUD = 115200
-NANO_PORT = "/dev/ttyUSB1"   # still TODO/unconfirmed - see planting_sequence.py's GRIPPER_PORT
-NANO_BAUD = 9600
-
-# One shared connection per device for this plugin process's whole life -
-# see the header comment above for why connect-per-call was unsafe. The
-# constructor's timeout is pyserial's low-level per-read timeout, separate
-# from the 120s application-level reply-wait each move call already does
-# via _wait_for_message()/command(); .stop() itself never waits for a
-# reply at all (fire-and-forget send_json), so this value doesn't affect
-# how fast arm_stop/robot_stop respond.
-_arm = AR4RobotV8(port=TEENSY_PORT, baudrate=TEENSY_BAUD, timeout=120)
-_nano = ARNano(port=NANO_PORT, baudrate=NANO_BAUD, timeout=2)
-_arm_connect_lock = threading.Lock()
-_nano_connect_lock = threading.Lock()
-
-
-def _ensure_arm_connected():
-    if _arm.is_connected():
-        return
-    with _arm_connect_lock:
-        if not _arm.is_connected() and not _arm.connect():
-            raise RuntimeError("could not connect to Teensy")
-
-
-def _ensure_nano_connected():
-    if _nano.is_connected():
-        return
-    with _nano_connect_lock:
-        if not _nano.is_connected() and not _nano.connect():
-            raise RuntimeError("could not connect to Nano")
 
 
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 8765
 BRIDGE_TIMEOUT_S = 5.0
-
-_DEFAULTS_PATH = os.path.join(_PROJECT_DIR, "ar4_v8_defaults.json") if _PROJECT_DIR else "ar4_v8_defaults.json"
 
 # Moondream, via Ollama, runs on a separate machine (a laptop on the same
 # network) - not on the Pi. OLLAMA_URL is that laptop's Ollama server, NOT
@@ -395,256 +328,81 @@ def robot_log_event(args, **kw):
 
 
 def robot_stop(args, **kw):
-    # Combines platform_stop + arm_stop into one call - deliberately
-    # tries both and reports both results even if one fails, rather than
-    # stopping at the first error, since the whole point is "stop
-    # whatever is moving, don't leave the other subsystem running
-    # because the first stop call had a problem."
-    result = {}
     try:
-        result["platform"] = _bridge_call({"cmd": "stop"})
-    except Exception as e:
-        result["platform"] = {"error": str(e)}
+        return _ok(_bridge_call({"cmd": "robot_stop"}))
+    except Exception as exc:
+        return _error(f"stop delivery failed; physical state unknown: {exc}")
 
+
+def _arm_request(command, args, *, tracked=True):
+    payload = {}
     try:
-        _ensure_arm_connected()
-        # .stop() bypasses _arm's own command_lock by design (see the
-        # header comment) - it reaches the Teensy even while this same
-        # _arm instance is mid-move from a concurrent arm_move_* call.
-        _arm.stop()
-        result["arm"] = {"status": "stop sent"}
-    except Exception as e:
-        result["arm"] = {"error": str(e)}
-
-    return _ok(result)
-
-
-# ------------------------------------------------------------------
-# Arm joint-limit bounds (loaded once; see ar4_v8_defaults.json's own
-# _CONFLICTS_NEEDING_YOUR_CONFIRMATION notes - J1NegLim in particular is
-# flagged there as not yet bench-confirmed)
-# ------------------------------------------------------------------
-
-def _load_joint_limits():
-    try:
-        with open(_DEFAULTS_PATH) as f:
-            cfg = json.load(f)
-        return [(float(cfg[f"J{i}NegLim"]), float(cfg[f"J{i}PosLim"])) for i in range(1, 7)]
-    except Exception:
-        return None  # bounds-checking degrades to "skip" rather than crash the plugin
+        payload = dict(args)
+        payload["cmd"] = command
+        if tracked:
+            # Reuse a supplied request_id for a deliberate retry. Never retry
+            # automatically after an ambiguous transport failure.
+            payload.setdefault("request_id", uuid.uuid4().hex)
+        return _ok(_bridge_call(payload))
+    except Exception as exc:
+        result = {"error": str(exc), "physical_completion_verified": False}
+        if tracked:
+            result.update(request_id=payload.get("request_id"), outcome="unknown",
+                guidance="Do not blindly repeat motion. Retry identical arguments with this request_id on the same controller instance, or inspect arm status.")
+        return _ok(result)
 
 
-_JOINT_LIMITS = _load_joint_limits()
+def arm_get_status(args, **kw):
+    return _arm_request("arm_get_status", args, tracked=False)
 
 
-def _joints_within_limits(joints):
-    if _JOINT_LIMITS is None:
-        return True, None
-    for i, (angle, (neg_lim, pos_lim)) in enumerate(zip(joints, _JOINT_LIMITS), start=1):
-        if angle < -neg_lim or angle > pos_lim:
-            return False, f"J{i}={angle} outside limits [-{neg_lim}, {pos_lim}]"
-    return True, None
-
-
-# ------------------------------------------------------------------
-# External axis (J7/J8/J9) bounds - these are one-ended rails homed at
-# 0, so there's only an upper bound (axisLimPos == config_ext_axis's
-# "length" value), not a +/- pair like J1-J6. ar4_v8_defaults.json's own
-# _CONFLICTS_NEEDING_YOUR_CONFIRMATION flags J9length as not yet
-# bench-confirmed against the physical rail - treat this as a loose
-# sanity bound, same spirit as arm_move_cartesian's reach check, not an
-# exact one.
-# ------------------------------------------------------------------
-
-def _load_ext_axis_limits():
-    try:
-        with open(_DEFAULTS_PATH) as f:
-            cfg = json.load(f)
-        payload = cfg["_ext_axis_config_ext_axis_command"]["payload"]
-        return {axis: float(payload[f"j{axis}"][0]) for axis in (7, 8, 9)}
-    except Exception:
-        return None  # bounds-checking degrades to "skip" rather than crash the plugin
-
-
-_EXT_AXIS_LIMITS = _load_ext_axis_limits()
-
-
-def _ext_axes_within_limits(j7, j8, j9):
-    if _EXT_AXIS_LIMITS is None:
-        return True, None
-    for axis, value in zip((7, 8, 9), (j7, j8, j9)):
-        limit = _EXT_AXIS_LIMITS[axis]
-        if value < 0 or value > limit:
-            return False, f"J{axis}={value} outside limits [0, {limit}]"
-    return True, None
-
-
-# ------------------------------------------------------------------
-# Arm / gripper tools - short-lived connection per call
-# ------------------------------------------------------------------
-
-def arm_get_pose(args, **kw):
-    try:
-        _ensure_arm_connected()
-        return _ok({"pose": _arm.get_pose()})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_get_joints(args, **kw):
-    try:
-        _ensure_arm_connected()
-        return _ok({"joints": _arm.get_joints()})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_move_joints(args, **kw):
-    joints = args["joints"]
-    if len(joints) != 6:
-        return _error("joints must have exactly 6 values")
-
-    ok, reason = _joints_within_limits(joints)
-    if not ok:
-        return _error(f"rejected, not clamped: {reason}")
-
-    try:
-        _ensure_arm_connected()
-        result = _arm.move_joints(joints, speed=args.get("speed", 25))
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_move_cartesian(args, **kw):
-    # Loose reach sanity-check only (sum of DH link lengths from
-    # ar4_v8_defaults.json: d1+a2+a3+d4+a6 ~= 169.77+64.2+305+222.63+41 =
-    # ~802mm max straight-line reach from the base) - NOT exact
-    # reachability. The firmware's own kinematic-error reporting is the
-    # real check; this just rejects obviously-absurd requests early.
-    x, y, z = args["x"], args["y"], args["z"]
-    reach = (x**2 + y**2 + z**2) ** 0.5
-    if reach > 900:
-        return _error(f"rejected: distance from base ({reach:.0f}mm) exceeds a loose ~900mm sanity bound")
-
-    try:
-        _ensure_arm_connected()
-        result = _arm.move_cartesian(
-            x, y, z, args["rx"], args["ry"], args["rz"], speed=args.get("speed", 25)
-        )
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_get_ext_axes(args, **kw):
-    try:
-        _ensure_arm_connected()
-        return _ok({"ext_axes": _arm.get_ext_axes()})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_move_ext_axes(args, **kw):
-    j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
-    if j7 is None and j8 is None and j9 is None:
-        return _error("at least one of j7/j8/j9 is required")
-
-    try:
-        _ensure_arm_connected()
-        current = _arm.get_ext_axes() or [0, 0, 0]
-        j7 = current[0] if j7 is None else j7
-        j8 = current[1] if j8 is None else j8
-        j9 = current[2] if j9 is None else j9
-
-        ok, reason = _ext_axes_within_limits(j7, j8, j9)
-        if not ok:
-            return _error(f"rejected, not clamped: {reason}")
-
-        result = _arm.move_ext_axes(j7, j8, j9, speed=args.get("speed", 25))
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_home(args, **kw):
-    try:
-        _ensure_arm_connected()
-        include_ext = bool(args.get("include_ext_axes", True))
-        stages = _arm.home_robot(include_ext_axes=include_ext)
-
-        last = stages[-1] if stages else None
-        if last is not None:
-            reply = last["reply"]
-            if reply is None:
-                return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
-            if reply.get("msg") == "error":
-                return _error(f"homing stopped at stage '{last['stage']}': {reply}")
-
-        return _ok({"stages": stages})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_home_ordered(args, **kw):
-    joints = args.get("joints")
-    if not joints:
-        return _error("joints is required (non-empty list of ints 1-9)")
-
-    try:
-        _ensure_arm_connected()
-        stages = _arm.home_joints_ordered(joints)
-
-        last = stages[-1] if stages else None
-        if last is not None:
-            reply = last["reply"]
-            if reply is None:
-                return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
-            if reply.get("msg") == "error":
-                return _error(f"homing stopped at stage '{last['stage']}': {reply}")
-
-        return _ok({"stages": stages})
-    except Exception as e:
-        return _error(str(e))
-
-
-def arm_home_joints(args, **kw):
-    joints = args.get("joints")
-    if not joints:
-        return _error("joints is required (non-empty list of ints 1-9)")
-
-    try:
-        _ensure_arm_connected()
-        reply = _arm.home_joints(joints)
-        if reply is None:
-            return _error("homing timed out waiting for a reply")
-        if reply.get("msg") == "error":
-            return _error(f"homing failed: {reply}")
-        return _ok({"reply": reply})
-    except Exception as e:
-        return _error(str(e))
+def arm_get_action(args, **kw):
+    return _arm_request("arm_get_action", args, tracked=False)
 
 
 def arm_stop(args, **kw):
-    try:
-        _ensure_arm_connected()
-        _arm.stop()
-        return _ok({"status": "stop sent"})
-    except Exception as e:
-        return _error(str(e))
+    return _arm_request("arm_stop", args, tracked=False)
+
+
+def arm_get_pose(args, **kw):
+    return _arm_request("arm_get_pose", args)
+
+
+def arm_get_joints(args, **kw):
+    return _arm_request("arm_get_joints", args)
+
+
+def arm_get_ext_axes(args, **kw):
+    return _arm_request("arm_get_ext_axes", args)
+
+
+def arm_move_joints(args, **kw):
+    return _arm_request("arm_move_joints", args)
+
+
+def arm_move_cartesian(args, **kw):
+    return _arm_request("arm_move_cartesian", args)
+
+
+def arm_move_ext_axes(args, **kw):
+    return _arm_request("arm_move_ext_axes", args)
+
+
+def arm_home(args, **kw):
+    return _arm_request("arm_home", args)
+
+
+def arm_home_ordered(args, **kw):
+    return _arm_request("arm_home_ordered", args)
+
+
+def arm_home_joints(args, **kw):
+    return _arm_request("arm_home_joints", args)
 
 
 def arm_gripper_open(args, **kw):
-    try:
-        _ensure_nano_connected()
-        return _ok({"result": _nano.gripper_open()})
-    except Exception as e:
-        return _error(str(e))
+    return _arm_request("arm_gripper_open", args)
 
 
 def arm_gripper_close(args, **kw):
-    try:
-        _ensure_nano_connected()
-        return _ok({"result": _nano.gripper_close()})
-    except Exception as e:
-        return _error(str(e))
+    return _arm_request("arm_gripper_close", args)

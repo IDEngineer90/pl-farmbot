@@ -9,12 +9,8 @@
 # ? Speed-aware ROI (dynamic band height + obstacle threshold) applied to BOTH cameras
 # ? Command de-bounce to Arduino (no resending same cmd)
 # ? Precision button sends 'P' (Arduino must implement toggle)
-# ? "Run AR4 Dig Sequence" button: calls ar4_home_789_run.py's homing() +
-#   move_ext_axes_steps()/move_ext_axis_steps() (own file, own serial
-#   connection to the Teensy) to home then jog J7+J8 (25000/500 steps)
-#   and J9 (1000 steps) into dig position, then send("3") to the base
-#   Arduino to activate the third motor. Runs in a background thread so
-#   it doesn't block the UI.
+# Arm/gripper ownership now lives in arm_service.py in this process.
+# Legacy sequence buttons are blocked until their v8 migration is verified.
 
 import os
 import threading
@@ -29,7 +25,7 @@ import serial
 #   unplugged this import raised and the whole app (incl. manual steering)
 #   never started. Re-enable this line and delete the _GNSSDisabled stub
 #   below once the RTK unit is repaired.
-import planting_sequence
+from arm_service import ArmService, dispatch_arm
 import serial_ports
 from mission_tracker import MissionTracker
 
@@ -94,6 +90,8 @@ WAYPOINT_RADIUS = 0.20
 
 MODE = "MANUAL"
 RUNNING = True
+MOTION_INHIBITED = threading.Event()
+arm_service = ArmService()
 
 TURN_SIGN = 1  # set -1 if GPS turn direction is reversed
 
@@ -150,70 +148,68 @@ if ARDUINO_MOCK:
     print("ARDUINO_MOCK=1 - running WITHOUT a real Arduino connection.")
     arduino = _MockArduino()
 else:
-    arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+    arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1, write_timeout=1)
     time.sleep(2)
 
+_base_write_lock = threading.RLock()
 last_cmd = None
 last_heartbeat = 0.0
 
 def send(cmd: str):
-    """Send ONLY if changed (prevents Arduino accel reset)."""
+    """Serialize base writes; preserve de-bounce and the stop-all latch."""
     global last_cmd
-    if cmd != last_cmd:
-        arduino.write((cmd + "\n").encode())
-        last_cmd = cmd
-        print(">>", cmd)
+    with _base_write_lock:
+        if MOTION_INHIBITED.is_set() and cmd not in ("S", "X", "H"):
+            return
+        if cmd != last_cmd:
+            arduino.write((cmd + "\n").encode())
+            last_cmd = cmd
+            print(">>", cmd)
+
 
 def stop():
-    """Stop only once."""
-    global last_cmd
-    if last_cmd != "S":
-        arduino.write(b"S\n")
-        last_cmd = "S"
-        print(">> S")
+    send("S")
+
 
 def send_heartbeat():
-    """Heartbeat without breaking command de-bounce."""
     global last_heartbeat
-    if time.time() - last_heartbeat > 0.2:
-        arduino.write(b"H\n")
-        last_heartbeat = time.time()
+    with _base_write_lock:
+        if time.time() - last_heartbeat > 0.2:
+            arduino.write(b"H\n")
+            last_heartbeat = time.time()
+
 
 # ================= AR4 DIG / SEEDLING SEQUENCES =================
-# The actual sequence logic (homing, dig moves, .ar4 program execution,
-# seedling find/grab) now lives in planting_sequence.py - these just
-# spawn it in a background thread so it doesn't block the Tk UI, passing
-# this file's send() through since the digger's third motor is on the
-# base Arduino connection PL3.7.py owns, not the Teensy.
+# Homing uses the shared v8 owner. Old sequence files are retained for
+# explicit migration, but cannot open legacy serial connections from this UI.
 def start_ar4_homing():
-    """Kick off planting_sequence.run_ar4_homing() in the background so
-    it doesn't block the Tk UI thread. Applies calibration + homes all
-    AR4 axes - press this at least once per Teensy power-up/USB
-    reconnect before running the seedling program (which no longer
-    homes itself - see run_ar4_homing()'s docstring)."""
-    threading.Thread(target=planting_sequence.run_ar4_homing, daemon=True).start()
+    """Submit to the same owner used by HTTP tools; never open another port."""
+    result = arm_service.submit("arm_home", {})
+    print("AR4 homing:", result)
+    if "action_id" in result:
+        root.after(250, lambda: _watch_arm_action(result["action_id"]))
 
 
-def start_dig_sequence():
-    """Kick off planting_sequence.run_ar4_dig_sequence() in the
-    background so it doesn't block the Tk UI thread while the AR4
-    homes/moves."""
-    threading.Thread(target=planting_sequence.run_ar4_dig_sequence, args=(send,), daemon=True).start()
+def _watch_arm_action(action_id):
+    result = arm_service.action(action_id)
+    if result.get("state") in ("accepted", "running", "stop_requested"):
+        root.after(250, lambda: _watch_arm_action(action_id))
+    else:
+        print("AR4 action result:", result)
 
 
-def start_ar4_seedling_program():
-    """Kick off planting_sequence.run_ar4_seedling_program() in the
-    background so it doesn't block the Tk UI thread."""
-    threading.Thread(target=planting_sequence.run_ar4_seedling_program,
-                      args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
+def _legacy_sequence_unavailable():
+    from tkinter import messagebox
+    messagebox.showerror("Legacy sequence unavailable",
+        "This controller owns the v8 JSON arm connection. The old LL/RJ/MJ "
+        "digging and seedling programs are not converted. They cannot run "
+        "through this controller or open a second Teensy connection.")
 
 
-def start_ar4_seedling_program_hardcoded():
-    """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
-    the background - same 10 moves as 1.ar4, hardcoded instead of loaded
-    from the file (see that function's docstring for why)."""
-    threading.Thread(target=planting_sequence.run_ar4_seedling_program_hardcoded,
-                      args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
+start_dig_sequence = _legacy_sequence_unavailable
+start_ar4_seedling_program = _legacy_sequence_unavailable
+start_ar4_seedling_program_hardcoded = _legacy_sequence_unavailable
+
 
 # ================= REALSENSE (1 or 2 cameras) =================
 ctx = rs.context()
@@ -589,6 +585,9 @@ mode_label.pack(pady=5)
 
 def toggle_mode():
     global MODE
+    if MOTION_INHIBITED.is_set():
+        print("Motion inhibited after robot_stop; verify hardware and restart controller")
+        return
     MODE = "AUTO" if MODE == "MANUAL" else "MANUAL"
     mode_label.config(text=f"Mode: {MODE}")
     stop()
@@ -783,7 +782,18 @@ def _evict_old_captures():
                     pass
 
 def _handle_control_command(doc):
+    if not isinstance(doc, dict):
+        return {"msg": "error", "error": "command must be a JSON object"}
     cmd = doc.get("cmd")
+    if not isinstance(cmd, str):
+        return {"msg": "error", "error": "cmd must be a string"}
+    if cmd == "robot_stop":
+        return stop_all()
+    arm_reply = dispatch_arm(arm_service, doc)
+    if arm_reply is not None:
+        return arm_reply
+    if MOTION_INHIBITED.is_set() and cmd in ("drive", "third_motor", "set_third_speed", "mission_start", "mission_resume"):
+        return {"msg": "error", "error": "motion inhibited after robot_stop; verify hardware and restart controller"}
 
     if cmd == "hello":
         return {"msg": "hello", "board": "PL3.7_bridge"}
@@ -792,6 +802,7 @@ def _handle_control_command(doc):
         return {
             "msg": "status",
             "mode": MODE,
+            "motion_inhibited": MOTION_INHIBITED.is_set(),
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
@@ -921,10 +932,8 @@ def _handle_control_command(doc):
         result = _mission.pause()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
-        # Pausing the mission actually stops the platform too - this is a
-        # safety action, not just a status flag flip. (The arm has no
-        # long-lived connection here to stop through - robot_stop/arm_stop
-        # on the plugin side handle that by opening their own connection.)
+        # Mission pause retains its existing platform-only behavior.
+        # Use robot_stop for an inhibited stop of all controlled motion.
         stop()
         return {"msg": "mission_progress", **result}
 
@@ -1018,12 +1027,30 @@ class _ControlHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def stop_all():
+    """Latch out further base commands and independently request each stop."""
+    global MODE
+    MOTION_INHIBITED.set()
+    MODE = "MANUAL"
+    result = {"msg": "stop_requested", "physical_stop_confirmed": False}
+    for name, callback in (("arm", arm_service.stop), ("wheels", stop),
+                           ("third_motor", lambda: send("X"))):
+        try:
+            reply = callback()
+            result[name] = reply if reply is not None else {"status": "stop sent"}
+        except Exception as exc:
+            result[name] = {"error": str(exc)}
+    return result
+
+
 def start_control_listener():
     server = _ControlHTTPServer((CONTROL_HOST, CONTROL_PORT), _ControlHTTPHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"Control bridge (HTTP) listening on http://{CONTROL_HOST}:{CONTROL_PORT}  (GET /health, POST /command)")
+    return server
 
-start_control_listener()
+control_server = start_control_listener()
+tk.Button(root, text="STOP ALL (restart to resume)", command=stop_all).pack(pady=5)
 
 # ================= Shared "dynamic" params for visualization =================
 _dyn_band_half = BAND_BASE
@@ -1035,6 +1062,7 @@ def visualization_tick():
     if not RUNNING:
         return
 
+    mode_label.config(text=f"Mode: {MODE}" + (" (STOPPED)" if MOTION_INHIBITED.is_set() else ""))
     with frame_lock:
         dL = None if latest_left is None else latest_left.copy()
         dR = None if latest_right is None else latest_right.copy()
@@ -1351,7 +1379,10 @@ threading.Thread(target=autonomous_loop, daemon=True).start()
 def on_close():
     global RUNNING
     RUNNING = False
-    stop()
+    stop_all()
+    control_server.shutdown()
+    control_server.server_close()
+    arm_service.close()
     try:
         arduino.close()
     except Exception:

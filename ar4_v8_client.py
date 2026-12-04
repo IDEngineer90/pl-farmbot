@@ -265,7 +265,9 @@ class AR4RobotV8(ARRobot):
         ext-axis reading back instead, so a J1-J6-only move leaves
         J7/J8/J9 wherever they actually are.
         """
-        ext = self.get_ext_axes() or [0, 0, 0]
+        ext = self.get_ext_axes()
+        if ext is None or len(ext) != 3:
+            raise RuntimeError("could not read external axes; refusing to substitute zero targets")
 
         self.send_json({
             "cmd": "move_joints",
