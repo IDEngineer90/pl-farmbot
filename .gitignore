@@ -1,0 +1,36 @@
+# Compiled/build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.pyd
+
+# Local-only Claude Code settings (may carry machine-specific permission grants)
+.claude/settings.local.json
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime-generated data (captures, history, calibration datasets) - not source
+captures/
+history/
+calibration/
+
+# OS cruft
+.DS_Store
+Thumbs.db
+
+# Chris Annin / Annin Robotics' own files (AR4.py under its permissive
+# redistribution notice, Ar/ and ARrobots/ under the Annin Robotics Open
+# Source Non-Commercial License - see Ar/LICENSE.txt) - kept locally
+# since ar4_v8_client.py/hermes_plugin's tools.py import from ARrobots/,
+# but deliberately not pushed to this public repo. Anyone cloning this
+# repo needs to fetch ARrobots/ARrobot.py themselves (from
+# https://github.com/Annin-Robotics/ar4-hmi) before ar4_v8_client.py or
+# the rover_control Hermes plugin will import successfully.
+AR4.py
+/Ar/
+/ARrobots/
+1.ar4
+AR4_teensy41_sketch_v6.5.ino

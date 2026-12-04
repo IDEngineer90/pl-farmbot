@@ -1,0 +1,30 @@
+{
+  "mission": [
+    {
+      "id": "wp_1",
+      "type": "goto",
+      "lat": 0.0,
+      "lon": 0.0,
+      "radius_m": 1.5
+    },
+    {
+      "id": "arm_task_1",
+      "type": "action",
+      "steps": [
+        {
+          "action": "move_j",
+          "x": 200.0, "y": 0.0, "z": 150.0,
+          "rz": 0.0, "ry": 90.0, "rx": 0.0,
+          "speed_type": "p", "speed_val": 40.0
+        }
+      ]
+    },
+    {
+      "id": "wp_2",
+      "type": "goto",
+      "lat": 0.0,
+      "lon": 0.0,
+      "radius_m": 1.5
+    }
+  ]
+}

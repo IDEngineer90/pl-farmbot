@@ -1,0 +1,65 @@
+name: rover_control
+version: 0.1.0
+description: >
+  Controls the farm rover's two subsystems - the mobile platform
+  (PL3.7.py, via a local loopback bridge) and the AR4 arm + gripper
+  (direct ARRobot/ARNano connection, matching how planting_sequence.py's
+  own AR4 sequences already open a short-lived Teensy connection per call).
+provides_tools:
+  - platform_get_status
+  - platform_get_gps   # STUBBED - hardcoded data, see tools.py's comment block
+  - platform_drive
+  - platform_stop
+  - platform_set_precision
+  - platform_third_motor
+  - platform_set_third_speed
+  - platform_capture_image
+  - platform_get_depth
+  - platform_describe_image   # Moondream via Ollama on a separate machine, not the Pi
+  - mission_create
+  - mission_start
+  - mission_pause      # also stops the platform - real safety action, not cosmetic
+  - mission_resume
+  - mission_cancel      # also stops the platform
+  - mission_get_progress
+  - mission_start_current_task
+  - mission_complete_task   # also writes a robot_log_event record automatically
+  - mission_reset
+  - robot_log_event   # permanent history record, never auto-deleted
+  - robot_stop        # combined platform_stop + arm_stop in one call
+  - arm_get_pose
+  - arm_get_joints
+  - arm_move_joints
+  - arm_move_cartesian
+  - arm_get_ext_axes   # J7/J8/J9 carriage - separate from the 6-DOF arm's J1-J6
+  - arm_move_ext_axes
+  - arm_home   # real homing sequence - J9, then J7+J8, then J2, then J1+J3+J4+J5+J6
+  - arm_home_ordered   # "ordered homing" - specific joint(s), one axis at a time, safe order enforced
+  - arm_home_joints     # specific joint(s) together in one move, NO ordering guard - non-digger setups only
+  - arm_stop
+  - arm_gripper_open
+  - arm_gripper_close
+requires_env:
+  - ROVER_PROJECT_DIR
+
+# ARrobots/ARrobot.py (the vendored AR4 client) imports pyserial - without
+# this declared, Hermes's plugin loader fails with "No module named
+# 'serial'" and the WHOLE plugin fails to register (all 27 tools, not just
+# the arm ones), since tools.py imports ARrobots at module load time.
+# `hermes plugins enable` resolves/installs this into the plugin's own
+# dependency environment - a running gateway/dashboard process still needs
+# `hermes gateway restart` afterward to actually pick it up.
+python_dependencies:
+  - "pyserial>=3.5,<4"
+
+# NOT in this list, deliberately (see README.md in this folder):
+#   - run_dig_sequence / run_seedling_program: still call the OLD
+#     ar4_home_789_run.py client, not yet migrated to ARRobot/AR4RobotV8.
+#     (Homing itself HAS been migrated - see arm_home above, which uses
+#     the JSON calibrate() command instead of that script's old "LL" one.)
+#   - calibrate/update_params/config_ext_axis/zero_j7-9: setup-only, bench-test
+#     territory (see ar4_v8_bringup.py) - never LLM-callable. (Normal J7/J8/J9
+#     motion IS callable - see arm_move_ext_axes/arm_get_ext_axes above - just
+#     not re-configuring the axis length/rotation/steps or re-zeroing it.)
+#   - platform_drive/platform_third_motor sent for longer than a short pulse:
+#     the firmware bridge itself caps duration at BRIDGE_MAX_PULSE_S (2s).

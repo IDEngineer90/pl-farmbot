@@ -1,0 +1,544 @@
+# schemas.py - one JSON-schema dict per tool. The "description" fields are
+# what the LLM actually reads to decide when to call each tool - kept
+# specific about what each one does and does NOT do (bounded pulse,
+# read-only, etc.) rather than generic, since that's exactly the kind of
+# detail that prevents a tool being mis-used.
+
+TOOL_SCHEMAS = {
+
+    "platform_get_status": {
+        "name": "platform_get_status",
+        "description": (
+            "Read the mobile platform's current mode (AUTO/MANUAL), "
+            "precision-mode state, last drive command sent, and whether "
+            "GPS has a position fix. Read-only, no motion. Does NOT "
+            "include obstacle distances yet."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "platform_get_gps": {
+        "name": "platform_get_gps",
+        "description": (
+            "Read the platform's GPS/RTK position and heading. STUBBED: "
+            "the real RTK unit is currently damaged and disconnected (see "
+            "gnss_rtk.py's _GNSSDisabled stub in PL3.7.py) - this returns "
+            "fixed placeholder data, not a live reading, until the "
+            "hardware is repaired and this tool is switched over to real "
+            "data. The response always carries \"mock\": true so this is "
+            "never mistaken for a live fix."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "platform_drive": {
+        "name": "platform_drive",
+        "description": (
+            "Pulse the platform's wheels in one direction for a short, "
+            "BOUNDED duration (max 2 seconds, enforced by the bridge "
+            "regardless of what is requested) then auto-stop. This is a "
+            "single short pulse, not continuous driving - call it again "
+            "to keep moving, checking status/surroundings between calls. "
+            "Only takes effect in MANUAL mode."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["forward", "back", "left", "right"]},
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 2.0,
+                               "description": "Pulse length in seconds, capped at 2.0."}
+            },
+            "required": ["direction"]
+        }
+    },
+
+    "platform_stop": {
+        "name": "platform_stop",
+        "description": "Immediately stop the platform's wheels.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "platform_set_precision": {
+        "name": "platform_set_precision",
+        "description": "Turn the platform's precision (slow/fine) driving mode on or off.",
+        "parameters": {
+            "type": "object",
+            "properties": {"on": {"type": "boolean"}},
+            "required": ["on"]
+        }
+    },
+
+    "platform_third_motor": {
+        "name": "platform_third_motor",
+        "description": (
+            "Pulse the third motor (digger auger) in one direction for a "
+            "short, BOUNDED duration (max 2 seconds, enforced by the "
+            "bridge). Not continuous - call again to keep it running."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["up", "down"]},
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 2.0}
+            },
+            "required": ["direction"]
+        }
+    },
+
+    "platform_set_third_speed": {
+        "name": "platform_set_third_speed",
+        "description": "Set the third motor's speed preset for subsequent platform_third_motor calls.",
+        "parameters": {
+            "type": "object",
+            "properties": {"speed": {"type": "string", "enum": ["slow", "medium", "fast"]}},
+            "required": ["speed"]
+        }
+    },
+
+    "platform_capture_image": {
+        "name": "platform_capture_image",
+        "description": (
+            "Capture one color + depth frame pair from the robot's "
+            "eye-in-hand RealSense camera and save them as image files. "
+            "Returns a capture_id along with color_image_path and "
+            "depth_image_path (a colorized depth visualization) - hand "
+            "color_image_path to a vision/object-recognition tool to get "
+            "labels and pixel locations, then call platform_get_depth "
+            "with THIS capture_id and a pixel from that result to get the "
+            "real-world distance there. Each capture_id stays valid for a "
+            "few minutes and is then discarded - if platform_get_depth "
+            "says it's unknown/expired, capture again. Does not move "
+            "anything."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "platform_get_depth": {
+        "name": "platform_get_depth",
+        "description": (
+            "Get the real-world distance (meters) at a pixel (x, y) in "
+            "the color image from a SPECIFIC platform_capture_image call, "
+            "identified by capture_id - always pass the capture_id that "
+            "call returned, not an assumption that it was the most recent "
+            "one. Fails if that capture_id is unknown/expired or the "
+            "pixel has no valid depth reading."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "capture_id": {"type": "string", "description": "From a prior platform_capture_image call."},
+                "x": {"type": "integer", "description": "Pixel column in that capture's color image."},
+                "y": {"type": "integer", "description": "Pixel row in that capture's color image."}
+            },
+            "required": ["capture_id", "x", "y"]
+        }
+    },
+
+    "platform_describe_image": {
+        "name": "platform_describe_image",
+        "description": (
+            "Get a natural-language description of an image from Moondream "
+            "(a vision-language model running via Ollama on a separate "
+            "machine on the network, NOT on the robot). Independently "
+            "callable - image_path is optional: omit it and this captures "
+            "a fresh color image itself first (same camera/bridge as "
+            "platform_capture_image); pass it to describe a SPECIFIC "
+            "earlier capture instead (color_image_path for the real scene, "
+            "or depth_image_path for a false-color depth visualization - "
+            "the tool automatically warns the model when it's the latter "
+            "so it doesn't report fake colors). Optionally pass a specific "
+            "question instead of the generic default. Fails if that image "
+            "file has since been evicted (same lifetime as "
+            "platform_get_depth's capture_id - capture again if so) or the "
+            "remote Moondream/Ollama server is unreachable."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "image_path": {
+                    "type": "string",
+                    "description": "Optional - color_image_path/depth_image_path from a prior platform_capture_image result. Omit to capture a fresh color image automatically."
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Optional - defaults to a generic scene description prompt."
+                }
+            },
+            "required": []
+        }
+    },
+
+    "mission_create": {
+        "name": "mission_create",
+        "description": (
+            "Define a brand-new mission from an explicit list of tasks "
+            "(same shape as mission.json: each task has id/type, plus "
+            "lat/lon/radius_m for a 'goto' or steps for an 'action'), "
+            "instead of using the mission.json file on disk. Does not "
+            "touch mission.json itself. Sets mission status to "
+            "not_started - call mission_start to actually begin it."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "minItems": 1,
+                    "description": "List of task objects, same shape as mission.json's \"mission\" array."
+                }
+            },
+            "required": ["tasks"]
+        }
+    },
+
+    "mission_start": {
+        "name": "mission_start",
+        "description": (
+            "Begin the current mission (status -> running). Required "
+            "before mission_start_current_task/mission_complete_task will "
+            "do anything - both are rejected while the mission is "
+            "not_started, paused, cancelled, or completed. Fails if the "
+            "mission was cancelled or already completed - create or reset "
+            "one first."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_pause": {
+        "name": "mission_pause",
+        "description": (
+            "Pause the running mission AND actually stop the platform "
+            "(not just a status flag) - a real safety action, not "
+            "cosmetic. Task-level calls (mission_start_current_task/"
+            "mission_complete_task) are rejected while paused. Fails if "
+            "the mission isn't currently running."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_resume": {
+        "name": "mission_resume",
+        "description": (
+            "Resume a paused mission (status -> running). Does NOT "
+            "restart any motion itself - that's a separate, explicit next "
+            "step (drive/arm move, or mission_start_current_task). Fails "
+            "if the mission isn't currently paused."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_cancel": {
+        "name": "mission_cancel",
+        "description": (
+            "Cancel the mission entirely (status -> cancelled) and stop "
+            "the platform. Permanent for this mission - mission_resume "
+            "won't bring it back; mission_create or mission_reset starts "
+            "a new one."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_get_progress": {
+        "name": "mission_get_progress",
+        "description": (
+            "Read full mission state: mission-level status (not_started/"
+            "running/paused/cancelled/completed), which task is current, "
+            "its full definition and status, how many tasks are done/"
+            "failed out of the total, and every task's status. Read-only."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_start_current_task": {
+        "name": "mission_start_current_task",
+        "description": "Mark the current mission task in_progress. Call this when starting work on it; safe to call again if already in_progress. Requires the mission itself to be running (mission_start first).",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "mission_complete_task": {
+        "name": "mission_complete_task",
+        "description": (
+            "Mark the current mission task done/failed/skipped and "
+            "advance to the next task (marking the mission itself "
+            "completed if that was the last one). Also automatically "
+            "writes a robot_log_event record (task 'mission:<task_id>') "
+            "so mission progress and the permanent history log never "
+            "need two separate calls - pass capture_id here too if you "
+            "have evidence to archive with it. Does NOT retry a failed "
+            "task automatically - that decision is yours. Requires the "
+            "mission to be running."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "outcome": {"type": "string", "enum": ["done", "failed", "skipped"]},
+                "notes": {"type": "string"},
+                "capture_id": {"type": "string", "description": "Optional - from a recent platform_capture_image call."}
+            },
+            "required": ["outcome"]
+        }
+    },
+
+    "mission_reset": {
+        "name": "mission_reset",
+        "description": "Reload mission.json and reset EVERY task back to pending - for starting the same mission over from scratch, not for resuming one. Use carefully.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "robot_log_event": {
+        "name": "robot_log_event",
+        "description": (
+            "Permanently record a significant moment - a completed or "
+            "failed task step, or any notable event worth keeping - for "
+            "history, reviewing what the agent did, and future agent "
+            "development. Unlike platform_capture_image's results (which "
+            "expire after a few minutes), this is never auto-deleted. "
+            "Pass a capture_id from a still-recent platform_capture_image "
+            "call to archive that evidence alongside the record; omit it "
+            "for a plain text event. If that capture_id has already "
+            "expired, the event is still logged, just without images - "
+            "use this for things actually worth keeping, not routine "
+            "status checks (use platform_get_status/robot_stop results "
+            "for those instead)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "What this event is about, e.g. 'seedling_grab' or 'waypoint_2_arrival'."},
+                "outcome": {"type": "string", "enum": ["success", "failure", "info"]},
+                "notes": {"type": "string", "description": "Free-text detail."},
+                "capture_id": {"type": "string", "description": "Optional - from a recent platform_capture_image call, to archive its images with this record."}
+            },
+            "required": ["task", "outcome"]
+        }
+    },
+
+    "robot_stop": {
+        "name": "robot_stop",
+        "description": (
+            "Immediately stop EVERYTHING - platform wheels, third motor, "
+            "and the AR4 arm, in one call. Use this any time something "
+            "needs to stop right now and you don't want to figure out "
+            "which subsystem is moving. Combines platform_stop + arm_stop; "
+            "call those individually only if you specifically want one "
+            "subsystem left alone."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_get_pose": {
+        "name": "arm_get_pose",
+        "description": "Read the AR4 arm's current Cartesian pose [x, y, z, rx, ry, rz] in mm/degrees. Read-only.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_get_joints": {
+        "name": "arm_get_joints",
+        "description": "Read the AR4 arm's current J1-J6 joint angles in degrees. Read-only.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_move_joints": {
+        "name": "arm_move_joints",
+        "description": (
+            "Move the AR4 arm to absolute J1-J6 joint angles (degrees). "
+            "Rejected (not clamped) if any angle is outside this robot's "
+            "real calibrated axis limits - call arm_get_joints first if "
+            "unsure of a safe starting point."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "joints": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6},
+                "speed": {"type": "number", "minimum": 1, "maximum": 100, "default": 25,
+                          "description": "Percent of max speed."}
+            },
+            "required": ["joints"]
+        }
+    },
+
+    "arm_move_cartesian": {
+        "name": "arm_move_cartesian",
+        "description": (
+            "Move the AR4 arm to an absolute Cartesian pose [x,y,z,rx,ry,rz] "
+            "in mm/degrees (joint-interpolated, firmware solves inverse "
+            "kinematics). Only a loose reach sanity-check is done here, not "
+            "exact reachability - the firmware itself will reject an "
+            "actually-unreachable pose with a kinematic error."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+                "rx": {"type": "number"}, "ry": {"type": "number"}, "rz": {"type": "number"},
+                "speed": {"type": "number", "minimum": 1, "maximum": 100, "default": 25}
+            },
+            "required": ["x", "y", "z", "rx", "ry", "rz"]
+        }
+    },
+
+    "arm_get_ext_axes": {
+        "name": "arm_get_ext_axes",
+        "description": (
+            "Read the AR4's external axes (J7/J8/J9 - a dig/slide "
+            "carriage mechanism, separate from the 6-DOF arm's J1-J6) "
+            "current position. Units: 0 = homed at the limit switch, "
+            "the firmware's configured axisLimPos (from config_ext_axis) "
+            "= fully extended - not raw motor steps or mm."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_move_ext_axes": {
+        "name": "arm_move_ext_axes",
+        "description": (
+            "Move the AR4's external axes (J7/J8/J9 carriage) to "
+            "absolute positions, independent of the 6-DOF arm's J1-J6 "
+            "pose (moving one never moves the other). Any of j7/j8/j9 "
+            "left out holds that axis at its current reading instead of "
+            "moving it - call arm_get_ext_axes first if unsure. Units "
+            "are the same as arm_get_ext_axes (0 = home, axisLimPos = "
+            "fully extended). Rejected (not clamped) if a given value is "
+            "outside [0, axisLimPos] for that axis - this bound comes "
+            "from this robot's saved config and is a loose sanity check, "
+            "not independently bench-confirmed; the firmware's own limit "
+            "switches are the real guard."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "j7": {"type": "number"},
+                "j8": {"type": "number"},
+                "j9": {"type": "number"},
+                "speed": {"type": "number", "minimum": 1, "maximum": 100, "default": 25,
+                          "description": "Percent of max speed."}
+            },
+            "required": []
+        }
+    },
+
+    "arm_home": {
+        "name": "arm_home",
+        "description": (
+            "Run the AR4's full homing/calibration sequence - a REAL, "
+            "physical action that drives axes to their limit switches, "
+            "not cosmetic. Runs in the one fixed, collision-safe order: "
+            "J9 alone, then J7+J8 together, then J2 alone (must run "
+            "before J1), then J1+J3+J4+J5+J6 together. Required before "
+            "trusting any absolute joint/pose/ext-axis reading or move "
+            "after a power cycle or if positions look wrong - the arm "
+            "has no absolute position sensors, only step counts from "
+            "wherever it last homed. Takes up to several minutes. Make "
+            "sure the arm's path to each limit switch is clear of "
+            "obstacles/people before calling this."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_ext_axes": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "If false, skips homing J9 and J7/J8 (the "
+                        "dig/slide carriage) and only homes the 6-DOF "
+                        "arm (J1-J6)."
+                    )
+                }
+            },
+            "required": []
+        }
+    },
+
+    "arm_home_ordered": {
+        "name": "arm_home_ordered",
+        "description": (
+            "\"Ordered homing\": home one or more SPECIFIC joints "
+            "independently (J1-J9 - J1-J6 are the 6-DOF arm, J7/J8/J9 "
+            "are the dig/slide carriage), instead of arm_home's full "
+            "sequence. A REAL, physical action that drives each selected "
+            "axis to its limit switch - not cosmetic. Each requested "
+            "joint is homed ONE AT A TIME, never combined with another "
+            "axis in the same move, always in the fixed order "
+            "9,7,8,2,1,3,4,5,6 regardless of what order they're listed "
+            "in - this guarantees J2 is always homed before J1 when both "
+            "are requested, since homing them together risks a physical "
+            "collision on this robot while it's set up as a digger. "
+            "Prefer arm_home for a full homing pass (faster - batches "
+            "axes already confirmed safe together); use this to rehome "
+            "one joint whose position looks wrong, or an arbitrary "
+            "combination, without disturbing the rest, while still "
+            "getting that safety ordering. If the robot is NOT currently "
+            "set up as a digger, arm_home_joints is also available and "
+            "skips this ordering/splitting - faster, but only use it "
+            "when you're sure that collision geometry doesn't apply. "
+            "Make sure each selected joint's path to its limit switch is "
+            "clear of obstacles/people first."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "joints": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1, "maximum": 9},
+                    "minItems": 1,
+                    "description": "Which joints to home (1-9), any order/combination - duplicates ignored."
+                }
+            },
+            "required": ["joints"]
+        }
+    },
+
+    "arm_home_joints": {
+        "name": "arm_home_joints",
+        "description": (
+            "Home a single joint, or any number of joints together "
+            "(J1-J9 - J1-J6 are the 6-DOF arm, J7/J8/J9 are the "
+            "dig/slide carriage), in ONE combined move - exactly the "
+            "set given, no forced order, no splitting. A REAL, physical "
+            "action that drives each selected axis to its limit switch - "
+            "not cosmetic. USE ONLY WHEN THE ROBOT IS NOT CURRENTLY SET "
+            "UP AS A DIGGER: unlike arm_home_ordered, this does NOT guard "
+            "against homing J1 and J2 together, which risks a physical "
+            "collision when the dig/slide carriage is attached. If "
+            "you're not certain of the current setup, or the robot IS "
+            "set up for digging, use arm_home_ordered or arm_home "
+            "instead. Make sure every selected joint's path to its "
+            "limit switch is clear of obstacles/people first."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "joints": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1, "maximum": 9},
+                    "minItems": 1,
+                    "description": "Which joints to home together (1-9), any combination - duplicates ignored."
+                }
+            },
+            "required": ["joints"]
+        }
+    },
+
+    "arm_stop": {
+        "name": "arm_stop",
+        "description": (
+            "Immediately abort any in-progress AR4 arm move - a real, "
+            "firmware-confirmed soft stop (teensy81.ino handles it the "
+            "moment it's read, even mid-move), not a cosmetic no-op."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_gripper_open": {
+        "name": "arm_gripper_open",
+        "description": "Open the AR4's gripper.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_gripper_close": {
+        "name": "arm_gripper_close",
+        "description": "Close the AR4's gripper.",
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+}

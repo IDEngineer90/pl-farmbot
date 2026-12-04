@@ -1,0 +1,433 @@
+{
+  "poses_verified": false,
+  "robot_pose_convention_verified": false,
+  "move_joints_blocks_until_complete_verified": false,
+  "board_size_measured": false,
+  "camera_serial": "",
+  "teensy_port": "/dev/ttyACM0",
+  "teensy_baud": 115200,
+  "robot_timeout_s": 120,
+  "base_frame": "ar4_base",
+  "hand_frame": "ar4_j6_flange",
+  "robot_rotation_convention": "Rx@Ry@Rz_degrees",
+  "carriage": {
+    "mode": "fixed_during_session",
+    "x_mm": null,
+    "y_mm": null,
+    "note": "Record actual fixed settings; do not move carriage/base or board during collection."
+  },
+  "board": {
+    "type": "chessboard",
+    "inner_corners": [
+      9,
+      6
+    ],
+    "square_size_mm": 25.0
+  },
+  "output_root": "calibration/hand_eye",
+  "speed_percent": 20,
+  "settle_s": 1.0,
+  "discard_frames": 10,
+  "stationary_translation_mm": 0.5,
+  "stationary_rotation_deg": 0.2,
+  "max_reprojection_error_px": 1.0,
+  "quality": {
+    "min_fit_samples": 10,
+    "min_validation_samples": 3,
+    "min_rotation_span_deg": 15.0,
+    "min_rotation_axis_ratio": 0.1,
+    "max_fit_translation_mean_mm": 5.0,
+    "max_fit_translation_max_mm": 15.0,
+    "max_fit_rotation_mean_deg": 1.0,
+    "max_fit_rotation_max_deg": 3.0,
+    "max_validation_translation_mm": 10.0,
+    "max_validation_rotation_deg": 2.0
+  },
+  "poses": [
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        0,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        -30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        0,
+        60,
+        30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        0,
+        60,
+        -30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        0,
+        90,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        20,
+        -20,
+        0,
+        30,
+        0
+      ],
+      "role": "validation"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        0,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        -30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        0,
+        60,
+        30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        0,
+        60,
+        -30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        0,
+        90,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        -35,
+        20,
+        -20,
+        0,
+        30,
+        0
+      ],
+      "role": "validation"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        0,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        -30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        0,
+        60,
+        30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        0,
+        60,
+        -30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        0,
+        90,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        35,
+        20,
+        -20,
+        0,
+        30,
+        0
+      ],
+      "role": "validation"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        0,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        -30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        0,
+        60,
+        30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        0,
+        60,
+        -30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        0,
+        90,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        40,
+        -35,
+        0,
+        30,
+        0
+      ],
+      "role": "validation"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        0,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        -30,
+        60,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        0,
+        60,
+        30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        0,
+        60,
+        -30
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        0,
+        90,
+        0
+      ],
+      "role": "fit"
+    },
+    {
+      "joints_deg": [
+        0,
+        5,
+        -10,
+        0,
+        30,
+        0
+      ],
+      "role": "validation"
+    }
+  ]
+}

@@ -1,0 +1,1368 @@
+#!/usr/bin/env python3
+# PL3 v5 - Single-file:
+# Tkinter UI + RealSense depth (1 or 2 cameras) + RTK navigation + avoid/rejoin
+#
+# FIXES / UPDATES:
+# ? OpenCV window pops immediately: visualization runs via Tk root.after() (main thread), NOT a daemon thread
+# ? Two cameras: the one whose serial ends with "3601" is treated as the RIGHT camera
+# ? Smarter weighted steering on fused model (GPS goal + vision free-space bias)
+# ? Speed-aware ROI (dynamic band height + obstacle threshold) applied to BOTH cameras
+# ? Command de-bounce to Arduino (no resending same cmd)
+# ? Precision button sends 'P' (Arduino must implement toggle)
+# ? "Run AR4 Dig Sequence" button: calls ar4_home_789_run.py's homing() +
+#   move_ext_axes_steps()/move_ext_axis_steps() (own file, own serial
+#   connection to the Teensy) to home then jog J7+J8 (25000/500 steps)
+#   and J9 (1000 steps) into dig position, then send("3") to the base
+#   Arduino to activate the third motor. Runs in a background thread so
+#   it doesn't block the UI.
+
+import os
+import threading
+import numpy as np
+import pyrealsense2 as rs
+import cv2
+import tkinter as tk
+import time
+import serial
+# import gnss_rtk  # GPS/RTK hardware damaged - disabled for now.
+#   gnss_rtk.py opens the RTK serial port at import time, so with the unit
+#   unplugged this import raised and the whole app (incl. manual steering)
+#   never started. Re-enable this line and delete the _GNSSDisabled stub
+#   below once the RTK unit is repaired.
+import planting_sequence
+import serial_ports
+from mission_tracker import MissionTracker
+
+
+class _GNSSDisabled:
+    """Stand-in for the gnss_rtk module while the GPS is out of service.
+    lat/lon stay None, so autonomous_loop's own gps_steer_ok check fails
+    and it falls back to vision-only navigation - the AUTO state machine
+    is otherwise untouched. Manual steering never used GPS at all."""
+    lat = None
+    lon = None
+    last_gga_ts = 0.0
+    last_hpr_ts = 0.0
+    fix_quality = 0
+    sats = 0
+    hdop = None
+    MISSION = []
+    waypoint_index = 0
+
+    @staticmethod
+    def haversine(lat1, lon1, lat2, lon2):
+        return 0.0
+
+    @staticmethod
+    def bearing(lat1, lon1, lat2, lon2):
+        return 0.0
+
+    @staticmethod
+    def angle_error(target, current):
+        return 0.0
+
+    @staticmethod
+    def get_heading(lat_v, lon_v):
+        return None
+
+
+gnss_rtk = _GNSSDisabled()
+
+# ================= CONFIG =================
+ARDUINO_BAUD = 9600
+
+# Set ARDUINO_MOCK=1 to run with no real Arduino plugged in at all - lets
+# the HTTP control bridge, Hermes plugin tool calls, and mission tracking
+# be exercised end-to-end (platform_drive/stop/etc. just log what WOULD
+# have been sent) without hardware present. Unset it (or set it to 0) to
+# go back to the real auto-detected connection below - nothing else in
+# this file needs to change either way, same pattern as the GPS stub
+# above.
+ARDUINO_MOCK = os.environ.get("ARDUINO_MOCK", "").lower() in ("1", "true", "yes")
+
+if not ARDUINO_MOCK:
+    # Auto-detected (the Arduino identifies itself with "PLBASE" - see the
+    # 'I' case in IDGPMotorAccelWithDigger.ino), not a fixed /dev/ttyUSBx:
+    # that numbering isn't stable across reboots/replugs (see
+    # serial_ports.py). Set the ARDUINO_PORT env var to pin it if
+    # auto-detection ever picks wrong.
+    ARDUINO_PORT = serial_ports.find_arduino_port(baud=ARDUINO_BAUD)
+
+BASE_SAFE_DISTANCE = 0.60
+STOP_DISTANCE = 0.25
+WAYPOINT_RADIUS = 0.20
+
+MODE = "MANUAL"
+RUNNING = True
+
+TURN_SIGN = 1  # set -1 if GPS turn direction is reversed
+
+# Avoid motion pattern
+AVOID_TURN_SEC = 0.6
+AVOID_FWD_SEC  = 1.2
+CLEAR_FRAMES_REQUIRED = 4
+
+# Steering motion pattern (prevents endless spin)
+STEER_TURN_SEC = 0.30
+STEER_FWD_SEC  = 0.70
+STEER_DEADBAND_DEG = 12.0
+REJOIN_ALIGN_DEG = 12.0
+
+# Speed-aware ROI
+BAND_MIN = 40
+BAND_MAX = 120
+BAND_BASE = 60
+BAND_GAIN_PER_MPS = 35
+
+THRESH_BASE = BASE_SAFE_DISTANCE
+THRESH_GAIN_PER_MPS = 0.35
+THRESH_MAX = 1.40
+
+# Weighted steering (vision bias)
+VISION_BIAS_GAIN_DEG = 18.0   # tune 10..30
+VISION_WEIGHT_CLEAR = 0.12    # always-on small bias even when clear
+
+# Edge detection (debug + closest ROI)
+MIN_SEG_WIDTH_PX = 8
+
+# Debug
+DEBUG_AUTO = True
+DEBUG_EVERY_N = 1
+
+# OpenCV window settings (helps it appear immediately)
+WIN_NAME = "Depth Wide (Left|Right)"
+cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+
+# ================= SERIAL =================
+
+class _MockArduino:
+    """Stands in for the real base-Arduino connection when ARDUINO_MOCK is
+    set. Only .write()/.close() are ever called on `arduino` elsewhere in
+    this file, so that's all this needs to cover."""
+    def write(self, data):
+        print(">> [MOCK ARDUINO]", data)
+
+    def close(self):
+        pass
+
+
+if ARDUINO_MOCK:
+    print("ARDUINO_MOCK=1 - running WITHOUT a real Arduino connection.")
+    arduino = _MockArduino()
+else:
+    arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+    time.sleep(2)
+
+last_cmd = None
+last_heartbeat = 0.0
+
+def send(cmd: str):
+    """Send ONLY if changed (prevents Arduino accel reset)."""
+    global last_cmd
+    if cmd != last_cmd:
+        arduino.write((cmd + "\n").encode())
+        last_cmd = cmd
+        print(">>", cmd)
+
+def stop():
+    """Stop only once."""
+    global last_cmd
+    if last_cmd != "S":
+        arduino.write(b"S\n")
+        last_cmd = "S"
+        print(">> S")
+
+def send_heartbeat():
+    """Heartbeat without breaking command de-bounce."""
+    global last_heartbeat
+    if time.time() - last_heartbeat > 0.2:
+        arduino.write(b"H\n")
+        last_heartbeat = time.time()
+
+# ================= AR4 DIG / SEEDLING SEQUENCES =================
+# The actual sequence logic (homing, dig moves, .ar4 program execution,
+# seedling find/grab) now lives in planting_sequence.py - these just
+# spawn it in a background thread so it doesn't block the Tk UI, passing
+# this file's send() through since the digger's third motor is on the
+# base Arduino connection PL3.7.py owns, not the Teensy.
+def start_ar4_homing():
+    """Kick off planting_sequence.run_ar4_homing() in the background so
+    it doesn't block the Tk UI thread. Applies calibration + homes all
+    AR4 axes - press this at least once per Teensy power-up/USB
+    reconnect before running the seedling program (which no longer
+    homes itself - see run_ar4_homing()'s docstring)."""
+    threading.Thread(target=planting_sequence.run_ar4_homing, daemon=True).start()
+
+
+def start_dig_sequence():
+    """Kick off planting_sequence.run_ar4_dig_sequence() in the
+    background so it doesn't block the Tk UI thread while the AR4
+    homes/moves."""
+    threading.Thread(target=planting_sequence.run_ar4_dig_sequence, args=(send,), daemon=True).start()
+
+
+def start_ar4_seedling_program():
+    """Kick off planting_sequence.run_ar4_seedling_program() in the
+    background so it doesn't block the Tk UI thread."""
+    threading.Thread(target=planting_sequence.run_ar4_seedling_program,
+                      args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
+
+
+def start_ar4_seedling_program_hardcoded():
+    """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
+    the background - same 10 moves as 1.ar4, hardcoded instead of loaded
+    from the file (see that function's docstring for why)."""
+    threading.Thread(target=planting_sequence.run_ar4_seedling_program_hardcoded,
+                      args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
+
+# ================= REALSENSE (1 or 2 cameras) =================
+ctx = rs.context()
+devs = ctx.query_devices()
+serials_all = [d.get_info(rs.camera_info.serial_number) for d in devs]
+
+if len(serials_all) < 1:
+    raise RuntimeError("No RealSense cameras detected")
+
+# Use up to 2 cameras
+serials = serials_all[:2]
+print("Detected RealSense serials:", serials)
+
+# IMPORTANT: serial ending with 3601 is RIGHT camera
+RIGHT_SUFFIX = "3601"
+
+def order_serials_left_right(serial_list):
+    if len(serial_list) < 2:
+        return serial_list[0], None
+    s0, s1 = serial_list[0], serial_list[1]
+    if s0.endswith(RIGHT_SUFFIX) and not s1.endswith(RIGHT_SUFFIX):
+        left, right = s1, s0
+    elif s1.endswith(RIGHT_SUFFIX) and not s0.endswith(RIGHT_SUFFIX):
+        left, right = s0, s1
+    else:
+        # If ambiguous (both/none match), keep original order as (left,right)
+        left, right = s0, s1
+    return left, right
+
+left_serial, right_serial = order_serials_left_right(serials)
+print("Camera assignment:", "LEFT =", left_serial, "| RIGHT =", right_serial)
+
+pipelines = {}     # serial -> pipeline
+depth_scales = {}  # serial -> scale
+
+def start_camera(serial_num, enable_color=False):
+    pipe = rs.pipeline()
+    cfg = rs.config()
+    cfg.enable_device(serial_num)
+    cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+    if enable_color:
+        cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+    profile = pipe.start(cfg)
+    scale = profile.get_device().first_depth_sensor().get_depth_scale()
+    return pipe, scale
+
+# LEFT also doubles as the eye-in-hand camera (this robot has exactly one
+# RealSense, mounted at J6). It runs DEPTH-ONLY here, same as before this
+# was ever shared with planting_sequence.py - two earlier attempts at
+# sharing it both stalled the obstacle-avoidance feed:
+#   1. capture_eye_in_hand_frame() opening its own second pipeline on the
+#      same device -> "Device or resource busy" (RealSense won't stream
+#      one physical camera from two pipelines at once).
+#   2. Keeping color enabled continuously on this shared pipeline so
+#      get_latest_eye_in_hand_frame() could just read a cached frame ->
+#      the display was stuck from startup even before any AR4/detection
+#      code ran, which points at simply requesting both depth+color
+#      together exceeding this Pi's USB bandwidth for wait_for_frames()
+#      to keep up - not a processing-cost problem, since it happened
+#      regardless of whether align/color-extract work was ever done.
+# So color is now only ever added ON DEMAND: get_latest_eye_in_hand_frame()
+# briefly stops this pipeline, restarts it with color added, grabs one
+# frame, then restores it to depth-only - see camera_reconfig_lock below
+# for how that's kept safe against realsense_thread()'s own reads.
+pL, scL = start_camera(left_serial, enable_color=False)
+pipelines[left_serial] = pL
+depth_scales[left_serial] = scL
+align_left = rs.align(rs.stream.color)
+
+# Start RIGHT if exists
+if right_serial is not None:
+    pR, scR = start_camera(right_serial)
+    pipelines[right_serial] = pR
+    depth_scales[right_serial] = scR
+
+latest_left = None
+latest_right = None
+frame_lock = threading.Lock()
+
+# Held around every wait_for_frames() call on the LEFT pipeline AND
+# around get_latest_eye_in_hand_frame()'s stop/restart-with-color dance,
+# so the two never touch that pipeline at the same time (an in-flight
+# wait_for_frames() call racing a stop()/start() on the same pipeline
+# object would raise, or worse, leave it in an inconsistent state).
+camera_reconfig_lock = threading.Lock()
+
+def realsense_thread():
+    global latest_left, latest_right, RUNNING
+    while RUNNING:
+        try:
+            with camera_reconfig_lock:
+                fL = pipelines[left_serial].wait_for_frames()
+            dL = fL.get_depth_frame()
+            arrL = np.asanyarray(dL.get_data()) if dL else None
+
+            arrR = None
+            if right_serial is not None:
+                fR = pipelines[right_serial].wait_for_frames()
+                dR = fR.get_depth_frame()
+                arrR = np.asanyarray(dR.get_data()) if dR else None
+
+            with frame_lock:
+                latest_left = arrL
+                latest_right = arrR
+
+        except Exception:
+            time.sleep(0.01)
+
+threading.Thread(target=realsense_thread, daemon=True).start()
+
+_eye_in_hand_frame_id = 0
+
+def get_latest_eye_in_hand_frame():
+    """Returns (color_image_bgr_ndarray, depth_frame, intrinsics,
+    frame_id) from this robot's single RealSense camera (mounted at J6).
+    Passed into planting_sequence.py's capture_eye_in_hand_frame() so
+    that module doesn't need its own camera connection - see the big
+    comment above the LEFT pipeline setup for why this reconfigures the
+    shared pipeline on demand instead of keeping color on continuously
+    or opening a second pipeline.
+
+    This is a real, synchronous camera reconfigure (stop -> start with
+    color -> capture -> stop -> restart depth-only), so it takes a
+    noticeable moment (auto-exposure needs a few frames to settle) and
+    briefly pauses the obstacle-avoidance feed while it runs - acceptable
+    since this only happens when AR4 detection deliberately asks for a
+    frame, not continuously. frame_id increments on every real call (each
+    one is a fresh capture by construction), which is what lets
+    capture_eye_in_hand_frame()'s "wait for a new frame" check succeed
+    immediately rather than ever actually needing to wait.
+
+    Returns (None, None, None, frame_id) if no color frame came back."""
+    global _eye_in_hand_frame_id
+    with camera_reconfig_lock:
+        pipelines[left_serial].stop()
+        try:
+            cfg = rs.config()
+            cfg.enable_device(left_serial)
+            cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+            cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+            pipelines[left_serial].start(cfg)
+            try:
+                frames = None
+                for _ in range(5):  # let auto-exposure settle
+                    frames = pipelines[left_serial].wait_for_frames()
+                aligned = align_left.process(frames)
+                color_frame = aligned.get_color_frame()
+                depth_frame = aligned.get_depth_frame()
+                _eye_in_hand_frame_id += 1
+                if not color_frame:
+                    return None, None, None, _eye_in_hand_frame_id
+                color_image = np.asanyarray(color_frame.get_data())
+                intrinsics = color_frame.profile.as_video_stream_profile().intrinsics
+                return color_image, depth_frame, intrinsics, _eye_in_hand_frame_id
+            finally:
+                pipelines[left_serial].stop()
+        finally:
+            depth_cfg = rs.config()
+            depth_cfg.enable_device(left_serial)
+            depth_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+            pipelines[left_serial].start(depth_cfg)
+
+# ================= Vision helpers =================
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+def camera_sections_4(depth_u16, depth_scale, band_half_height):
+    """
+    4 vertical sections in a middle band.
+    Returns: dists[4], top, bottom, w, h
+    """
+    h, w = depth_u16.shape
+    top = max(0, h//2 - band_half_height)
+    bot = min(h, h//2 + band_half_height)
+    band = depth_u16[top:bot, :]
+
+    xs = [0, w//4, w//2, (3*w)//4, w]
+    dists = []
+    for i in range(4):
+        zone = band[:, xs[i]:xs[i+1]]
+        valid = zone[zone > 0]
+        d = (np.min(valid) * depth_scale) if valid.size else 999.0
+        dists.append(float(d))
+    return dists, top, bot, w, h
+
+def find_segments_1d(mask: np.ndarray, min_width_px: int = 6):
+    segs = []
+    in_seg = False
+    start = 0
+    for x, v in enumerate(mask):
+        if v and not in_seg:
+            in_seg = True
+            start = x
+        elif (not v) and in_seg:
+            end = x - 1
+            if (end - start + 1) >= min_width_px:
+                segs.append((start, end))
+            in_seg = False
+    if in_seg:
+        end = len(mask) - 1
+        if (end - start + 1) >= min_width_px:
+            segs.append((start, end))
+    return segs
+
+def middle_roi_edges(depth_u16, depth_scale, obs_threshold_m, min_seg_width_px=6):
+    """
+    Middle horizontal line, middle third ROI, find obstacle edges.
+    Returns: has_obs, left_edge_x, right_edge_x, closest_m, xL, xR
+    """
+    h, w = depth_u16.shape
+    line_m = depth_u16[h // 2, :].astype(np.float32) * depth_scale
+
+    xL = w // 3
+    xR = 2 * w // 3
+    roi = line_m[xL:xR]
+
+    valid = (roi > 0.05) & (roi < 6.0)
+    obs_mask = valid & (roi < obs_threshold_m)
+
+    if not np.any(obs_mask):
+        return False, None, None, 999.0, xL, xR
+
+    segs = find_segments_1d(obs_mask, min_width_px=min_seg_width_px)
+    closest = float(np.min(roi[obs_mask]))
+
+    if not segs:
+        return False, None, None, closest, xL, xR
+
+    le = xL + segs[0][0]
+    re = xL + segs[-1][1]
+    return True, le, re, closest, xL, xR
+
+def fused_left_center_right(depthL, scaleL, band_half_height, depthR=None, scaleR=None):
+    """
+    LEFT camera has 4 sections cL[0..3]
+    RIGHT camera has 4 sections cR[0..3]
+
+    One camera:
+      LEFT = cL[0]
+      CENTER = min(cL[1], cL[2])
+      RIGHT = cL[3]
+
+    Two cameras (8-wide = L[0..3] + R[0..3]):
+      LEFT   = min(L[1], L[2])
+      CENTER = min(L[2], L[3], R[0], R[1])
+      RIGHT  = min(R[2], R[3])
+    """
+    cL, topL, botL, wL, hL = camera_sections_4(depthL, scaleL, band_half_height)
+    meta = {"h": hL, "w": wL, "top": topL, "bottom": botL, "two_cam": False}
+
+    if depthR is None or scaleR is None:
+        left_dist = cL[0]
+        center_dist = min(cL[1], cL[2])
+        right_dist = cL[3]
+        return left_dist, center_dist, right_dist, cL[:], meta
+
+    cR, topR, botR, wR, hR = camera_sections_4(depthR, scaleR, band_half_height)
+    wide = cL + cR
+    meta["two_cam"] = True
+
+    left_dist = min(cL[1], cL[2])
+    center_dist = min(cL[2], cL[3], cR[0], cR[1])
+    right_dist = min(cR[2], cR[3])
+    return left_dist, center_dist, right_dist, wide, meta
+
+def fused_edges(depthL, scaleL, obs_threshold_m, depthR=None, scaleR=None):
+    """
+    Use middle-line edges from each camera; decision uses:
+      has_obs = L or R
+      closest_roi = min(closest_L, closest_R)
+    """
+    hasL, leL, reL, cL, xLL, xRL = middle_roi_edges(depthL, scaleL, obs_threshold_m, MIN_SEG_WIDTH_PX)
+    edgesL = (leL, reL, xLL, xRL)
+
+    has_obs = hasL
+    closest = cL
+    edgesR = None
+
+    if depthR is not None and scaleR is not None:
+        hasR, leR, reR, cR, xLR, xRR = middle_roi_edges(depthR, scaleR, obs_threshold_m, MIN_SEG_WIDTH_PX)
+        edgesR = (leR, reR, xLR, xRR)
+        has_obs = hasL or hasR
+        closest = min(cL, cR)
+
+    return has_obs, edgesL, edgesR, closest
+
+# ================= Weighted steering =================
+def vision_bias_deg(left_dist, right_dist):
+    """
+    + => steer RIGHT, - => steer LEFT
+    """
+    denom = (left_dist + right_dist)
+    if denom <= 1e-6:
+        return 0.0
+    ratio = (right_dist - left_dist) / denom  # [-1..1]
+    ratio = float(clamp(ratio, -1.0, 1.0))
+    return VISION_BIAS_GAIN_DEG * ratio
+
+def vision_weight(center_dist, obs_threshold_m):
+    """
+    Weight ramps up as center gets close to threshold/stop.
+    """
+    if center_dist >= obs_threshold_m:
+        return VISION_WEIGHT_CLEAR
+    span = max(0.01, obs_threshold_m - STOP_DISTANCE)
+    t = (obs_threshold_m - center_dist) / span  # 0 at threshold, 1 near stop
+    t = float(clamp(t, 0.0, 1.0))
+    return float(clamp(VISION_WEIGHT_CLEAR + 0.95 * t, 0.0, 1.0))
+
+def blended_error_deg(last_gps_err, left_dist, center_dist, right_dist, obs_threshold_m):
+    vb = vision_bias_deg(left_dist, right_dist)
+    wv = vision_weight(center_dist, obs_threshold_m)
+    return float(last_gps_err + wv * vb)
+
+def steer_cycle_cmd(err_deg, phase, phase_ts, now):
+    """
+    Pulse-turn then pulse-forward to avoid endless spin.
+    """
+    if abs(err_deg) <= STEER_DEADBAND_DEG:
+        return "F", "FWD", now
+
+    if phase == "TURN":
+        cmd = "R" if err_deg > 0 else "L"
+        if now - phase_ts >= STEER_TURN_SEC:
+            return cmd, "FWD", now
+        return cmd, "TURN", phase_ts
+    else:
+        cmd = "F"
+        if now - phase_ts >= STEER_FWD_SEC:
+            return cmd, "TURN", now
+        return cmd, "FWD", phase_ts
+
+def choose_avoid_dir(left_dist, right_dist, prev=None):
+    margin = 0.05
+    if left_dist > right_dist + margin:
+        return "LEFT"
+    if right_dist > left_dist + margin:
+        return "RIGHT"
+    return prev if prev in ("LEFT", "RIGHT") else ("RIGHT" if right_dist >= left_dist else "LEFT")
+
+def avoid_cycle_cmd(avoid_dir, phase, phase_ts, now):
+    if phase == "TURN":
+        cmd = "L" if avoid_dir == "LEFT" else "R"
+        if now - phase_ts >= AVOID_TURN_SEC:
+            return cmd, "FWD", now
+        return cmd, "TURN", phase_ts
+    else:
+        cmd = "F"
+        if now - phase_ts >= AVOID_FWD_SEC:
+            return cmd, "TURN", now
+        return cmd, "FWD", phase_ts
+
+def quality_pacing(fix_quality: int):
+    """
+    Slower command changes with worse GNSS quality.
+    """
+    if fix_quality == 4:   # RTK Fixed
+        return 0.25, 0.20
+    if fix_quality == 5:   # RTK Float
+        return 0.45, 0.35
+    if fix_quality == 2:   # DGPS
+        return 0.70, 0.55
+    if fix_quality == 1:   # GPS
+        return 1.00, 0.80
+    return 1.00, 0.80
+
+# ================= TK UI =================
+root = tk.Tk()
+root.title("Robot Control")
+
+mode_label = tk.Label(root, text=f"Mode: {MODE}", font=("Arial", 12))
+mode_label.pack(pady=5)
+
+def toggle_mode():
+    global MODE
+    MODE = "AUTO" if MODE == "MANUAL" else "MANUAL"
+    mode_label.config(text=f"Mode: {MODE}")
+    stop()
+
+tk.Button(root, text="Toggle AUTO / MANUAL", width=25, command=toggle_mode).pack(pady=5)
+
+# Precision toggle
+precision_state = {"on": False}
+def toggle_precision():
+    precision_state["on"] = not precision_state["on"]
+    send("P")  # Arduino toggles internally
+    prec_btn.config(text=f"Precision: {'ON' if precision_state['on'] else 'OFF'}")
+
+prec_btn = tk.Button(root, text="Precision: OFF", width=25, command=toggle_precision)
+prec_btn.pack(pady=5)
+
+home_btn = tk.Button(root, text="Home AR4", width=25, command=start_ar4_homing)
+home_btn.pack(pady=5)
+
+dig_btn = tk.Button(root, text="Run AR4 Dig Sequence", width=25, command=start_dig_sequence)
+dig_btn.pack(pady=5)
+
+seedling_btn = tk.Button(root, text="Run AR4 Seedling Program", width=25, command=start_ar4_seedling_program)
+seedling_btn.pack(pady=5)
+
+seedling_hardcoded_btn = tk.Button(root, text="Run AR4 Seedling Program (hardcoded)", width=25, command=start_ar4_seedling_program_hardcoded)
+seedling_hardcoded_btn.pack(pady=5)
+
+frame = tk.Frame(root)
+frame.pack(pady=10)
+
+tk.Button(frame, text="Forward", width=10, command=lambda: send("F")).grid(row=0, column=1)
+tk.Button(frame, text="Left",    width=10, command=lambda: send("L")).grid(row=1, column=0)
+tk.Button(frame, text="Stop",    width=10, command=stop).grid(row=1, column=1)
+tk.Button(frame, text="Right",   width=10, command=lambda: send("R")).grid(row=1, column=2)
+tk.Button(frame, text="Back",    width=10, command=lambda: send("B")).grid(row=2, column=1)
+
+tk.Button(frame, text="Up",   width=10, command=lambda: send("U")).grid(row=3, column=0)
+tk.Button(frame, text="Down",    width=10, command=lambda: send("D")).grid(row=3, column=1)
+tk.Button(frame, text="Stop",    width=10, command=lambda: send("X")).grid(row=3, column=2)
+tk.Button(frame, text="1",   width=10, command=lambda: send("1")).grid(row=4, column=0)
+tk.Button(frame, text="2",    width=10, command=lambda: send("2")).grid(row=4, column=1)
+tk.Button(frame, text="3",   width=10, command=lambda: send("3")).grid(row=4, column=2)
+
+def key(event):
+    if event.char == 'p':
+        toggle_precision()
+        return
+    if MODE != "MANUAL":
+        return
+    if event.char == 'w': send("F")
+    if event.char == 's': send("B")
+    if event.char == 'a': send("L")
+    if event.char == 'd': send("R")
+    if event.char == 'x': stop()
+
+root.bind("<Key>", key)
+
+# ================= LOCAL CONTROL BRIDGE (for Hermes plugin tools) =================
+# Loopback-only HTTP server so a local process (the Hermes rover_control
+# plugin's tool handlers) can drive this robot WITHOUT opening a second
+# connection to the base Arduino - this file already holds that serial port
+# open for the whole program's life. This is the one process that owns the
+# RealSense, GPS (stubbed), base Arduino, and per-call Teensy/Nano
+# connections; the Tkinter mainloop and this HTTP server run independently
+# (server on a daemon thread) so a slow/blocked request can't freeze manual
+# steering, and vice versa. GET /health and POST /command both dispatch
+# through _handle_control_command(), which stays plain dict-in/dict-out and
+# doesn't know or care that its transport is HTTP rather than a raw socket -
+# internally still maps to the existing send()/stop()/toggle_precision()
+# calls since the Arduino hasn't been reflashed to the v2 JSON firmware yet;
+# once it has, this can forward to a platform_client.PlatformRobot instance
+# instead of translating by hand. 127.0.0.1 only - never reachable off this
+# machine.
+#
+# Every motion request here is a bounded pulse (stopped by a Timer), never
+# "drive until told otherwise" - the same non-negotiable the Hermes tool
+# design settled on: no tool call starts unbounded motion with no re-check.
+
+import json
+import shutil
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CONTROL_HOST = "127.0.0.1"
+CONTROL_PORT = 8765
+BRIDGE_MAX_PULSE_S = 2.0
+
+# capture_image/get_depth: lets an agent (via the rover_control Hermes
+# plugin) pull a color+depth frame pair from the shared eye-in-hand
+# RealSense, hand the color image off to an external vision tool
+# ("Moonlight", per the user - not implemented here, this just produces
+# the image), then ask for the real-world depth at whatever pixel that
+# external tool points back at. Reuses get_latest_eye_in_hand_frame() -
+# same camera-reconfigure dance every other eye-in-hand caller in this
+# file already goes through, nothing new opened.
+CAPTURES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
+os.makedirs(CAPTURES_DIR, exist_ok=True)
+
+# Recent captures, keyed by capture_id, so capture_image + get_depth are
+# an explicitly PAIRED call (get_depth must be given the capture_id it
+# belongs to) instead of implicitly "whatever was captured most
+# recently" - a second capture no longer silently invalidates an
+# in-flight depth lookup for the first one. Each entry holds the
+# pyrealsense2 depth_frame + intrinsics in memory (not JSON-serializable,
+# mirrors how grasp_point_from_detection() already consumes a live
+# depth_frame directly) plus the two file paths, so evicting an entry
+# can delete its files in the same place - one cleanup policy, not two.
+_captures = {}  # capture_id -> {"depth_frame", "intrinsics", "frame_id", "ts", "color_path", "depth_path"}
+CAPTURE_TTL_S = 300     # how long a capture stays queryable
+MAX_CAPTURES = 10       # hard cap regardless of age
+
+# log_event: promotes a significant moment (a completed/failed task step,
+# optionally with a capture_image result as evidence) into a PERMANENT,
+# append-only record - separate from _captures' eviction policy above on
+# purpose. _captures is a short-lived working cache for depth lookups;
+# this is meant to accumulate indefinitely as a history for reviewing
+# what the agent did, and later as raw material for agent development
+# (training/eval data, debugging a bad run) - nothing here ever deletes
+# from HISTORY_DIR/HISTORY_LOG automatically.
+HISTORY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history")
+os.makedirs(HISTORY_DIR, exist_ok=True)
+HISTORY_LOG = os.path.join(HISTORY_DIR, "events.jsonl")
+
+def _log_event(task, outcome, notes, capture_id):
+    ts_ms = int(time.time() * 1000)
+    event_id = f"evt_{ts_ms}"
+
+    record = {
+        "id": event_id,
+        "ts": time.time(),
+        "task": task,
+        "outcome": outcome,
+        "notes": notes,
+        "capture_id": capture_id,
+        "color_image_path": None,
+        "depth_image_path": None,
+        "images_available": False,
+    }
+
+    # If capture_id points at a still-live capture, COPY its files into
+    # permanent storage (the original captures/ copy is still subject to
+    # _evict_old_captures() and will eventually be deleted out from under
+    # a reference that only kept the old path). An expired/unknown
+    # capture_id still logs the event, just without images - the event
+    # itself (what happened, when, outcome) is the part that must never
+    # be lost even if the evidence already aged out.
+    if capture_id:
+        entry = _captures.get(capture_id)
+        if entry:
+            try:
+                color_dst = os.path.join(HISTORY_DIR, f"{event_id}_color.jpg")
+                depth_dst = os.path.join(HISTORY_DIR, f"{event_id}_depth.png")
+                shutil.copy2(entry["color_path"], color_dst)
+                shutil.copy2(entry["depth_path"], depth_dst)
+                record["color_image_path"] = color_dst
+                record["depth_image_path"] = depth_dst
+                record["images_available"] = True
+            except OSError as e:
+                record["notes"] = f"{notes or ''} [image copy failed: {e}]".strip()
+        else:
+            record["notes"] = f"{notes or ''} [capture_id {capture_id!r} unknown/expired - no images archived]".strip()
+
+    with open(HISTORY_LOG, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+    return record
+
+# mission tracking: see mission_tracker.py's own header for why this is
+# deliberately separate from (and simpler than) gnss_rtk.py's old
+# waypoint_index/save_progress() - this is agent-driven, not
+# distance-triggered, so it works the same whether or not GPS is live.
+_mission = MissionTracker()
+
+_OUTCOME_TO_LOG = {"done": "success", "failed": "failure", "skipped": "info"}
+
+def _evict_old_captures():
+    now = time.time()
+    expired = [cid for cid, c in _captures.items() if now - c["ts"] > CAPTURE_TTL_S]
+    survivors = [cid for cid in _captures if cid not in expired]
+    if len(survivors) > MAX_CAPTURES:
+        survivors.sort(key=lambda cid: _captures[cid]["ts"])
+        expired += survivors[:len(survivors) - MAX_CAPTURES]
+    for cid in expired:
+        entry = _captures.pop(cid, None)
+        if not entry:
+            continue
+        for path in (entry.get("color_path"), entry.get("depth_path")):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+def _handle_control_command(doc):
+    cmd = doc.get("cmd")
+
+    if cmd == "hello":
+        return {"msg": "hello", "board": "PL3.7_bridge"}
+
+    if cmd == "get_status":
+        return {
+            "msg": "status",
+            "mode": MODE,
+            "precision": precision_state["on"],
+            "last_cmd": last_cmd,
+            "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
+            # Obstacle distances (left_dist/center_dist/right_dist) live only
+            # inside autonomous_loop()'s local scope today - not published to
+            # a shared variable, so they're not available here yet.
+        }
+
+    if cmd == "drive":
+        code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(doc.get("dir"))
+        if code is None:
+            return {"msg": "error", "data": "bad direction"}
+        duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
+        send(code)
+        threading.Timer(duration, stop).start()
+        return {"msg": "ack"}
+
+    if cmd == "stop":
+        stop()
+        return {"msg": "ack"}
+
+    if cmd == "set_precision":
+        want_on = bool(doc.get("on"))
+        if want_on != precision_state["on"]:
+            toggle_precision()
+        return {"msg": "ack", "precision": precision_state["on"]}
+
+    if cmd == "third_motor":
+        code = {"up": "U", "down": "D"}.get(doc.get("dir"))
+        if code is None:
+            return {"msg": "error", "data": "bad direction"}
+        duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
+        send(code)
+        threading.Timer(duration, lambda: send("X")).start()
+        return {"msg": "ack"}
+
+    if cmd == "set_third_speed":
+        code = {"slow": "1", "medium": "2", "fast": "3"}.get(doc.get("speed"))
+        if code is None:
+            return {"msg": "error", "data": "bad speed"}
+        send(code)
+        return {"msg": "ack"}
+
+    if cmd == "capture_image":
+        _evict_old_captures()
+
+        color_image, depth_frame, intrinsics, frame_id = get_latest_eye_in_hand_frame()
+        if color_image is None:
+            return {"msg": "error", "data": "no color frame available from eye-in-hand camera"}
+
+        ts_ms = int(time.time() * 1000)
+        capture_id = f"cap_{ts_ms}"
+        color_path = os.path.join(CAPTURES_DIR, f"color_{ts_ms}.jpg")
+        depth_vis_path = os.path.join(CAPTURES_DIR, f"depth_{ts_ms}.png")
+
+        cv2.imwrite(color_path, color_image)
+
+        depth_u16 = np.asanyarray(depth_frame.get_data())
+        depth_vis = cv2.applyColorMap(cv2.convertScaleAbs(depth_u16, alpha=0.03), cv2.COLORMAP_JET)
+        cv2.imwrite(depth_vis_path, depth_vis)
+
+        _captures[capture_id] = {
+            "depth_frame": depth_frame,
+            "intrinsics": intrinsics,
+            "frame_id": frame_id,
+            "ts": time.time(),
+            "color_path": color_path,
+            "depth_path": depth_vis_path,
+        }
+
+        return {
+            "msg": "capture",
+            "capture_id": capture_id,
+            "color_image_path": color_path,
+            "depth_image_path": depth_vis_path,
+            "width": color_image.shape[1],
+            "height": color_image.shape[0],
+            "frame_id": frame_id,
+            "expires_in_s": CAPTURE_TTL_S,
+        }
+
+    if cmd == "get_depth":
+        capture_id = doc.get("capture_id")
+        entry = _captures.get(capture_id)
+        if entry is None:
+            return {"msg": "error", "data": f"unknown or expired capture_id {capture_id!r} - call capture_image again"}
+        try:
+            x, y = int(doc.get("x")), int(doc.get("y"))
+        except (TypeError, ValueError):
+            return {"msg": "error", "data": "x/y pixel coordinates required"}
+
+        distance_m = entry["depth_frame"].get_distance(x, y)
+        if distance_m <= 0:
+            return {"msg": "error", "data": f"no valid depth reading at ({x},{y})"}
+
+        return {
+            "msg": "depth",
+            "capture_id": capture_id,
+            "x": x, "y": y,
+            "distance_m": distance_m,
+            "frame_id": entry["frame_id"],
+        }
+
+    if cmd == "log_event":
+        task = doc.get("task")
+        outcome = doc.get("outcome")
+        if not task or outcome not in ("success", "failure", "info"):
+            return {"msg": "error", "data": "task is required; outcome must be success/failure/info"}
+        record = _log_event(task, outcome, doc.get("notes"), doc.get("capture_id"))
+        return {"msg": "logged", **record}
+
+    # ---- Mission-level lifecycle ----
+
+    if cmd == "mission_create":
+        result = _mission.create(doc.get("tasks"))
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_start":
+        result = _mission.start()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_pause":
+        result = _mission.pause()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        # Pausing the mission actually stops the platform too - this is a
+        # safety action, not just a status flag flip. (The arm has no
+        # long-lived connection here to stop through - robot_stop/arm_stop
+        # on the plugin side handle that by opening their own connection.)
+        stop()
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_resume":
+        result = _mission.resume()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_cancel":
+        result = _mission.cancel()
+        stop()  # same reasoning as mission_pause - cancelling stops the platform
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_reset":
+        return {"msg": "mission_progress", **_mission.reset()}
+
+    # ---- Task-level status ----
+
+    if cmd == "mission_get_progress":
+        return {"msg": "mission_progress", **_mission.progress()}
+
+    if cmd == "mission_start_current_task":
+        result = _mission.start_current()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
+
+    if cmd == "mission_complete_task":
+        outcome = doc.get("outcome")
+        result = _mission.complete_current(outcome, doc.get("notes"))
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+
+        # Tie mission progress straight into the permanent history log -
+        # one tool call from the agent's side covers both, instead of
+        # requiring a separate robot_log_event call every time a task
+        # finishes.
+        completed = result["completed_task"]
+        _log_event(
+            f"mission:{completed['id']}",
+            _OUTCOME_TO_LOG.get(outcome, "info"),
+            doc.get("notes"),
+            doc.get("capture_id"),
+        )
+        return {"msg": "mission_progress", **result}
+
+    return {"msg": "error", "data": f"unknown cmd {cmd}"}
+
+
+class _ControlHTTPHandler(BaseHTTPRequestHandler):
+    def _write_json(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        # Plain liveness check - lets the Hermes plugin (or a human with
+        # curl) confirm the bridge is up without dispatching a real command.
+        if self.path == "/health":
+            self._write_json(200, {"msg": "ok", "board": "PL3.7_bridge"})
+            return
+        self._write_json(404, {"msg": "error", "data": f"unknown path {self.path!r} - GET /health or POST /command"})
+
+    def do_POST(self):
+        if self.path != "/command":
+            self._write_json(404, {"msg": "error", "data": f"unknown path {self.path!r} - POST /command"})
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            doc = json.loads(raw.decode() or "{}")
+        except json.JSONDecodeError as e:
+            self._write_json(400, {"msg": "error", "data": f"invalid JSON body: {e}"})
+            return
+        try:
+            reply = _handle_control_command(doc)
+        except Exception as e:
+            reply = {"msg": "error", "data": str(e)}
+        self._write_json(400 if reply.get("msg") == "error" else 200, reply)
+
+    def log_message(self, fmt, *args):
+        pass  # one line per tool call would drown the console; replies already carry the outcome
+
+
+class _ControlHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def start_control_listener():
+    server = _ControlHTTPServer((CONTROL_HOST, CONTROL_PORT), _ControlHTTPHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Control bridge (HTTP) listening on http://{CONTROL_HOST}:{CONTROL_PORT}  (GET /health, POST /command)")
+
+start_control_listener()
+
+# ================= Shared "dynamic" params for visualization =================
+_dyn_band_half = BAND_BASE
+_dyn_obs_thresh = THRESH_BASE
+
+# ================= Visualization (MAIN THREAD via root.after) =================
+def visualization_tick():
+    global RUNNING
+    if not RUNNING:
+        return
+
+    with frame_lock:
+        dL = None if latest_left is None else latest_left.copy()
+        dR = None if latest_right is None else latest_right.copy()
+
+    if dL is not None:
+        band_half = int(globals().get("_dyn_band_half", BAND_BASE))
+        obs_thr = float(globals().get("_dyn_obs_thresh", THRESH_BASE))
+
+        if dR is None:
+            Ld, Cd, Rd, wide, meta = fused_left_center_right(dL, depth_scales[left_serial], band_half)
+            has_obs, eL, eR, closest_roi = fused_edges(dL, depth_scales[left_serial], obs_thr)
+        else:
+            Ld, Cd, Rd, wide, meta = fused_left_center_right(dL, depth_scales[left_serial], band_half, dR, depth_scales[right_serial])
+            has_obs, eL, eR, closest_roi = fused_edges(dL, depth_scales[left_serial], obs_thr, dR, depth_scales[right_serial])
+
+        # Build left vis
+        visL = cv2.applyColorMap(cv2.convertScaleAbs(dL, alpha=0.03), cv2.COLORMAP_JET)
+        hL, wL = visL.shape[:2]
+        top = meta["top"]; bottom = meta["bottom"]
+        cv2.rectangle(visL, (0, top), (wL, bottom), (0, 255, 0), 2)
+        for x in (wL//4, wL//2, (3*wL)//4):
+            cv2.line(visL, (x, 0), (x, hL), (255, 255, 255), 1)
+
+        le, re, xLr, xRr = eL
+        cv2.line(visL, (xLr, 0), (xLr, hL), (255, 255, 255), 1)
+        cv2.line(visL, (xRr, 0), (xRr, hL), (255, 255, 255), 1)
+        if le is not None and re is not None:
+            cv2.line(visL, (le, 0), (le, hL), (0, 0, 255), 2)
+            cv2.line(visL, (re, 0), (re, hL), (0, 0, 255), 2)
+
+        # Build right vis if exists
+        if dR is not None:
+            visR = cv2.applyColorMap(cv2.convertScaleAbs(dR, alpha=0.03), cv2.COLORMAP_JET)
+            hR, wR = visR.shape[:2]
+
+            # band on right
+            topR = max(0, hR//2 - band_half)
+            botR = min(hR, hR//2 + band_half)
+            cv2.rectangle(visR, (0, topR), (wR, botR), (0, 255, 0), 2)
+            for x in (wR//4, wR//2, (3*wR)//4):
+                cv2.line(visR, (x, 0), (x, hR), (255, 255, 255), 1)
+
+            if eR is not None:
+                le2, re2, xL2, xR2 = eR
+                cv2.line(visR, (xL2, 0), (xL2, hR), (255, 255, 255), 1)
+                cv2.line(visR, (xR2, 0), (xR2, hR), (255, 255, 255), 1)
+                if le2 is not None and re2 is not None:
+                    cv2.line(visR, (le2, 0), (le2, hR), (0, 0, 255), 2)
+                    cv2.line(visR, (re2, 0), (re2, hR), (0, 0, 255), 2)
+
+            vis = np.hstack([visL, visR])
+        else:
+            vis = visL
+
+        gps_pos_ok = (gnss_rtk.lat is not None and gnss_rtk.lon is not None)
+        heading_ready = (getattr(gnss_rtk, "last_hpr_ts", 0.0) > 0.0)
+        fq = getattr(gnss_rtk, "fix_quality", 0)
+
+        txt = f"L:{Ld:.2f} C:{Cd:.2f} R:{Rd:.2f} ROI:{closest_roi:.2f} TH:{obs_thr:.2f} BAND:{band_half} GPS:{gps_pos_ok} HPR:{heading_ready} FQ:{fq} Prec:{precision_state['on']}"
+        cv2.putText(vis, txt, (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,255), 2)
+
+        cv2.imshow(WIN_NAME, vis)
+        cv2.waitKey(1)
+
+    root.after(33, visualization_tick)  # ~30 fps
+
+# Start visualization shortly after UI starts
+root.after(100, visualization_tick)
+
+# ================= Autonomous loop =================
+def autonomous_loop():
+    global RUNNING, _dyn_band_half, _dyn_obs_thresh
+
+    state = "NAVIGATE"
+    avoid_dir = None
+    clear_count = 0
+    avoid_phase = "TURN"
+    avoid_phase_ts = time.time()
+
+    steer_phase = "TURN"
+    steer_phase_ts = time.time()
+
+    dbg_i = 0
+    last_gga_seen = 0.0
+
+    last_cmd_sent = None
+    last_cmd_time = 0.0
+
+    # Speed estimate (from GNSS)
+    prev_lat = prev_lon = None
+    prev_ts = None
+    speed_mps = 0.0
+
+    # Keep last GPS error even between GNSS updates
+    last_gps_err = 0.0
+    last_heading = None
+    last_dist_to_wp = None
+
+    def maybe_send(cmd, now, nav_hold, turn_hold):
+        nonlocal last_cmd_sent, last_cmd_time
+        if cmd is None:
+            return
+
+        hold = turn_hold if cmd in ("L", "R") else nav_hold
+        if last_cmd_sent is not None and cmd != last_cmd_sent:
+            if (now - last_cmd_time) < hold:
+                return
+
+        if cmd == "S":
+            stop()
+        else:
+            send(cmd)
+
+        if cmd != last_cmd_sent:
+            last_cmd_sent = cmd
+            last_cmd_time = now
+
+    while RUNNING:
+        send_heartbeat()
+
+        if MODE != "AUTO":
+            time.sleep(0.1)
+            continue
+
+        with frame_lock:
+            dL = None if latest_left is None else latest_left.copy()
+            dR = None if latest_right is None else latest_right.copy()
+
+        if dL is None:
+            time.sleep(0.01)
+            continue
+
+        now = time.time()
+
+        # GNSS readiness
+        gps_pos_ok = (gnss_rtk.lat is not None and gnss_rtk.lon is not None)
+        gga_ts = getattr(gnss_rtk, "last_gga_ts", 0.0)
+        hpr_ts = getattr(gnss_rtk, "last_hpr_ts", 0.0)
+        heading_ready = (hpr_ts > 0.0) and ((now - hpr_ts) < 2.0)
+        gps_steer_ok = gps_pos_ok and heading_ready
+
+        new_gga = (gga_ts > 0.0 and gga_ts != last_gga_seen)
+        if new_gga:
+            last_gga_seen = gga_ts
+
+        # Speed estimate (only when new GGA)
+        if gps_pos_ok and new_gga:
+            if prev_lat is not None and prev_lon is not None and prev_ts is not None:
+                dt = max(0.05, gga_ts - prev_ts)
+                d = gnss_rtk.haversine(prev_lat, prev_lon, gnss_rtk.lat, gnss_rtk.lon)
+                inst = d / dt
+                speed_mps = 0.7 * speed_mps + 0.3 * inst
+            prev_lat, prev_lon, prev_ts = gnss_rtk.lat, gnss_rtk.lon, gga_ts
+
+        # Speed-aware ROI params
+        dyn_band = int(clamp(BAND_BASE + BAND_GAIN_PER_MPS * speed_mps, BAND_MIN, BAND_MAX))
+        dyn_thresh = float(clamp(THRESH_BASE + THRESH_GAIN_PER_MPS * speed_mps, THRESH_BASE, THRESH_MAX))
+        _dyn_band_half = dyn_band
+        _dyn_obs_thresh = dyn_thresh
+
+        # Fused distances using LEFT/RIGHT cameras
+        if dR is None:
+            left_dist, center_dist, right_dist, wide, _meta = fused_left_center_right(dL, depth_scales[left_serial], dyn_band)
+            has_obs, _eL, _eR, closest_roi = fused_edges(dL, depth_scales[left_serial], dyn_thresh)
+        else:
+            left_dist, center_dist, right_dist, wide, _meta = fused_left_center_right(
+                dL, depth_scales[left_serial], dyn_band,
+                dR, depth_scales[right_serial]
+            )
+            has_obs, _eL, _eR, closest_roi = fused_edges(
+                dL, depth_scales[left_serial], dyn_thresh,
+                dR, depth_scales[right_serial]
+            )
+
+        # Emergency stop if too close
+        if min(center_dist, closest_roi) < STOP_DISTANCE:
+            state = "HOLD"
+            stop()
+            clear_count = 0
+            avoid_phase = "TURN"
+            avoid_phase_ts = now
+            steer_phase = "TURN"
+            steer_phase_ts = now
+            time.sleep(0.02)
+            continue
+
+        fq = getattr(gnss_rtk, "fix_quality", 0)
+        NAV_HOLD, TURN_HOLD = quality_pacing(fq)
+
+        # Update GPS error only when we have new GGA + valid heading
+        if gps_steer_ok and new_gga:
+            heading = gnss_rtk.get_heading(gnss_rtk.lat, gnss_rtk.lon)
+            last_heading = heading
+
+            wp_lat, wp_lon = (
+                gnss_rtk.MISSION[gnss_rtk.waypoint_index]
+                if gnss_rtk.waypoint_index < len(gnss_rtk.MISSION)
+                else (gnss_rtk.lat, gnss_rtk.lon)
+            )
+
+            dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
+            last_dist_to_wp = dist_to_wp
+
+            if dist_to_wp < WAYPOINT_RADIUS:
+                gnss_rtk.waypoint_index += 1
+                if hasattr(gnss_rtk, "save_progress"):
+                    gnss_rtk.save_progress(gnss_rtk.waypoint_index)
+
+                if gnss_rtk.waypoint_index >= len(gnss_rtk.MISSION):
+                    stop()
+                    break
+
+                wp_lat, wp_lon = gnss_rtk.MISSION[gnss_rtk.waypoint_index]
+                dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
+                last_dist_to_wp = dist_to_wp
+
+            desired_bearing = gnss_rtk.bearing(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
+            last_gps_err = float(TURN_SIGN * gnss_rtk.angle_error(desired_bearing, heading))
+
+        # Debug prints
+        dbg_i += 1
+        do_dbg = DEBUG_AUTO and (dbg_i % DEBUG_EVERY_N == 0)
+
+        if do_dbg:
+            print("\n----- AUTO LOOP BEGIN -----")
+            print(f"state={state} two_cam={dR is not None} speed={speed_mps:.2f} band={dyn_band} thr={dyn_thresh:.2f}")
+            print(f"wide={' '.join(f'{x:.2f}' for x in wide)}")
+            print(f"L={left_dist:.2f} C={center_dist:.2f} R={right_dist:.2f} ROI={closest_roi:.2f} has_obs={has_obs}")
+            print(f"gps_pos_ok={gps_pos_ok} heading_ready={heading_ready} gps_steer_ok={gps_steer_ok} new_gga={new_gga} fixQ={fq}")
+            print(f"last_gps_err={last_gps_err:.2f} last_heading={last_heading} last_dist_to_wp={last_dist_to_wp}")
+
+        cmd = None
+
+        # State machine
+        if state == "HOLD":
+            if (not has_obs) and (center_dist > dyn_thresh):
+                state = "NAVIGATE" if gps_steer_ok else "VISION_NAV"
+                cmd = None
+            else:
+                if min(center_dist, closest_roi) > STOP_DISTANCE:
+                    avoid_dir = "LEFT" if left_dist > right_dist else "RIGHT"
+                    cmd = "L" if avoid_dir == "LEFT" else "R"
+                else:
+                    cmd = "S"
+
+        elif not gps_steer_ok:
+            # Vision-only navigation
+            if has_obs and center_dist < dyn_thresh:
+                avoid_dir = choose_avoid_dir(left_dist, right_dist, prev=avoid_dir)
+                state = "AVOID"
+                cmd = "S"
+                avoid_phase = "TURN"
+                avoid_phase_ts = now
+            else:
+                state = "VISION_NAV"
+                cmd = "F"
+
+        else:
+            # GPS steering + vision weighting, unless obstacle
+            if has_obs and center_dist < dyn_thresh:
+                avoid_dir = choose_avoid_dir(left_dist, right_dist, prev=avoid_dir)
+                state = "AVOID"
+                cmd = "S"
+                avoid_phase = "TURN"
+                avoid_phase_ts = now
+                steer_phase = "TURN"
+                steer_phase_ts = now
+            else:
+                berr = blended_error_deg(last_gps_err, left_dist, center_dist, right_dist, dyn_thresh)
+                cmd, steer_phase, steer_phase_ts = steer_cycle_cmd(berr, steer_phase, steer_phase_ts, now)
+                state = "NAVIGATE"
+
+        # AVOID: pulse turn + forward until clear
+        if state == "AVOID":
+            cmd, avoid_phase, avoid_phase_ts = avoid_cycle_cmd(avoid_dir, avoid_phase, avoid_phase_ts, now)
+
+            if center_dist > dyn_thresh and not has_obs:
+                clear_count += 1
+                if clear_count >= CLEAR_FRAMES_REQUIRED:
+                    state = "REJOIN"
+                    cmd = "S"
+                    clear_count = 0
+            else:
+                clear_count = 0
+
+        # REJOIN: blended steering back to path
+        if state == "REJOIN" and gps_steer_ok:
+            berr = blended_error_deg(last_gps_err, left_dist, center_dist, right_dist, dyn_thresh)
+            cmd, steer_phase, steer_phase_ts = steer_cycle_cmd(berr, steer_phase, steer_phase_ts, now)
+            if abs(berr) <= REJOIN_ALIGN_DEG and cmd == "F":
+                state = "NAVIGATE"
+
+        maybe_send(cmd, now, NAV_HOLD, TURN_HOLD)
+
+        if do_dbg:
+            print("----- AUTO LOOP END -----")
+            print(f"cmd={cmd} new_state={state} avoid_dir={avoid_dir} clear_count={clear_count}")
+            print("--------------------------")
+
+        # Optional log
+        if gps_pos_ok and hasattr(gnss_rtk, "log_event"):
+            gnss_rtk.log_event(
+                gnss_rtk.lat, gnss_rtk.lon, last_heading, last_dist_to_wp, state,
+                center_dist, left_dist, right_dist,
+                f"FQ={fq} v={speed_mps:.2f} thr={dyn_thresh:.2f}",
+                gnss_rtk.waypoint_index
+            )
+
+        time.sleep(0.02)
+
+threading.Thread(target=autonomous_loop, daemon=True).start()
+
+# ================= CLEAN EXIT =================
+def on_close():
+    global RUNNING
+    RUNNING = False
+    stop()
+    try:
+        arduino.close()
+    except Exception:
+        pass
+    try:
+        for p in pipelines.values():
+            p.stop()
+    except Exception:
+        pass
+    cv2.destroyAllWindows()
+    root.destroy()
+
+root.protocol("WM_DELETE_WINDOW", on_close)
+root.mainloop()

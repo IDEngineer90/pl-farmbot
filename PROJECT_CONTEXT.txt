@@ -1,0 +1,186 @@
+# PROJECT_CONTEXT.md
+## Project: RTK + Dual RealSense Vision Autonomous Rover (Raspberry Pi + Arduino)
+
+### 1) Goal
+Build a rover that can drive to GNSS waypoints using UM982 RTK GPS, while avoiding obstacles using 1–2 Intel RealSense depth cameras. Control is via a Raspberry Pi (Python) sending simple commands to an Arduino that drives two stepper motors.
+
+We must keep adding features WITHOUT losing old functionality.
+
+---
+
+### 2) Hardware
+- Raspberry Pi (Python control + UI + vision + GNSS)
+- Arduino (stepper motor driver logic; receives commands over serial)
+- UM982 GNSS receiver (serial to Pi; provides NMEA + heading via GNHPR and/or GNHDT)
+- NTRIP caster provides RTCM corrections to UM982
+- RealSense depth cameras:
+  - Can be 1 camera or 2 cameras.
+  - If 2 cameras:
+    - Camera with serial ending in **"3601" is the RIGHT camera**.
+    - The other is the LEFT camera.
+  - Cameras are mounted side-by-side to widen the forward field of view.
+
+---
+
+### 3) High-level software architecture
+We have:
+1) Arduino firmware (stepper control)
+2) Raspberry Pi main controller (single-file Python):
+   - Tkinter GUI (Manual + Auto)
+   - Serial comms to Arduino
+   - RealSense depth processing (1 or 2 cameras)
+   - Autonomous navigation loop (GNSS waypoint following + vision avoidance)
+3) GNSS module `gnss_rtk.py`:
+   - Connect UM982 serial
+   - Connect NTRIP and forward RTCM to UM982
+   - Parse GNSS position (GGA) and heading (GNHPR preferred, HDT fallback)
+   - Provide nav helpers: haversine, bearing, angle_error
+   - Mission handling: mission.json + progress.json
+   - Logging: robot_log.csv
+
+---
+
+### 4) REQUIRED features that must NEVER be removed
+#### A) Manual driving
+- Tk buttons: Forward/Back/Left/Right/Stop
+- Keyboard: WASD + X stop
+- Serial commands sent to Arduino:
+  - "F", "B", "L", "R", "S"
+- Must use **command de-bounce**:
+  - Do NOT resend the same command repeatedly.
+  - Reason: Arduino restarts acceleration logic on every command; resending same cmd breaks smooth motion.
+
+#### B) AUTO mode
+- Toggle AUTO / MANUAL in Tk
+- Autonomous loop runs in background thread.
+- Uses GNSS waypoint navigation when available.
+- Falls back to vision-only navigation when GNSS missing or heading not ready.
+
+#### C) Vision obstacle avoidance
+- Uses depth to get distances in left/center/right.
+- If obstacle in center:
+  - Decide avoid direction (left or right) based on which side has larger distance.
+  - Enter AVOID state.
+  - Continue turning (and optionally forward pulses) UNTIL obstacle clears.
+  - Then REJOIN state to return toward waypoint direction.
+
+#### D) Prevent endless spinning
+- GNSS heading updates can be slow/noisy.
+- Use pulsed motion patterns (TURN->FWD cycling) to avoid spinning in place indefinitely.
+
+#### E) Visualization window must appear immediately
+- OpenCV `imshow` must be pumped from the **main thread**.
+- Use Tkinter `root.after(...)` to update the OpenCV window.
+- Do NOT run cv2.imshow() only inside a daemon thread (often fails/late on Pi).
+
+---
+
+### 5) Vision processing details
+We use a **simple fused model** (NOT full stitched map yet).
+
+#### Per camera: 4 vertical sections (left->right)
+For each camera, compute distances from a horizontal band around the image center:
+- Section indices: [0,1,2,3]
+- Distance per section = minimum valid depth in that region
+
+#### One camera fusion
+- LEFT  = section[0]
+- CENTER = min(section[1], section[2])
+- RIGHT = section[3]
+
+#### Two camera fusion (8-wide)
+Let camLeft sections = L[0..3], camRight sections = R[0..3]
+We treat a "wide forward view":
+- LEFT   = min(L[1], L[2])            (left-side of wide front)
+- CENTER = min(L[2], L[3], R[0], R[1]) (overlapping central forward zone)
+- RIGHT  = min(R[2], R[3])            (right-side of wide front)
+
+(Important: cam serial ending "3601" must be assigned as RIGHT.)
+
+#### Speed-aware ROI (dynamic)
+When rover is moving faster:
+- Increase band height (more robust detection)
+- Increase obstacle threshold (more conservative)
+Speed estimated from GNSS delta between GGA samples.
+
+---
+
+### 6) Autonomous navigation logic (state machine)
+States:
+- NAVIGATE: drive toward waypoint based on GNSS bearing vs heading
+- AVOID: obstacle detected; turn toward free side, and use TURN->FWD pulses
+- REJOIN: obstacle cleared; steer back toward waypoint
+- HOLD: too close; stop + small turning to find safe direction
+- VISION_NAV: if GNSS missing/heading not ready, drive forward and avoid with vision
+
+Decision priorities:
+1) Emergency stop if too close (STOP_DISTANCE)
+2) If center blocked (SAFE_DISTANCE/threshold), go to AVOID
+3) Else steer toward waypoint (NAVIGATE)
+4) If GNSS unavailable, VISION_NAV mode
+
+---
+
+### 7) GNSS details (gnss_rtk.py)
+- Receives NMEA from UM982 and updates:
+  - lat, lon, fix_quality, sats, hdop, alt, last_gga_ts
+  - heading_true, pitch, roll, hpr_quality, last_hpr_ts (from GNHPR)
+  - Optional: current_heading from HDT (fallback)
+- Heading logic:
+  - Prefer heading from GNHPR (dual-antenna heading)
+  - If heading missing, do NOT compute `angle_error(target, None)` — must guard None
+  - If no heading, navigation must fall back to vision or hold previous command.
+- Mission:
+  - mission.json contains list of [lat,lon] waypoints
+  - progress.json stores current waypoint index
+- Logging:
+  - robot_log.csv includes time, lat, lon, heading, dist_to_wp, state, center,left,right, GNSS info
+
+---
+
+### 8) Arduino firmware behavior
+Arduino receives commands and drives stepper motors:
+- "F","B","L","R" -> run motors
+- "S" -> stop motors (disable or idle)
+- Also receives heartbeat "H" from Pi (keepalive)
+
+CRITICAL:
+- Pi must not resend same motion command continuously.
+
+New planned feature:
+- Add a command from Pi button: **Precision / Steady mode**
+- In this mode:
+  - Motors run at a constant (slower) speed
+  - NO acceleration / deceleration ramp
+  - Better for small corrections and heading alignment without overshoot
+- Suggested command: "P" toggles precision mode ON/OFF (Arduino stores boolean)
+
+---
+
+### 9) Current development focus / next tasks
+1) Implement Precision/Steady mode end-to-end:
+   - Add Tk button "Precision"
+   - Send command "P" to Arduino (toggle)
+   - Arduino: implement constant-speed stepping when precision mode enabled
+
+2) Keep all existing features:
+   - Manual UI controls
+   - Auto navigation
+   - Obstacle avoid & rejoin
+   - Two camera fusion with RIGHT camera serial suffix "3601"
+   - Command de-bounce
+   - OpenCV window in main thread via Tk after()
+
+3) Avoid regression:
+   - Every new update must preserve the above "REQUIRED features".
+
+---
+
+### 10) Notes / common failure points
+- If heading is None → do not call angle_error() with None
+- GNSS can update slower than control loop → steer using last known error + pulse logic
+- OpenCV window sometimes doesn't show if imshow runs in daemon thread → must run via Tk after()
+- Two cameras: ensure correct left/right assignment using serial suffix rule
+- Command repeats reset Arduino accel → always de-bounce on Pi side
+
+END.

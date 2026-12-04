@@ -1,0 +1,69 @@
+{
+  "_source": "Rebuilt from this robot's REAL saved file: Ar/ARconfig.json (confirmed authoritative - its J3AngCur=-88.992 matches ar4_home_789_run.py's SP_CMD exactly). Not the generic defaults.json/ARconfig.json bundled with the downloaded ar4-hmi-main repo, which is a different (likely demo/reference) unit's data.",
+
+  "_resolved_this_pass": [
+    "J*CalSwitch is NOT a GPIO pin number (my earlier draft wrongly assumed this, reusing v6.5's hardcoded calPin consts) - it's a switch-polarity string, 'LOW' or 'HIGH', confirmed from Ar/ARconfig.json. Fixed below.",
+    "J*EncCPR/J*DriveMS are now REAL values from Ar/ARconfig.json (4000/800 for J1-J4/J6, 4000/1600 for J5), not placeholders. Ratios match J*encMult exactly (4000/800=5, 4000/1600=2.5).",
+    "SP-equivalent question: CONFIRMED unnecessary. Ar/ARconfig.json's J3AngCur=-88.992 is just 'last saved joint angle for HMI resume display', not a calibration constant - homing always recomputes real position from the limit switch regardless.",
+    "config_ext_axis values below now use Ar/ARconfig.json's real J7PosLim/J7-J9 rotation/steps, not ar4_home_789_run.py's CE_CMD (which has the J9length conflict noted below)."
+  ],
+
+  "_deliberate_override_kept_not_a_conflict": "J7MotDir/J9MotDir = 0 here, NOT Ar/ARconfig.json's raw saved 1/1. ar4_home_789_run.py's own comment says these are deliberately flipped from that saved file ('J7MotDir/J9MotDir flipped, J9CalDir left unflipped'), almost certainly compensating for this robot's real wiring rather than stale data - unlike the J1NegLim/J9length conflicts below. Kept the flip since the physical wiring doesn't change across a firmware reflash, but the ROOT CAUSE of why the flip was needed isn't documented anywhere I found, so if v8.1 turns out to interpret MotDir differently than v6.5 did, this assumption should be the first thing re-checked.",
+
+  "_CONFLICTS_NEEDING_YOUR_CONFIRMATION": [
+    "J1NegLim: ar4_home_789_run.py's UP_CMD decodes to 180. Ar/ARconfig.json (this robot's real saved file) says 160, and v6.5's compiled-in default is also 160. Two of three sources agree on 160 - using 160 below as the safer choice (it's the SMALLER/more conservative limit; if 160 turns out to undersell the true range, that just stops J1 short, it doesn't risk driving past a real mechanical limit the way using 180 would if 160 is actually correct). Please confirm 160 is right before the bench test, ideally by checking which value matches the physical hard-stop position.",
+    "J9length: ar4_home_789_run.py's CE_CMD decodes to 800. Ar/ARconfig.json says 500 (same as J7/J8). Using 500 below since it's the value from the confirmed-authoritative saved file, but if J9 (the dig/drill axis) genuinely has a longer real travel than J7/J8 on this robot, 500 would be wrong in the other direction (too short, not too long) - likely just causes early soft-limit faults rather than a crash, but confirm against the physical rail length before trusting it."
+  ],
+
+  "_calibration_call_order_DO_NOT_COMBINE": [
+    "calibrate(stage1=[0,0,0,0,0,0,0,0,1], offsets=[0,0,0,0,0,0,0,0,0])   // J9 alone",
+    "calibrate(stage1=[0,0,0,0,0,0,1,1,0], offsets=[0,0,0,0,0,0,0,0,0])   // J7+J8 together",
+    "calibrate(stage1=[0,1,0,0,0,0,0,0,0], offsets=[0,0,0,0,0,0,0,0,0])   // J2 alone - MUST run before J1",
+    "calibrate(stage1=[1,0,1,1,1,1,0,0,0], offsets=[12.0,0,0,0,0,0,0,0,0]) // J1+J3+J4+J5+J6 - J1calOff=12.0, matches old HOME_REST5_CMD's J field",
+    "NOTE: confirmed this is still required in v8.1, not optional - calibrateLimits() (teensy81.ino:5017) homes every axis flagged '1' SIMULTANEOUSLY in one driveLimit() pass, same as the old LL command. The stock HMI's own CalStatVal/CalStatVal2 checkboxes (AR4.py:16910-16935) are plain user-ticked UI state, not a built-in safe grouping - they do NOT establish that J1+J2 together is safe, so this project's own documented J2-before-J1 collision note still applies."
+  ],
+
+  "TFx": 0, "TFy": 0, "TFz": 0, "TFrz": 0, "TFry": 0, "TFrx": 0,
+
+  "J1MotDir": 0, "J2MotDir": 1, "J3MotDir": 1, "J4MotDir": 1, "J5MotDir": 1, "J6MotDir": 1,
+  "J7MotDir": 0, "J8MotDir": 1, "J9MotDir": 0,
+
+  "J1CalDir": 1, "J2CalDir": 0, "J3CalDir": 1, "J4CalDir": 0, "J5CalDir": 0, "J6CalDir": 1,
+  "J7CalDir": 0, "J8CalDir": 0, "J9CalDir": 0,
+
+  "J1CalSwitch": "LOW", "J2CalSwitch": "LOW", "J3CalSwitch": "LOW",
+  "J4CalSwitch": "HIGH", "J5CalSwitch": "HIGH", "J6CalSwitch": "HIGH",
+  "J7CalSwitch": "HIGH", "J8CalSwitch": "HIGH", "J9CalSwitch": "HIGH",
+
+  "J1PosLim": 160, "J1NegLim": 160,
+  "J2PosLim": 90,  "J2NegLim": 42,
+  "J3PosLim": 52,  "J3NegLim": 89,
+  "J4PosLim": 180, "J4NegLim": 180,
+  "J5PosLim": 105, "J5NegLim": 105,
+  "J6PosLim": 180, "J6NegLim": 180,
+
+  "J1StepDeg": 88.888, "J2StepDeg": 111.111, "J3StepDeg": 111.111,
+  "J4StepDeg": 99.555, "J5StepDeg": 43.72,   "J6StepDeg": 44.444,
+
+  "J1EncCPR": 4000, "J1DriveMS": 800,
+  "J2EncCPR": 4000, "J2DriveMS": 800,
+  "J3EncCPR": 4000, "J3DriveMS": 800,
+  "J4EncCPR": 4000, "J4DriveMS": 800,
+  "J5EncCPR": 4000, "J5DriveMS": 1600,
+  "J6EncCPR": 4000, "J6DriveMS": 800,
+
+  "J1ΘDHpar": 0,   "J2ΘDHpar": -90, "J3ΘDHpar": 0,   "J4ΘDHpar": 0,  "J5ΘDHpar": 0,  "J6ΘDHpar": 180,
+  "J1αDHpar": 0,   "J2αDHpar": -90, "J3αDHpar": 0,   "J4αDHpar": -90, "J5αDHpar": 90, "J6αDHpar": -90,
+  "J1dDHpar": 169.77, "J2dDHpar": 0,      "J3dDHpar": 0,      "J4dDHpar": 222.63, "J5dDHpar": 0,     "J6dDHpar": 41,
+  "J1aDHpar": 0,      "J2aDHpar": 64.2,   "J3aDHpar": 305,    "J4aDHpar": 0,      "J5aDHpar": 0,     "J6aDHpar": 0,
+
+  "_ext_axis_config_ext_axis_command": {
+    "note": "update_params has no J7-J9 slots. Real equivalent found in teensy81.ino:5914-5951: send as a SEPARATE command, {\"cmd\":\"config_ext_axis\", \"j7\":[...], \"j8\":[...], \"j9\":[...]}, after update_params/calibrate. Success reply is the literal (misspelled) string 'Ext_Axes_Calebrated'. Values below are from Ar/ARconfig.json (J7PosLim/J7-J9 rotation/steps) - see the J9length conflict noted above.",
+    "payload": {
+      "cmd": "config_ext_axis",
+      "j7": [500.0, 4.0, 400.0],
+      "j8": [500.0, 4.0, 400.0],
+      "j9": [500.0, 4.0, 400.0]
+    }
+  }
+}
