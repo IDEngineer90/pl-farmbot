@@ -45,6 +45,8 @@ provides_tools:
   - arm_gripper_close
 requires_env:
   - ROVER_PROJECT_DIR
+  - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")
+  - OLLAMA_URL     # that model's Ollama server address - laptop on the LAN/Tailscale, NOT the Pi itself
 
 # ARrobots/ARrobot.py (the vendored AR4 client) imports pyserial - without
 # this declared, Hermes's plugin loader fails with "No module named
