@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 _PROJECT_DIR = os.environ.get("ROVER_PROJECT_DIR")
@@ -183,19 +184,59 @@ def _next_build_id(target):
     return f"{prefix}{n}"
 
 
+# One RLock per target (not one global lock) so teensy41 and mega work can
+# proceed concurrently, but firmware_build/firmware_upload/firmware_verify/
+# firmware_restore on the SAME target are serialized - without this, two
+# concurrent firmware_build calls can both read the same "existing" build
+# list before either writes, both compute the same next build_id, and the
+# second silently overwrites the first's supposedly-immutable .ino. RLock
+# because firmware_restore calls firmware_upload/firmware_verify while
+# already holding this same lock.
+_target_locks_guard = threading.Lock()
+_target_locks = {}
+
+
+def _lock_for(target):
+    with _target_locks_guard:
+        lock = _target_locks.get(target)
+        if lock is None:
+            lock = threading.RLock()
+            _target_locks[target] = lock
+        return lock
+
+
 # ------------------------------------------------------------------
 # Maintenance-mode handshake - calls straight into rover_control's own
 # tool handlers (same process), never opens either USB port itself.
 # ------------------------------------------------------------------
+
+def _require_ack(result, cfg):
+    """Require an EXPLICIT positive acknowledgement, not just "no error
+    key" present. rover_control's platform_enter_maintenance/
+    platform_exit_maintenance now translate the bridge's own error shape
+    ({"msg": "error", ...}) into {"error": ...} at the source, but this is
+    kept as a second, independent check rather than relying on that
+    alone - firmware_upload's whole safety story (don't flash while the
+    controller might still own the port) depends on genuinely knowing the
+    handshake succeeded, not on the absence of one particular key."""
+    if "error" in result:
+        return result
+    if cfg["maintenance"] == "platform" and result.get("msg") != "ack":
+        return {"error": f"unexpected reply from platform maintenance handshake: {result}"}
+    if cfg["maintenance"] == "arm" and "status" not in result:
+        return {"error": f"unexpected reply from arm maintenance handshake: {result}"}
+    return result
+
 
 def _enter_maintenance(cfg):
     if _rover_tools is None:
         return {"error": "rover_control plugin not loaded - robot_firmware depends on it for the maintenance-mode handshake"}
     fn = _rover_tools.arm_enter_maintenance if cfg["maintenance"] == "arm" else _rover_tools.platform_enter_maintenance
     try:
-        return json.loads(fn({}))
+        result = json.loads(fn({}))
     except Exception as e:
         return {"error": str(e)}
+    return _require_ack(result, cfg)
 
 
 def _exit_maintenance(cfg):
@@ -203,9 +244,10 @@ def _exit_maintenance(cfg):
         return {"error": "rover_control plugin not loaded"}
     fn = _rover_tools.arm_exit_maintenance if cfg["maintenance"] == "arm" else _rover_tools.platform_exit_maintenance
     try:
-        return json.loads(fn({}))
+        result = json.loads(fn({}))
     except Exception as e:
         return {"error": str(e)}
+    return _require_ack(result, cfg)
 
 
 def _find_hex(build_dir, build_id):
@@ -305,60 +347,68 @@ def firmware_build(args, **kw):
     if not isinstance(source, str) or not source.strip():
         return _error("source (the full .ino text) is required")
 
-    build_id = _next_build_id(target)
-    versions_dir = _versions_dir(target)
-    os.makedirs(versions_dir, exist_ok=True)
-    ino_path = os.path.join(versions_dir, f"{build_id}.ino")
+    # Build-id allocation + the files that name depends on must be atomic
+    # per target - without this lock, two concurrent firmware_build calls
+    # can both see the same "existing" versions list, both compute the
+    # same next build_id, and the second silently overwrites the first's
+    # supposedly-immutable .ino (reproduced: two concurrent calls both
+    # getting teensy41-v1).
+    with _lock_for(target):
+        build_id = _next_build_id(target)
+        versions_dir = _versions_dir(target)
+        os.makedirs(versions_dir, exist_ok=True)
+        ino_path = os.path.join(versions_dir, f"{build_id}.ino")
 
-    build_dir = _build_dir(target, build_id)
-    # arduino-cli requires the sketch folder's basename to match its .ino
-    # file's basename - a separate copy from versions/, not a symlink, so
-    # versions/<build_id>.ino stays the single immutable historical record
-    # even if a later build/compile step ever touches files under builds/.
-    sketch_dir = os.path.join(build_dir, build_id)
-    os.makedirs(sketch_dir, exist_ok=True)
-    sketch_path = os.path.join(sketch_dir, f"{build_id}.ino")
+        build_dir = _build_dir(target, build_id)
+        # arduino-cli requires the sketch folder's basename to match its
+        # .ino file's basename - a separate copy from versions/, not a
+        # symlink, so versions/<build_id>.ino stays the single immutable
+        # historical record even if a later build/compile step ever
+        # touches files under builds/.
+        sketch_dir = os.path.join(build_dir, build_id)
+        os.makedirs(sketch_dir, exist_ok=True)
+        sketch_path = os.path.join(sketch_dir, f"{build_id}.ino")
 
-    with open(ino_path, "w", newline="\n") as f:
-        f.write(source)
-    with open(sketch_path, "w", newline="\n") as f:
-        f.write(source)
+        with open(ino_path, "w", newline="\n") as f:
+            f.write(source)
+        with open(sketch_path, "w", newline="\n") as f:
+            f.write(source)
 
-    try:
-        proc = subprocess.run(
-            [ARDUINO_CLI, "compile", "--fqbn", cfg["fqbn"], "--output-dir", build_dir, sketch_dir],
-            capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
-        )
-        log = (proc.stdout or "") + (proc.stderr or "")
-        compile_ok = proc.returncode == 0
-    except FileNotFoundError:
-        log = f"{ARDUINO_CLI} not found - is arduino-cli installed and on PATH? Set ARDUINO_CLI_PATH to override."
-        compile_ok = False
-    except subprocess.TimeoutExpired:
-        log = f"arduino-cli compile timed out after {BUILD_TIMEOUT_S}s"
-        compile_ok = False
+        try:
+            proc = subprocess.run(
+                [ARDUINO_CLI, "compile", "--fqbn", cfg["fqbn"], "--output-dir", build_dir, sketch_dir],
+                capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
+            )
+            log = (proc.stdout or "") + (proc.stderr or "")
+            compile_ok = proc.returncode == 0
+        except FileNotFoundError:
+            log = f"{ARDUINO_CLI} not found - is arduino-cli installed and on PATH? Set ARDUINO_CLI_PATH to override."
+            compile_ok = False
+        except subprocess.TimeoutExpired:
+            log = f"arduino-cli compile timed out after {BUILD_TIMEOUT_S}s"
+            compile_ok = False
 
-    with open(os.path.join(build_dir, "build_log.txt"), "w") as f:
-        f.write(log)
+        with open(os.path.join(build_dir, "build_log.txt"), "w") as f:
+            f.write(log)
 
-    meta = {
-        "build_id": build_id,
-        "target": target,
-        "fqbn": cfg["fqbn"],
-        "revision": args.get("revision"),
-        "based_on": args.get("based_on"),
-        "created_ts": time.time(),
-        "compile_ok": compile_ok,
-    }
-    _save_build_meta(target, build_id, meta)
+        meta = {
+            "build_id": build_id,
+            "target": target,
+            "fqbn": cfg["fqbn"],
+            "revision": args.get("revision"),
+            "based_on": args.get("based_on"),
+            "created_ts": time.time(),
+            "compile_ok": compile_ok,
+        }
+        _save_build_meta(target, build_id, meta)
 
-    return _ok({
-        "build_id": build_id,
-        "target": target,
-        "compile_ok": compile_ok,
-        "ino_path": ino_path,
-        "build_log_tail": log[-2000:],
-    })
+        return _ok({
+            "build_id": build_id,
+            "target": target,
+            "compile_ok": compile_ok,
+            "ino_path": ino_path,
+            "build_log_tail": log[-2000:],
+        })
 
 
 def firmware_get_build_log(args, **kw):
@@ -374,35 +424,55 @@ def firmware_get_build_log(args, **kw):
         return _ok({"target": target, "build_id": build_id, "log": f.read()})
 
 
+def _decode(stream):
+    if isinstance(stream, bytes):
+        return stream.decode(errors="replace")
+    return stream or ""
+
+
 def _upload_mega(cfg, port, build_dir, sketch_dir):
     """AVR boards (the Mega) auto-reset into their bootloader when avrdude
     opens the serial port (DTR toggling) - no physical action ever
-    needed, so this is a single plain arduino-cli upload."""
+    needed, so this is a single plain arduino-cli upload. Returns
+    (ok, log, needs_button, interrupted) - same shape as _upload_teensy,
+    needs_button/interrupted always False here."""
     proc = subprocess.run(
         [ARDUINO_CLI, "upload", "-p", port, "--fqbn", cfg["fqbn"], "--input-dir", build_dir, sketch_dir],
         capture_output=True, text=True, timeout=UPLOAD_TIMEOUT_S,
     )
     log = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode == 0, log, False
+    return proc.returncode == 0, log, False, False
 
 
 def _upload_teensy(build_dir, build_id):
-    """See TEENSY_BUTTON_PROBE_TIMEOUT_S's comment: a short first attempt,
-    then a distinct "needs_physical_action" result rather than a long
-    silent block, if the board isn't already in (or auto-entering)
-    bootloader mode."""
+    """-s asks a currently-running sketch to reboot itself into the
+    bootloader (the actual software auto-reboot mechanism); -w then waits
+    for the device to show up in bootloader mode rather than giving up
+    immediately if it isn't already there - WITHOUT both flags,
+    teensy_loader_cli exits right away when the board isn't already in
+    bootloader mode, so the timeout below would never fire in the normal
+    case and this would never reach the needs_physical_action path at
+    all. -w's own wait is unbounded, so TEENSY_BUTTON_PROBE_TIMEOUT_S
+    (via subprocess.run's own timeout) is what actually keeps this
+    bounded.
+
+    On timeout, the partial output is checked for "Programming"/"Booting"
+    to distinguish two very different situations: nothing started yet
+    (safe to ask for a button press and retry) versus a flash that was
+    already underway when the timeout killed the process (NOT safe to
+    casually retry - the device may be left in a half-written state)."""
     hex_path = _find_hex(build_dir, build_id)
     try:
         proc = subprocess.run(
-            [TEENSY_LOADER_CLI, f"-mmcu={TEENSY_MCU}", "-v", hex_path],
+            [TEENSY_LOADER_CLI, f"-mmcu={TEENSY_MCU}", "-s", "-w", "-v", hex_path],
             capture_output=True, text=True, timeout=TEENSY_BUTTON_PROBE_TIMEOUT_S,
         )
         log = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode == 0, log, False
+        return proc.returncode == 0, log, False, False
     except subprocess.TimeoutExpired as e:
-        log = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")) + \
-              ((e.stderr or b"").decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))
-        return False, log, True
+        log = _decode(e.stdout) + _decode(e.stderr)
+        interrupted = "programming" in log.lower() or "booting" in log.lower()
+        return False, log, not interrupted, interrupted
 
 
 def firmware_upload(args, **kw):
@@ -412,81 +482,94 @@ def firmware_upload(args, **kw):
     if cfg is None:
         return _error(f"unknown target {target!r}; known targets: {list(TARGETS)}")
 
-    meta = _load_build_meta(target, build_id)
-    if meta is None:
-        return _error(f"no such build_id {build_id!r} for target {target!r} - call firmware_build first")
-    if not meta.get("compile_ok"):
-        return _error(f"build {build_id!r} did not compile successfully - cannot upload; see firmware_get_build_log")
+    with _lock_for(target):
+        meta = _load_build_meta(target, build_id)
+        if meta is None:
+            return _error(f"no such build_id {build_id!r} for target {target!r} - call firmware_build first")
+        if not meta.get("compile_ok"):
+            return _error(f"build {build_id!r} did not compile successfully - cannot upload; see firmware_get_build_log")
 
-    build_dir = _build_dir(target, build_id)
-    sketch_dir = os.path.join(build_dir, build_id)
+        build_dir = _build_dir(target, build_id)
+        sketch_dir = os.path.join(build_dir, build_id)
 
-    enter = _enter_maintenance(cfg)
-    if "error" in enter:
-        return _error(f"could not enter maintenance mode for {target!r}: {enter['error']}")
+        enter = _enter_maintenance(cfg)
+        if "error" in enter:
+            return _error(f"could not enter maintenance mode for {target!r}: {enter['error']}")
 
-    port = enter.get("port") or _default_port(cfg)
-    if not port:
-        _exit_maintenance(cfg)
-        return _error(f"no USB port known for target {target!r} - maintenance handshake didn't report one")
+        port = enter.get("port") or _default_port(cfg)
+        if not port:
+            _exit_maintenance(cfg)
+            return _error(f"no USB port known for target {target!r} - maintenance handshake didn't report one")
 
-    try:
-        if target == "teensy41":
-            ok, log, needs_button = _upload_teensy(build_dir, build_id)
-        else:
-            ok, log, needs_button = _upload_mega(cfg, port, build_dir, sketch_dir)
-    except FileNotFoundError as e:
-        # Didn't even run - safe to hand the port straight back, nothing
-        # was touched on the device.
-        _exit_maintenance(cfg)
-        return _error(f"uploader not found ({e}) - is it installed and on PATH?")
-    except subprocess.TimeoutExpired:
-        # Unknown device state mid-flash (Mega path only - teensy's own
-        # timeout is handled inside _upload_teensy as needs_physical_action).
-        # Do NOT exit maintenance mode; a human or firmware_restore needs to
-        # look at this first.
-        return _error(f"upload timed out after {UPLOAD_TIMEOUT_S}s - {target!r} left in maintenance mode")
+        try:
+            if target == "teensy41":
+                ok, log, needs_button, interrupted = _upload_teensy(build_dir, build_id)
+            else:
+                ok, log, needs_button, interrupted = _upload_mega(cfg, port, build_dir, sketch_dir)
+        except FileNotFoundError as e:
+            # Didn't even run - safe to hand the port straight back, nothing
+            # was touched on the device.
+            _exit_maintenance(cfg)
+            return _error(f"uploader not found ({e}) - is it installed and on PATH?")
+        except subprocess.TimeoutExpired:
+            # Unknown device state mid-flash (Mega path only - teensy's own
+            # timeout is handled inside _upload_teensy as needs_physical_action
+            # or interrupted). Do NOT exit maintenance mode; a human or
+            # firmware_restore needs to look at this first.
+            return _error(f"upload timed out after {UPLOAD_TIMEOUT_S}s - {target!r} left in maintenance mode")
 
-    if needs_button:
-        # Leave maintenance mode engaged - the port stays released so a
-        # retry can just try again once the button's been pressed, no need
-        # to re-enter maintenance mode.
+        if interrupted:
+            # Flashing had already started when the probe window ran out -
+            # a different, more dangerous situation than "still waiting":
+            # the device may be left in a half-written state. Do NOT invite
+            # a casual retry the way needs_physical_action does.
+            return _error(
+                f"upload for {target!r} appears to have been interrupted "
+                f"mid-flash (timed out after programming had already "
+                f"started) - left in maintenance mode on purpose; do not "
+                f"retry blindly, consider firmware_restore. log: {log[-2000:]}"
+            )
+
+        if needs_button:
+            # Leave maintenance mode engaged - the port stays released so a
+            # retry can just try again once the button's been pressed, no
+            # need to re-enter maintenance mode.
+            return _ok({
+                "target": target,
+                "build_id": build_id,
+                "port": port,
+                "status": "needs_physical_action",
+                "action_required": (
+                    "Press the small white PROGRAM/RESET button on the Teensy "
+                    "4.1 board now, then call firmware_upload again with the "
+                    "same build_id - the USB port is still released, this is "
+                    "safe to retry."
+                ),
+                "probe_log_tail": log[-1000:],
+            })
+
+        state = _load_state(target)
+        state.setdefault("uploads", []).append({
+            "build_id": build_id, "ts": time.time(), "port": port,
+            "ok": ok,
+        })
+        _save_state(target, state)
+
+        if not ok:
+            # Leave maintenance mode engaged on purpose - don't resume
+            # movement on a target whose flash just failed partway through.
+            return _error(
+                f"upload failed - {target!r} is still in maintenance mode; "
+                f"log: {log[-2000:]}"
+            )
+
         return _ok({
             "target": target,
             "build_id": build_id,
             "port": port,
-            "status": "needs_physical_action",
-            "action_required": (
-                "Press the small white PROGRAM/RESET button on the Teensy "
-                "4.1 board now, then call firmware_upload again with the "
-                "same build_id - the USB port is still released, this is "
-                "safe to retry."
-            ),
-            "probe_log_tail": log[-1000:],
+            "status": "flashed - NOT yet verified, maintenance mode still engaged",
+            "upload_log_tail": log[-2000:],
         })
-
-    state = _load_state(target)
-    state.setdefault("uploads", []).append({
-        "build_id": build_id, "ts": time.time(), "port": port,
-        "ok": ok,
-    })
-    _save_state(target, state)
-
-    if not ok:
-        # Leave maintenance mode engaged on purpose - don't resume movement
-        # on a target whose flash just failed partway through.
-        return _error(
-            f"upload failed - {target!r} is still in maintenance mode; "
-            f"log: {log[-2000:]}"
-        )
-
-    return _ok({
-        "target": target,
-        "build_id": build_id,
-        "port": port,
-        "status": "flashed - NOT yet verified, maintenance mode still engaged",
-        "upload_log_tail": log[-2000:],
-    })
 
 
 def firmware_verify(args, **kw):
@@ -496,28 +579,47 @@ def firmware_verify(args, **kw):
     if cfg is None:
         return _error(f"unknown target {target!r}; known targets: {list(TARGETS)}")
 
-    try:
-        alive = _probe_alive(target, cfg)
-    except Exception as e:
-        return _error(f"verify probe failed: {e} - {target!r} left in maintenance mode")
+    with _lock_for(target):
+        # Require build_id to actually exist AND have a successful upload
+        # record on file BEFORE probing/marking it active - without this,
+        # firmware_verify(target, build_id="anything") would happily
+        # "verify" and activate a build_id that was never built or
+        # uploaded at all, as long as the device just happens to respond
+        # (which it will - it's still running whatever firmware was there
+        # before, since nothing was actually flashed).
+        if _load_build_meta(target, build_id) is None:
+            return _error(f"no such build_id {build_id!r} for target {target!r} - nothing to verify")
 
-    if not alive:
-        return _error(
-            f"device did not respond after flashing build {build_id!r} - "
-            f"{target!r} is left in maintenance mode on purpose; consider "
-            f"firmware_restore rather than resuming movement blind"
-        )
+        uploads = _load_state(target).get("uploads", [])
+        if not any(u.get("build_id") == build_id and u.get("ok") for u in uploads):
+            return _error(
+                f"no successful upload record for build_id {build_id!r} on "
+                f"target {target!r} - call firmware_upload first (a "
+                f"needs_physical_action/interrupted/failed result doesn't count)"
+            )
 
-    state = _load_state(target)
-    state["active_build_id"] = build_id
-    state["last_verified_build_id"] = build_id
-    _save_state(target, state)
+        try:
+            alive = _probe_alive(target, cfg)
+        except Exception as e:
+            return _error(f"verify probe failed: {e} - {target!r} left in maintenance mode")
 
-    exit_result = _exit_maintenance(cfg)
-    if "error" in exit_result:
-        return _error(f"build {build_id!r} verified alive, but could not exit maintenance mode: {exit_result['error']}")
+        if not alive:
+            return _error(
+                f"device did not respond after flashing build {build_id!r} - "
+                f"{target!r} is left in maintenance mode on purpose; consider "
+                f"firmware_restore rather than resuming movement blind"
+            )
 
-    return _ok({"target": target, "build_id": build_id, "alive": True, "maintenance_exited": True})
+        state = _load_state(target)
+        state["active_build_id"] = build_id
+        state["last_verified_build_id"] = build_id
+        _save_state(target, state)
+
+        exit_result = _exit_maintenance(cfg)
+        if "error" in exit_result:
+            return _error(f"build {build_id!r} verified alive, but could not exit maintenance mode: {exit_result['error']}")
+
+        return _ok({"target": target, "build_id": build_id, "alive": True, "maintenance_exited": True})
 
 
 def firmware_restore(args, **kw):
@@ -526,20 +628,29 @@ def firmware_restore(args, **kw):
     if cfg is None:
         return _error(f"unknown target {target!r}; known targets: {list(TARGETS)}")
 
-    state = _load_state(target)
-    build_id = args.get("build_id") or state.get("last_verified_build_id")
-    if not build_id:
-        return _error(f"no build_id given and no last_verified_build_id recorded for {target!r}")
+    with _lock_for(target):
+        state = _load_state(target)
+        build_id = args.get("build_id") or state.get("last_verified_build_id")
+        if not build_id:
+            return _error(f"no build_id given and no last_verified_build_id recorded for {target!r}")
 
-    if _load_build_meta(target, build_id) is None:
-        return _error(f"no such build_id {build_id!r} for target {target!r}")
+        if _load_build_meta(target, build_id) is None:
+            return _error(f"no such build_id {build_id!r} for target {target!r}")
 
-    upload_result = json.loads(firmware_upload({"target": target, "build_id": build_id}))
-    if "error" in upload_result:
-        return _error(f"restore upload failed: {upload_result['error']}")
+        upload_result = json.loads(firmware_upload({"target": target, "build_id": build_id}))
+        if "error" in upload_result:
+            return _error(f"restore upload failed: {upload_result['error']}")
+        if upload_result.get("status") in ("needs_physical_action",):
+            # Do NOT fall through to verify - nothing was actually flashed
+            # yet, so verify would just be probing whatever firmware was
+            # already running and (after the firmware_verify fix above)
+            # would correctly refuse anyway, but surfacing the pending
+            # status directly here is clearer than a confusing downstream
+            # "no successful upload record" error.
+            return _ok({"target": target, "restore_build_id": build_id, **upload_result})
 
-    verify_result = json.loads(firmware_verify({"target": target, "build_id": build_id}))
-    if "error" in verify_result:
-        return _error(f"restore upload succeeded but verify failed: {verify_result['error']}")
+        verify_result = json.loads(firmware_verify({"target": target, "build_id": build_id}))
+        if "error" in verify_result:
+            return _error(f"restore upload succeeded but verify failed: {verify_result['error']}")
 
-    return _ok({"target": target, "restored_build_id": build_id, "verified": True})
+        return _ok({"target": target, "restored_build_id": build_id, "verified": True})

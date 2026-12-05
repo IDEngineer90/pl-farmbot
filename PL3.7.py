@@ -156,29 +156,6 @@ else:
 last_cmd = None
 last_heartbeat = 0.0
 
-def send(cmd: str):
-    """Send ONLY if changed (prevents Arduino accel reset)."""
-    global last_cmd
-    if cmd != last_cmd:
-        arduino.write((cmd + "\n").encode())
-        last_cmd = cmd
-        print(">>", cmd)
-
-def stop():
-    """Stop only once."""
-    global last_cmd
-    if last_cmd != "S":
-        arduino.write(b"S\n")
-        last_cmd = "S"
-        print(">> S")
-
-def send_heartbeat():
-    """Heartbeat without breaking command de-bounce."""
-    global last_heartbeat
-    if time.time() - last_heartbeat > 0.2:
-        arduino.write(b"H\n")
-        last_heartbeat = time.time()
-
 # ================= MAINTENANCE MODE (robot_firmware plugin) =================
 # Lets the robot_firmware Hermes plugin flash new firmware onto this base
 # Arduino without a second, competing serial.Serial() open on the same
@@ -188,27 +165,73 @@ def send_heartbeat():
 # requires movement to be IMPOSSIBLE, not just discouraged, for the
 # duration of a flash. enter_maintenance closes `arduino`; exit_maintenance
 # reopens it at the same ARDUINO_PORT path and hands control back.
+#
+# _serial_lock is the single choke point every arduino.write() in this
+# file goes through (send/stop/send_heartbeat), and the same lock
+# enter_maintenance/exit_maintenance hold while flipping maintenance_mode
+# and closing/reopening `arduino`. Without that, autonomous_loop()'s
+# background thread - which calls send_heartbeat() every ~0.2s completely
+# independently of this handshake - would throw on the next write to a
+# closed `arduino` the instant enter_maintenance() closes it, permanently
+# killing that thread (reopening the port in exit_maintenance does NOT
+# restart it). An RLock (not a plain Lock) because enter_maintenance()
+# calls stop() while already holding the lock.
 maintenance_mode = False
+_serial_lock = threading.RLock()
+
+def send(cmd: str):
+    """Send ONLY if changed (prevents Arduino accel reset)."""
+    global last_cmd
+    with _serial_lock:
+        if maintenance_mode:
+            return
+        if cmd != last_cmd:
+            arduino.write((cmd + "\n").encode())
+            last_cmd = cmd
+            print(">>", cmd)
+
+def stop():
+    """Stop only once."""
+    global last_cmd
+    with _serial_lock:
+        if maintenance_mode:
+            return
+        if last_cmd != "S":
+            arduino.write(b"S\n")
+            last_cmd = "S"
+            print(">> S")
+
+def send_heartbeat():
+    """Heartbeat without breaking command de-bounce."""
+    global last_heartbeat
+    with _serial_lock:
+        if maintenance_mode:
+            return
+        if time.time() - last_heartbeat > 0.2:
+            arduino.write(b"H\n")
+            last_heartbeat = time.time()
 
 def enter_maintenance():
     global arduino, maintenance_mode
-    if maintenance_mode:
-        return {"msg": "ack", "already": True, "port": None if ARDUINO_MOCK else ARDUINO_PORT}
-    stop()  # last safe command while the port is still ours
-    if not ARDUINO_MOCK:
-        arduino.close()
-    maintenance_mode = True
-    return {"msg": "ack", "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+    with _serial_lock:
+        if maintenance_mode:
+            return {"msg": "ack", "already": True, "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+        stop()  # last safe command while the port is still ours - reentrant, safe under the same lock
+        if not ARDUINO_MOCK:
+            arduino.close()
+        maintenance_mode = True
+        return {"msg": "ack", "port": None if ARDUINO_MOCK else ARDUINO_PORT}
 
 def exit_maintenance():
     global arduino, maintenance_mode
-    if not maintenance_mode:
-        return {"msg": "ack", "already": True}
-    if not ARDUINO_MOCK:
-        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
-        time.sleep(2)
-    maintenance_mode = False
-    return {"msg": "ack"}
+    with _serial_lock:
+        if not maintenance_mode:
+            return {"msg": "ack", "already": True}
+        if not ARDUINO_MOCK:
+            arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+            time.sleep(2)  # holds _serial_lock for the settle - autonomous_loop()'s heartbeat just waits, doesn't crash
+        maintenance_mode = False
+        return {"msg": "ack"}
 
 # ================= AR4 DIG / SEEDLING SEQUENCES =================
 # The actual sequence logic (homing, dig moves, .ar4 program execution,
