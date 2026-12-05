@@ -1,0 +1,43 @@
+name: robot_firmware
+version: 0.1.0
+description: >
+  Compiles and flashes new firmware onto the Teensy 4.1 (AR4 arm) and
+  Arduino Mega (platform/digger) over USB via arduino-cli. Depends on
+  rover_control's arm_enter_maintenance/arm_exit_maintenance and
+  platform_enter_maintenance/platform_exit_maintenance tools for the
+  handshake that stops the robot and releases the USB port before any
+  upload - never opens either port itself while its normal owner (the
+  rover_control plugin's _arm connection, or PL3.7.py's base-Arduino
+  serial handle) might also be touching it. Must run under the SAME
+  Hermes instance as rover_control (see this plugin's tools.py header for
+  why the import between them only works that way).
+provides_tools:
+  - firmware_list_targets
+  - firmware_get_version
+  - firmware_build
+  - firmware_get_build_log
+  - firmware_upload          # leaves maintenance mode engaged - firmware_verify is what resumes movement
+  - firmware_verify
+  - firmware_restore
+requires_env:
+  - ROVER_PROJECT_DIR
+
+# arduino-cli and teensy_loader_cli are external binaries, not Python
+# dependencies - must be installed on the Pi separately (see README.md),
+# with the "arduino:avr" core (Mega) and the "teensy:avr" core (Teensy 4.1,
+# via PJRC's boards manager URL) both installed for arduino-cli.
+# ARDUINO_CLI_PATH / TEENSY_LOADER_CLI_PATH env vars override the assumed
+# `arduino-cli` / `teensy_loader_cli` on PATH.
+python_dependencies: []
+
+# NOT in this list, deliberately:
+#   - No "firmware_delete"/history-pruning tool - every build_id under
+#     firmware/<target>/versions/ is kept forever on purpose (that's the
+#     whole point of versioning instead of overwriting one .ino in place).
+#     Prune firmware/ by hand on disk if it ever grows too large.
+#   - firmware_build never touches the robot or calls the maintenance
+#     handshake - only firmware_upload/firmware_verify/firmware_restore do.
+#   - No separate "firmware_press_button_ack"/confirm tool - a human
+#     pressing the Teensy's physical button is conveyed back by just
+#     calling firmware_upload again (see README's "Physical button press"
+#     section), not a dedicated acknowledgment call.

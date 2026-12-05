@@ -179,6 +179,37 @@ def send_heartbeat():
         arduino.write(b"H\n")
         last_heartbeat = time.time()
 
+# ================= MAINTENANCE MODE (robot_firmware plugin) =================
+# Lets the robot_firmware Hermes plugin flash new firmware onto this base
+# Arduino without a second, competing serial.Serial() open on the same
+# port (the exact hazard this file's own header rejects elsewhere). While
+# True, "drive"/"stop"/"third_motor"/"set_precision" are refused outright
+# instead of being queued/best-effort'd - robot_firmware's own design
+# requires movement to be IMPOSSIBLE, not just discouraged, for the
+# duration of a flash. enter_maintenance closes `arduino`; exit_maintenance
+# reopens it at the same ARDUINO_PORT path and hands control back.
+maintenance_mode = False
+
+def enter_maintenance():
+    global arduino, maintenance_mode
+    if maintenance_mode:
+        return {"msg": "ack", "already": True, "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+    stop()  # last safe command while the port is still ours
+    if not ARDUINO_MOCK:
+        arduino.close()
+    maintenance_mode = True
+    return {"msg": "ack", "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+
+def exit_maintenance():
+    global arduino, maintenance_mode
+    if not maintenance_mode:
+        return {"msg": "ack", "already": True}
+    if not ARDUINO_MOCK:
+        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+        time.sleep(2)
+    maintenance_mode = False
+    return {"msg": "ack"}
+
 # ================= AR4 DIG / SEEDLING SEQUENCES =================
 # The actual sequence logic (homing, dig moves, .ar4 program execution,
 # seedling find/grab) now lives in planting_sequence.py - these just
@@ -795,10 +826,26 @@ def _handle_control_command(doc):
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
+            "maintenance_mode": maintenance_mode,
             # Obstacle distances (left_dist/center_dist/right_dist) live only
             # inside autonomous_loop()'s local scope today - not published to
             # a shared variable, so they're not available here yet.
         }
+
+    if cmd == "enter_maintenance":
+        return enter_maintenance()
+
+    if cmd == "exit_maintenance":
+        return exit_maintenance()
+
+    # Hard block, not best-effort: the whole point of maintenance mode is
+    # that robot_firmware's firmware_upload/firmware_verify can rely on
+    # movement being IMPOSSIBLE while it owns the USB port, not just
+    # unlikely. `arduino` is closed during maintenance - any of these would
+    # throw on arduino.write() anyway, but this returns a clear reason
+    # instead of a raw "I/O operation on closed file" traceback.
+    if maintenance_mode and cmd in ("drive", "stop", "third_motor", "set_precision"):
+        return {"msg": "error", "data": "platform is in maintenance mode (firmware upload in progress) - call exit_maintenance first"}
 
     if cmd == "drive":
         code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(doc.get("dir"))

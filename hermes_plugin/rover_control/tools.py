@@ -61,8 +61,17 @@ _nano = ARNano(port=NANO_PORT, baudrate=NANO_BAUD, timeout=2)
 _arm_connect_lock = threading.Lock()
 _nano_connect_lock = threading.Lock()
 
+# Set by arm_enter_maintenance/arm_exit_maintenance (robot_firmware plugin's
+# handshake before flashing new Teensy firmware). This is the single choke
+# point every arm_* tool already passes through, so gating it here - rather
+# than adding a check to each handler - makes the block unconditional: it's
+# not possible to add a new arm_* tool later and forget the check.
+_ARM_MAINTENANCE = False
+
 
 def _ensure_arm_connected():
+    if _ARM_MAINTENANCE:
+        raise RuntimeError("arm is in maintenance mode (firmware upload in progress) - call arm_exit_maintenance first")
     if _arm.is_connected():
         return
     with _arm_connect_lock:
@@ -193,6 +202,25 @@ def platform_drive(args, **kw):
 def platform_stop(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "stop"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_enter_maintenance(args, **kw):
+    # Relayed straight through to PL3.7.py's bridge - that process owns the
+    # actual `arduino` serial handle, this plugin never has its own second
+    # connection to it. See PL3.7.py's enter_maintenance()/exit_maintenance()
+    # for what actually happens (stop, close the port, refuse drive/stop/
+    # third_motor/set_precision until exit_maintenance).
+    try:
+        return _ok(_bridge_call({"cmd": "enter_maintenance"}))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_exit_maintenance(args, **kw):
+    try:
+        return _ok(_bridge_call({"cmd": "exit_maintenance"}))
     except Exception as e:
         return _error(str(e))
 
@@ -632,6 +660,40 @@ def arm_stop(args, **kw):
         return _ok({"status": "stop sent"})
     except Exception as e:
         return _error(str(e))
+
+
+def arm_enter_maintenance(args, **kw):
+    # robot_firmware's handshake before flashing new Teensy firmware: stop
+    # whatever's moving, disconnect _arm (actually closes the serial.Serial,
+    # freeing TEENSY_PORT for arduino-cli/teensy_loader_cli), then set the
+    # flag _ensure_arm_connected() checks - every arm_*/gripper tool that
+    # goes through it starts failing immediately with a clear reason instead
+    # of trying to reopen a port something else now owns.
+    global _ARM_MAINTENANCE
+    try:
+        if _ARM_MAINTENANCE:
+            return _ok({"status": "already in maintenance mode", "port": TEENSY_PORT})
+        try:
+            if _arm.is_connected():
+                _arm.stop()
+        except Exception:
+            pass  # best-effort final stop, same stance as robot_stop
+        _arm.disconnect()
+        _ARM_MAINTENANCE = True
+        return _ok({"status": "released", "port": TEENSY_PORT})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_exit_maintenance(args, **kw):
+    global _ARM_MAINTENANCE
+    _ARM_MAINTENANCE = False
+    try:
+        _ensure_arm_connected()
+        return _ok({"status": "reconnected", "port": TEENSY_PORT})
+    except Exception as e:
+        _ARM_MAINTENANCE = True  # couldn't actually reconnect - stay blocked rather than claim success
+        return _error(f"could not reconnect after maintenance: {e}")
 
 
 def arm_gripper_open(args, **kw):

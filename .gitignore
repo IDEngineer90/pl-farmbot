@@ -12,10 +12,12 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime-generated data (captures, history, calibration datasets) - not source
+# Runtime-generated data (captures, history, calibration datasets,
+# compiled firmware builds) - not source
 captures/
 history/
 calibration/
+firmware/
 
 # OS cruft
 .DS_Store

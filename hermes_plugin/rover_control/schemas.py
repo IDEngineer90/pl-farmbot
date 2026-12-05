@@ -58,6 +58,30 @@ TOOL_SCHEMAS = {
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
 
+    "platform_enter_maintenance": {
+        "name": "platform_enter_maintenance",
+        "description": (
+            "Stop the platform and release its base-Arduino USB connection "
+            "so the robot_firmware plugin can flash new firmware onto it. "
+            "While engaged, platform_drive/platform_stop/platform_third_motor/"
+            "platform_set_precision are all refused outright - call "
+            "platform_exit_maintenance to resume normal operation. Only call "
+            "this as part of a firmware_upload/firmware_verify sequence, not "
+            "on its own."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "platform_exit_maintenance": {
+        "name": "platform_exit_maintenance",
+        "description": (
+            "Reconnect the base-Arduino USB connection and resume accepting "
+            "drive/stop/third_motor/set_precision commands, undoing "
+            "platform_enter_maintenance."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
     "platform_set_precision": {
         "name": "platform_set_precision",
         "description": "Turn the platform's precision (slow/fine) driving mode on or off.",
@@ -526,6 +550,29 @@ TOOL_SCHEMAS = {
             "Immediately abort any in-progress AR4 arm move - a real, "
             "firmware-confirmed soft stop (teensy81.ino handles it the "
             "moment it's read, even mid-move), not a cosmetic no-op."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_enter_maintenance": {
+        "name": "arm_enter_maintenance",
+        "description": (
+            "Stop the arm and release its Teensy USB connection so the "
+            "robot_firmware plugin can flash new firmware onto it. While "
+            "engaged, every arm_*/gripper tool (arm_get_pose, "
+            "arm_move_joints, arm_home, arm_gripper_open, etc.) is refused "
+            "outright - call arm_exit_maintenance to resume. Only call this "
+            "as part of a firmware_upload/firmware_verify sequence, not on "
+            "its own."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_exit_maintenance": {
+        "name": "arm_exit_maintenance",
+        "description": (
+            "Reconnect the Teensy USB connection and resume accepting "
+            "arm_*/gripper tool calls, undoing arm_enter_maintenance."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },

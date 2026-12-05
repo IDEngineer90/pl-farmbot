@@ -11,6 +11,8 @@ provides_tools:
   - platform_drive
   - platform_stop
   - platform_set_precision
+  - platform_enter_maintenance   # releases the base-Arduino USB port for robot_firmware to flash
+  - platform_exit_maintenance
   - platform_third_motor
   - platform_set_third_speed
   - platform_capture_image
@@ -37,6 +39,8 @@ provides_tools:
   - arm_home_ordered   # "ordered homing" - specific joint(s), one axis at a time, safe order enforced
   - arm_home_joints     # specific joint(s) together in one move, NO ordering guard - non-digger setups only
   - arm_stop
+  - arm_enter_maintenance   # releases the Teensy USB port for robot_firmware to flash
+  - arm_exit_maintenance
   - arm_gripper_open
   - arm_gripper_close
 requires_env:
