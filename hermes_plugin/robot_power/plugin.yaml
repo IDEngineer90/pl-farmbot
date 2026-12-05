@@ -1,0 +1,39 @@
+name: robot_power
+version: 0.1.0
+description: >
+  Reads battery/power/health data that battery_monitor.py (a standalone
+  background process, NOT part of this plugin or Hermes - see its own
+  header) and PL3.7.py continuously log. Every tool here is a pure file
+  reader; none of them touch Bluetooth or any hardware, and the logging
+  itself runs whether or not anything ever calls these.
+provides_tools:
+  - robot_get_battery_status
+  - robot_get_energy_usage      # scope: today / mission / per_seedling
+  - robot_estimate_runtime      # fixed-SOC%-reserve policy; notice_to_user when reached
+  - robot_get_power_status      # combined dashboard over the three above
+  - robot_get_motion_health     # seedling-energy trend + pulse power baselines; energy_per_metre blocked on GPS
+  - robot_get_fault_history
+requires_env:
+  - ROVER_PROJECT_DIR
+python_dependencies: []
+
+# Deliberately NOT a tool here:
+#   - Nothing that writes/resets state - that happens automatically
+#     (today resets at midnight, mission resets on mission_start,
+#     per-seedling entries append on task completion) or not at all
+#     (fault_log.jsonl is permanent, like history/events.jsonl).
+#   - Nothing that talks to Bluetooth directly - litime-ble's BLE
+#     connection is exclusive (one central at a time); a tool call
+#     opening a second one would just fight battery_monitor.py for it.
+#   - energy_per_metre is NOT a separate tool/field anywhere real yet -
+#     platform_get_gps is stubbed (no live distance), so
+#     robot_get_motion_health reports it as null with a reason instead
+#     of pretending to compute it.
+#
+# Depends on (not installed as a Python dependency of THIS plugin, since
+# none of its own code imports them):
+#   - battery_monitor.py running as its own process, which needs the
+#     `litime-ble` pip package and a reachable LiTime BLE battery.
+#   - fault_log.py / mission_tracker.py's cooperating files
+#     (mission_energy_reset_request.json, seedling_planted_request.json)
+#     at the project root, written by PL3.7.py.

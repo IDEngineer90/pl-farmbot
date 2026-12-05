@@ -43,6 +43,7 @@ if _PROJECT_DIR and _PROJECT_DIR not in sys.path:
 
 from ARrobots.ARrobot import ARNano          # noqa: E402
 from ar4_v8_client import AR4RobotV8         # noqa: E402
+from fault_log import log_fault              # noqa: E402
 
 TEENSY_PORT = "/dev/ttyACM0"
 TEENSY_BAUD = 115200
@@ -88,6 +89,7 @@ def _ensure_arm_connected():
         if _arm.is_connected():
             return
         if not _arm.connect():
+            log_fault("arm_comms", "could not connect to Teensy", port=TEENSY_PORT)
             raise RuntimeError("could not connect to Teensy")
 
 

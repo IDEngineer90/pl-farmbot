@@ -32,6 +32,7 @@ import serial
 import planting_sequence
 import serial_ports
 from mission_tracker import MissionTracker
+from fault_log import log_fault
 
 
 class _GNSSDisabled:
@@ -741,6 +742,32 @@ CONTROL_HOST = "127.0.0.1"
 CONTROL_PORT = 8765
 BRIDGE_MAX_PULSE_S = 2.0
 
+# Motion-pulse log for battery_monitor.py's mechanical-resistance
+# correlation (see that file's _check_pulse_correlation) - every bounded
+# drive/third_motor pulse gets one record with its exact start/end time,
+# written the instant the pulse is DISPATCHED (not when it completes;
+# duration is already known and bounded, so there's no need to wait).
+MOTION_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motion_log.jsonl")
+
+def _log_motion_pulse(pulse_type, direction, duration):
+    try:
+        now = time.time()
+        with open(MOTION_LOG_FILE, "a") as f:
+            f.write(json.dumps({
+                "ts_start": now, "ts_end": now + duration,
+                "type": pulse_type, "direction": direction, "duration_s": duration,
+            }) + "\n")
+    except Exception:
+        pass  # logging must never block/break the actual motion command
+
+# Cross-process signal to battery_monitor.py (a separate OS process - see
+# that file's header for why it isn't imported here) that a mission has
+# just started running, so it resets its mission_wh_consumed counter.
+# Same loosely-coupled marker-file pattern mission.json/progress.json
+# already use.
+MISSION_ENERGY_RESET_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mission_energy_reset_request.json")
+SEEDLING_PLANTED_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seedling_planted_request.json")
+
 # capture_image/get_depth: lets an agent (via the rover_control Hermes
 # plugin) pull a color+depth frame pair from the shared eye-in-hand
 # RealSense, hand the color image off to an external vision tool
@@ -819,6 +846,22 @@ def _log_event(task, outcome, notes, capture_id):
     with open(HISTORY_LOG, "a") as f:
         f.write(json.dumps(record) + "\n")
 
+    # Heuristic, not a real mission-schema field: mission.json's tasks are
+    # only "goto"/"action" today, with nothing marking "this one plants a
+    # seedling" - rather than guess that every completed "action" task is
+    # a seedling (wrong for e.g. a homing/calibration action), this only
+    # fires when the task string itself says "seedling" (case-insensitive) -
+    # true for a mission.json task id like "seedling_3", and equally true
+    # for a direct robot_log_event(task="seedling_planted", ...) call.
+    # Tells battery_monitor.py (separate OS process) to log this seedling's
+    # Wh cost since the previous one - see SEEDLING_PLANTED_MARKER's comment.
+    if outcome == "success" and task and "seedling" in task.lower():
+        try:
+            with open(SEEDLING_PLANTED_MARKER, "w") as f:
+                json.dump({"ts": time.time(), "task_id": task}, f)
+        except Exception:
+            pass
+
     return record
 
 # mission tracking: see mission_tracker.py's own header for why this is
@@ -882,10 +925,12 @@ def _handle_control_command(doc):
         return {"msg": "error", "data": "platform is in maintenance mode (firmware upload in progress) - call exit_maintenance first"}
 
     if cmd == "drive":
-        code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(doc.get("dir"))
+        direction = doc.get("dir")
+        code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(direction)
         if code is None:
             return {"msg": "error", "data": "bad direction"}
         duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
+        _log_motion_pulse("drive", direction, duration)
         send(code)
         threading.Timer(duration, stop).start()
         return {"msg": "ack"}
@@ -901,10 +946,12 @@ def _handle_control_command(doc):
         return {"msg": "ack", "precision": precision_state["on"]}
 
     if cmd == "third_motor":
-        code = {"up": "U", "down": "D"}.get(doc.get("dir"))
+        direction = doc.get("dir")
+        code = {"up": "U", "down": "D"}.get(direction)
         if code is None:
             return {"msg": "error", "data": "bad direction"}
         duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
+        _log_motion_pulse("third_motor", direction, duration)
         send(code)
         threading.Timer(duration, lambda: send("X")).start()
         return {"msg": "ack"}
@@ -996,6 +1043,15 @@ def _handle_control_command(doc):
         result = _mission.start()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
+        # Tells battery_monitor.py (separate OS process) to zero its
+        # mission_wh_consumed counter - see MISSION_ENERGY_RESET_MARKER's
+        # comment. Best-effort: a logging failure here must not block the
+        # mission itself from starting.
+        try:
+            with open(MISSION_ENERGY_RESET_MARKER, "w") as f:
+                json.dump({"ts": time.time()}, f)
+        except Exception:
+            pass
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_pause":
@@ -1087,6 +1143,7 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
         try:
             reply = _handle_control_command(doc)
         except Exception as e:
+            log_fault("platform_comms", str(e), cmd=doc.get("cmd"))
             reply = {"msg": "error", "data": str(e)}
         self._write_json(400 if reply.get("msg") == "error" else 200, reply)
 

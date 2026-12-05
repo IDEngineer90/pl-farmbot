@@ -13,11 +13,19 @@ __pycache__/
 venv/
 
 # Runtime-generated data (captures, history, calibration datasets,
-# compiled firmware builds) - not source
+# compiled firmware builds, battery/power telemetry + cross-process
+# marker files) - not source
 captures/
 history/
 calibration/
 firmware/
+battery_state.json
+battery_log.jsonl
+motion_log.jsonl
+seedling_energy_log.jsonl
+fault_log.jsonl
+mission_energy_reset_request.json
+seedling_planted_request.json
 
 # OS cruft
 .DS_Store
