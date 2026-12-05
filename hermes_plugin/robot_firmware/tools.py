@@ -23,6 +23,7 @@
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -59,19 +60,29 @@ PROBE_TIMEOUT_S = 5.0
 # RUNNING sketch is alive to catch the software reboot signal - a first
 # flash, a crashed sketch, or certain power-up states have nothing to
 # catch it, and the only way in is the small physical button on the
-# board. An agent can't press that button, so teensy_loader_cli is used
+# board. An agent can't press that button, so teensy_loader_cli is run
+# with -s -w (request a software reboot, then wait for the bootloader)
 # directly (not through arduino-cli's upload recipe, which doesn't expose
-# this) with a short, bounded first attempt - if no device answers within
-# that window, firmware_upload returns a "needs_physical_action" status
-# instead of hanging, so the agent can relay "press the button now" to a
-# human and retry. NOT yet validated against real hardware - PJRC's own
-# -w flag ("wait for device") would be the natural way to let a human
-# press it while this blocks, but TEENSY_BUTTON_PROBE_TIMEOUT_S's shorter,
-# ask-first approach was chosen so a human watching chat actually finds
-# out they need to act, rather than a tool call just silently blocking.
+# these flags).
+#
+# TWO SEPARATE deadlines, not one, because they bound genuinely different
+# things: TEENSY_BUTTON_PROBE_TIMEOUT_S bounds "how long to wait for the
+# board to show up in bootloader mode" (short - this is the window a
+# human needs to be told to press the button), TEENSY_FLASH_TIMEOUT_S
+# bounds "how long the actual flash+verify+boot may take" once
+# programming has genuinely started (longer - killing a healthy in-
+# progress write because a timer sized for 'still waiting' ran out part
+# way through flashing would be worse than not timing out at all). A
+# single combined timeout can't express this: if the board appeared
+# right before the deadline, the uploader would start programming and
+# then get killed mid-write by the same deadline. _upload_teensy
+# implements this by streaming the subprocess's output and only
+# resetting to the longer deadline once a bootloader-found/programming
+# marker actually appears in it.
 TEENSY_LOADER_CLI = os.environ.get("TEENSY_LOADER_CLI_PATH", "teensy_loader_cli")
 TEENSY_MCU = "TEENSY41"
 TEENSY_BUTTON_PROBE_TIMEOUT_S = 8
+TEENSY_FLASH_TIMEOUT_S = 60
 
 _FIRMWARE_DIR = os.path.join(_PROJECT_DIR, "firmware") if _PROJECT_DIR else "firmware"
 
@@ -450,29 +461,88 @@ def _upload_teensy(build_dir, build_id):
     for the device to show up in bootloader mode rather than giving up
     immediately if it isn't already there - WITHOUT both flags,
     teensy_loader_cli exits right away when the board isn't already in
-    bootloader mode, so the timeout below would never fire in the normal
-    case and this would never reach the needs_physical_action path at
-    all. -w's own wait is unbounded, so TEENSY_BUTTON_PROBE_TIMEOUT_S
-    (via subprocess.run's own timeout) is what actually keeps this
-    bounded.
+    bootloader mode. -w's own wait is unbounded, so this still needs an
+    external bound.
 
-    On timeout, the partial output is checked for "Programming"/"Booting"
-    to distinguish two very different situations: nothing started yet
-    (safe to ask for a button press and retry) versus a flash that was
-    already underway when the timeout killed the process (NOT safe to
-    casually retry - the device may be left in a half-written state)."""
+    A single subprocess.run(timeout=...) can't express the right bound,
+    though: TEENSY_BUTTON_PROBE_TIMEOUT_S is sized for "how long to wait
+    for the bootloader to appear" (short), but that SAME deadline would
+    also cut off "how long the actual flash may take" if the board
+    showed up close to it - killing a healthy in-progress write, not a
+    still-waiting one. So this streams the subprocess's output itself
+    and only switches to the much longer TEENSY_FLASH_TIMEOUT_S once a
+    marker (teensy_loader_cli prints something like "Found HalfKay
+    Bootloader" / "Programming" once it actually starts writing) shows up
+    in it - before that marker appears, the short deadline applies; after
+    it, the long one does. Whichever deadline is active when it fires,
+    the process is killed and `interrupted` reflects whether that marker
+    had been seen yet (NOT safe to casually retry) versus not (safe to
+    ask for a button press and retry)."""
     hex_path = _find_hex(build_dir, build_id)
-    try:
-        proc = subprocess.run(
-            [TEENSY_LOADER_CLI, f"-mmcu={TEENSY_MCU}", "-s", "-w", "-v", hex_path],
-            capture_output=True, text=True, timeout=TEENSY_BUTTON_PROBE_TIMEOUT_S,
-        )
-        log = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode == 0, log, False, False
-    except subprocess.TimeoutExpired as e:
-        log = _decode(e.stdout) + _decode(e.stderr)
-        interrupted = "programming" in log.lower() or "booting" in log.lower()
-        return False, log, not interrupted, interrupted
+    proc = subprocess.Popen(
+        [TEENSY_LOADER_CLI, f"-mmcu={TEENSY_MCU}", "-s", "-w", "-v", hex_path],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+
+    lines = []
+    line_q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                line_q.put(line)
+        finally:
+            line_q.put(None)  # sentinel: stdout closed, process has exited
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+    flashing_started = False
+    deadline = time.time() + TEENSY_BUTTON_PROBE_TIMEOUT_S
+
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            return False, "".join(lines), not flashing_started, flashing_started
+
+        try:
+            line = line_q.get(timeout=min(remaining, 0.5))
+        except queue.Empty:
+            continue
+
+        if line is None:
+            proc.wait()
+            return proc.returncode == 0, "".join(lines), False, False
+
+        lines.append(line)
+        if not flashing_started and ("halfkay" in line.lower() or "programming" in line.lower()):
+            flashing_started = True
+            deadline = time.time() + TEENSY_FLASH_TIMEOUT_S
+
+
+def _set_current_upload(target, build_id, status):
+    """The SINGLE source of truth firmware_verify checks - not the
+    `uploads` history list (which just accumulates every attempt ever
+    made, historical successes included). Called the instant a new
+    upload attempt actually begins (right before touching the device)
+    and again with the final outcome, so a build_id's eligibility for
+    verification is invalidated the moment ANY new attempt starts - for
+    that build_id or any other - regardless of how that attempt turns
+    out (including one that times out and never reaches a definite
+    ok/failed outcome). Without this, firmware_verify checking "has this
+    build_id EVER uploaded successfully" could accept a stale, no-longer-
+    true record: upload A (ok) -> upload B (ok) -> verify(A) would
+    wrongly pass using A's old record, and upload A (ok) -> re-upload A
+    (fails) -> verify(A) would wrongly pass too, in both cases exiting
+    maintenance mode on a device whose actual current state doesn't
+    match."""
+    state = _load_state(target)
+    state["current_upload"] = {"build_id": build_id, "status": status, "ts": time.time()}
+    _save_state(target, state)
 
 
 def firmware_upload(args, **kw):
@@ -501,6 +571,15 @@ def firmware_upload(args, **kw):
             _exit_maintenance(cfg)
             return _error(f"no USB port known for target {target!r} - maintenance handshake didn't report one")
 
+        # Invalidate verification eligibility for THIS build_id (and
+        # implicitly for whatever build_id's old "ok" record was
+        # previously current) the instant the real attempt begins - every
+        # exit path below updates this to its actual outcome, but if the
+        # process dies/times out before any of them run, it's left at
+        # "pending", which firmware_verify treats as not-ok, not as
+        # "fall back to an old record".
+        _set_current_upload(target, build_id, "pending")
+
         try:
             if target == "teensy41":
                 ok, log, needs_button, interrupted = _upload_teensy(build_dir, build_id)
@@ -509,6 +588,7 @@ def firmware_upload(args, **kw):
         except FileNotFoundError as e:
             # Didn't even run - safe to hand the port straight back, nothing
             # was touched on the device.
+            _set_current_upload(target, build_id, "uploader_not_found")
             _exit_maintenance(cfg)
             return _error(f"uploader not found ({e}) - is it installed and on PATH?")
         except subprocess.TimeoutExpired:
@@ -516,6 +596,7 @@ def firmware_upload(args, **kw):
             # timeout is handled inside _upload_teensy as needs_physical_action
             # or interrupted). Do NOT exit maintenance mode; a human or
             # firmware_restore needs to look at this first.
+            _set_current_upload(target, build_id, "timeout")
             return _error(f"upload timed out after {UPLOAD_TIMEOUT_S}s - {target!r} left in maintenance mode")
 
         if interrupted:
@@ -523,6 +604,7 @@ def firmware_upload(args, **kw):
             # a different, more dangerous situation than "still waiting":
             # the device may be left in a half-written state. Do NOT invite
             # a casual retry the way needs_physical_action does.
+            _set_current_upload(target, build_id, "interrupted")
             return _error(
                 f"upload for {target!r} appears to have been interrupted "
                 f"mid-flash (timed out after programming had already "
@@ -534,6 +616,7 @@ def firmware_upload(args, **kw):
             # Leave maintenance mode engaged - the port stays released so a
             # retry can just try again once the button's been pressed, no
             # need to re-enter maintenance mode.
+            _set_current_upload(target, build_id, "needs_physical_action")
             return _ok({
                 "target": target,
                 "build_id": build_id,
@@ -558,11 +641,13 @@ def firmware_upload(args, **kw):
         if not ok:
             # Leave maintenance mode engaged on purpose - don't resume
             # movement on a target whose flash just failed partway through.
+            _set_current_upload(target, build_id, "failed")
             return _error(
                 f"upload failed - {target!r} is still in maintenance mode; "
                 f"log: {log[-2000:]}"
             )
 
+        _set_current_upload(target, build_id, "ok")
         return _ok({
             "target": target,
             "build_id": build_id,
@@ -580,22 +665,29 @@ def firmware_verify(args, **kw):
         return _error(f"unknown target {target!r}; known targets: {list(TARGETS)}")
 
     with _lock_for(target):
-        # Require build_id to actually exist AND have a successful upload
-        # record on file BEFORE probing/marking it active - without this,
-        # firmware_verify(target, build_id="anything") would happily
-        # "verify" and activate a build_id that was never built or
-        # uploaded at all, as long as the device just happens to respond
-        # (which it will - it's still running whatever firmware was there
-        # before, since nothing was actually flashed).
+        # Require build_id to actually exist AND be the CURRENT upload
+        # attempt's build_id with status "ok" - not just "has ever
+        # uploaded successfully at some point in history". Checking the
+        # uploads history list by build_id alone was wrong: upload A (ok)
+        # -> upload B (ok) -> verify(A) would wrongly pass using A's old
+        # record even though B is what's actually on the device now; and
+        # upload A (ok) -> re-upload A (fails) -> verify(A) would also
+        # wrongly pass, ignoring that the latest attempt at A specifically
+        # failed. current_upload is the single record that gets
+        # overwritten the instant ANY new attempt begins (see
+        # _set_current_upload), so it can only match if this build_id was
+        # the most recent attempt AND that attempt actually succeeded.
         if _load_build_meta(target, build_id) is None:
             return _error(f"no such build_id {build_id!r} for target {target!r} - nothing to verify")
 
-        uploads = _load_state(target).get("uploads", [])
-        if not any(u.get("build_id") == build_id and u.get("ok") for u in uploads):
+        current = _load_state(target).get("current_upload")
+        if not current or current.get("build_id") != build_id or current.get("status") != "ok":
             return _error(
-                f"no successful upload record for build_id {build_id!r} on "
-                f"target {target!r} - call firmware_upload first (a "
-                f"needs_physical_action/interrupted/failed result doesn't count)"
+                f"build_id {build_id!r} is not target {target!r}'s current "
+                f"successful upload (current_upload={current}) - call "
+                f"firmware_upload first; a needs_physical_action/interrupted/"
+                f"failed/timeout result, or a later attempt at a different "
+                f"build_id, both invalidate this"
             )
 
         try:

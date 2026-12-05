@@ -216,7 +216,18 @@ def enter_maintenance():
     with _serial_lock:
         if maintenance_mode:
             return {"msg": "ack", "already": True, "port": None if ARDUINO_MOCK else ARDUINO_PORT}
-        stop()  # last safe command while the port is still ours - reentrant, safe under the same lock
+        # Two independently-moving things share this one Arduino: the
+        # wheels (stopped by "S", via stop()) and the third motor/auger
+        # (stopped by "X" - see platform_third_motor's bridge handler,
+        # which schedules a threading.Timer to send "X" after its pulse).
+        # stop() alone leaves the auger running if a pulse is in flight -
+        # closing the port right after would also silently cancel that
+        # Timer's "X" (send()'s maintenance_mode no-op, by design, drops
+        # it once this flag flips), so both motors must be stopped HERE,
+        # explicitly, before the port closes - not left to a scheduled
+        # callback that maintenance mode itself would then suppress.
+        stop()      # wheels - reentrant, safe under the same lock
+        send("X")   # third motor/auger - same reasoning, same lock
         if not ARDUINO_MOCK:
             arduino.close()
         maintenance_mode = True
