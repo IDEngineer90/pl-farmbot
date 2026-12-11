@@ -741,3 +741,88 @@ def arm_gripper_close(args, **kw):
         return _ok({"result": _nano.gripper_close()})
     except Exception as e:
         return _error(str(e))
+
+
+# Spatial planning is deliberately read-only. No second camera/serial owner.
+def _spatial_config():
+    from arm_spatial_planning import vec
+    from ar4_pose_math import load_handeye_calibration
+    with open(os.path.join(_PROJECT_DIR, "arm_spatial_config.json")) as f:
+        cfg = json.load(f)
+    if cfg.get("tcp_verified") is not True:
+        raise ValueError("TCP calibration must be verified by operator")
+    path = cfg["handeye_result_path"]
+    with open(path) as f:
+        meta = json.load(f)
+    cal = load_handeye_calibration(path)
+    if cal is None or not meta.get("camera_serial"):
+        raise ValueError("approved hand-eye calibration with serial required")
+    return cfg, cal, meta["camera_serial"], vec(cfg["tcp_offset_flange_mm"], 3)
+
+
+def arm_get_tcp_pose(args, **kw):
+    try:
+        from ar4_pose_math import rotation_from_pose
+        from arm_spatial_planning import vec
+        cfg, cal, serial, offset = _spatial_config()
+        _ensure_arm_connected()
+        pose = vec(_arm.get_pose(), 6)
+        tcp = pose[:3] + rotation_from_pose(*pose[3:]) @ offset
+        return _ok({"tcp_base_mm": tcp.tolist(), "flange_pose_mm_deg": pose.tolist(),
+                    "frame": "ar4_base", "execution_allowed": False})
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_get_object_relative_pose(args, **kw):
+    try:
+        from arm_spatial_planning import transform, vec
+        import numpy as np
+        cfg, cal, serial, offset = _spatial_config()
+        _ensure_arm_connected()
+        # Operator must keep arm, platform and carriage stationary during capture.
+        before = vec(_arm.get_pose(), 6)
+        ext_before = vec(_arm.get_ext_axes(), 3)
+        capture = _bridge_call_require_ack({"cmd": "capture_image"})
+        after = vec(_arm.get_pose(), 6)
+        ext_after = vec(_arm.get_ext_axes(), 3)
+        if not np.allclose(before, after, atol=0.1, rtol=0) or not np.allclose(ext_before, ext_after, atol=0.1, rtol=0):
+            raise ValueError("arm or carriage moved during capture")
+        # Vision service uses a fresh image; native detection/segmentation adapter
+        # is external and returns object-only pixel samples.
+        image_path = _resolve_allowed_image_path(capture["color_image_path"])
+        endpoint = os.environ.get("ROVER_OBJECT_PIXELS_URL")
+        if not endpoint:
+            raise ValueError("ROVER_OBJECT_PIXELS_URL is not configured")
+        with open(image_path, "rb") as f:
+            payload = json.dumps({"image_base64": base64.b64encode(f.read()).decode("ascii"),
+                                  "object": args["object"]}).encode()
+        req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as response:
+            detected = json.loads(response.read(1024 * 1024))
+        samples = _bridge_call_require_ack({"cmd": "get_camera_points",
+                   "capture_id": capture["capture_id"], "pixels": detected["pixels"]})
+        if samples["camera_serial"] != serial:
+            raise ValueError("capture camera does not match hand-eye calibration")
+        if len(samples["points_mm"]) < 10:
+            raise ValueError("insufficient valid object depth samples")
+        result = transform(before, *cal, offset, samples["points_mm"])
+        result.update({"capture_id": capture["capture_id"], "object": args["object"],
+                       "frame": "ar4_base_at_capture", "ext_axes_at_capture": ext_before.tolist(),
+                       "collision_checked": False, "execution_allowed": False})
+        return _ok(result)
+    except Exception as e:
+        return _error(str(e))
+
+
+def arm_generate_grasp_candidates(args, **kw):
+    try:
+        from arm_spatial_planning import grasp_candidates
+        cfg, cal, serial, offset = _spatial_config()
+        if cfg.get("flange_axes_verified") is not True:
+            raise ValueError("flange +Z approach and +X closing axes must be verified")
+        candidates = grasp_candidates(args["center_base_mm"], args["principal_axis_base"],
+                                      offset, float(args.get("approach_mm", 80)), float(args["axis_ratio"]))
+        return _ok({"candidates": candidates, "warning": "Geometry only: no IK, collision or execution approval"})
+    except Exception as e:
+        return _error(str(e))
