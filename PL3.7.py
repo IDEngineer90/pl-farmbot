@@ -1001,6 +1001,27 @@ def _handle_control_command(doc):
             "expires_in_s": CAPTURE_TTL_S,
         }
 
+    if cmd == "get_camera_points":
+        _evict_old_captures()
+        entry = _captures.get(doc.get("capture_id"))
+        pixels = doc.get("pixels")
+        if entry is None or not isinstance(pixels, list) or not 3 <= len(pixels) <= 512:
+            return {"msg": "error", "data": "expired capture or invalid pixel list"}
+        intr = entry["intrinsics"]
+        points = []
+        for pixel in pixels:
+            if not isinstance(pixel, list) or len(pixel) != 2 or any(type(v) is not int for v in pixel):
+                return {"msg": "error", "data": "integer pixel pairs required"}
+            x, y = pixel
+            if not (0 <= x < intr.width and 0 <= y < intr.height):
+                return {"msg": "error", "data": "pixel out of bounds"}
+            d = entry["depth_frame"].get_distance(x, y)
+            if np.isfinite(d) and d > 0:
+                p = rs.rs2_deproject_pixel_to_point(intr, [x, y], d)
+                points.append([float(v * 1000) for v in p])
+        return {"msg": "camera_points", "points_mm": points,
+                "camera_serial": left_serial, "frame_id": entry["frame_id"]}
+
     if cmd == "get_depth":
         capture_id = doc.get("capture_id")
         entry = _captures.get(capture_id)

@@ -43,6 +43,9 @@ provides_tools:
   - arm_exit_maintenance
   - arm_gripper_open
   - arm_gripper_close
+  - arm_get_tcp_pose
+  - arm_get_object_relative_pose
+  - arm_generate_grasp_candidates
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")
@@ -57,6 +60,7 @@ requires_env:
 # `hermes gateway restart` afterward to actually pick it up.
 python_dependencies:
   - "pyserial>=3.5,<4"
+  - "numpy>=1.24"
 
 # NOT in this list, deliberately (see README.md in this folder):
 #   - run_dig_sequence / run_seedling_program: still call the OLD

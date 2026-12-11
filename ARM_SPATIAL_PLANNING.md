@@ -1,0 +1,7 @@
+# Spatial planning phase 1 (read-only)
+
+Copy arm_spatial_config.example.json to arm_spatial_config.json on the Pi. Set the reviewed hand-eye result path, measure the TCP offset from J6 flange in mm, and verify the flange +Z approach and +X finger closing directions before setting verification flags. No default offset is approved.
+
+Set ROVER_OBJECT_PIXELS_URL to a trusted native Moondream adapter endpoint. POST JSON image_base64/object; return JSON {"pixels":[[x,y],...]} with 10–512 integer samples inside the object mask in original image coordinates (not normalized). Adapter is not supplied here; current Ollama caption endpoint does not meet this contract. Reject ambiguous objects in the adapter. Keep base/carriage/arm stationary and homed; pose bracketing is a diagnostic, not a hardware interlock.
+
+Restart PL3.7.py and Hermes after installing changes. Tools: arm_get_tcp_pose, arm_get_object_relative_pose, arm_generate_grasp_candidates. The latter returns two top-down flange poses and pre-grasp poses for elongated objects; never execute these directly. Partial visible geometry may be wrong; no outlier filtering, collision map, IK, or trajectory certification is included. Existing movement tools are unchanged. Do not use this feature for autonomous physical movement. Next phase requires verified robot collision meshes, carriage transforms, scene occupancy, trajectory validation, and exclusive motion execution.

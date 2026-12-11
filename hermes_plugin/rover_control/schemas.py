@@ -589,3 +589,9 @@ TOOL_SCHEMAS = {
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
 }
+
+TOOL_SCHEMAS["arm_get_tcp_pose"] = {"name":"arm_get_tcp_pose","description":"Read calibrated TCP in AR4 base frame. No motion.","parameters":{"type":"object","properties":{},"required":[]}}
+
+TOOL_SCHEMAS["arm_get_object_relative_pose"] = {"name":"arm_get_object_relative_pose","description":"Capture fresh stationary wrist RGB-D, request object pixels from configured vision service, calculate object position relative to TCP. Diagnostic only; no motion. Keep arm, platform and carriage stationary.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
+
+TOOL_SCHEMAS["arm_generate_grasp_candidates"] = {"name":"arm_generate_grasp_candidates","description":"Generate unvalidated top-down flange Cartesian poses from measured elongated-object geometry. Never execute these as approved paths.","parameters":{"type":"object","properties":{"center_base_mm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"principal_axis_base":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"axis_ratio":{"type":"number"},"approach_mm":{"type":"number","minimum":20,"maximum":200}},"required":["center_base_mm","principal_axis_base","axis_ratio"]}}

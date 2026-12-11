@@ -1,0 +1,10 @@
+{
+  "tcp_verified": false,
+  "flange_axes_verified": false,
+  "handeye_result_path": "/absolute/path/to/reviewed/handeye_calibration_result.json",
+  "tcp_offset_flange_mm": [
+    0,
+    0,
+    0
+  ]
+}
