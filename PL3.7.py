@@ -73,22 +73,12 @@ gnss_rtk = _GNSSDisabled()
 # ================= CONFIG =================
 ARDUINO_BAUD = 9600
 
-# Set ARDUINO_MOCK=1 to run with no real Arduino plugged in at all - lets
-# the HTTP control bridge, Hermes plugin tool calls, and mission tracking
-# be exercised end-to-end (platform_drive/stop/etc. just log what WOULD
-# have been sent) without hardware present. Unset it (or set it to 0) to
-# go back to the real auto-detected connection below - nothing else in
-# this file needs to change either way, same pattern as the GPS stub
-# above.
-ARDUINO_MOCK = os.environ.get("ARDUINO_MOCK", "").lower() in ("1", "true", "yes")
-
-if not ARDUINO_MOCK:
-    # Auto-detected (the Arduino identifies itself with "PLBASE" - see the
-    # 'I' case in IDGPMotorAccelWithDigger.ino), not a fixed /dev/ttyUSBx:
-    # that numbering isn't stable across reboots/replugs (see
-    # serial_ports.py). Set the ARDUINO_PORT env var to pin it if
-    # auto-detection ever picks wrong.
-    ARDUINO_PORT = serial_ports.find_arduino_port(baud=ARDUINO_BAUD)
+# Auto-detected (the Arduino identifies itself with "PLBASE" - see the
+# 'I' case in IDGPMotorAccelWithDigger.ino), not a fixed /dev/ttyUSBx:
+# that numbering isn't stable across reboots/replugs (see
+# serial_ports.py). Set the ARDUINO_PORT env var to pin it if
+# auto-detection ever picks wrong.
+ARDUINO_PORT = serial_ports.find_arduino_port(baud=ARDUINO_BAUD)
 
 BASE_SAFE_DISTANCE = 0.60
 STOP_DISTANCE = 0.25
@@ -137,23 +127,8 @@ cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
 
 # ================= SERIAL =================
 
-class _MockArduino:
-    """Stands in for the real base-Arduino connection when ARDUINO_MOCK is
-    set. Only .write()/.close() are ever called on `arduino` elsewhere in
-    this file, so that's all this needs to cover."""
-    def write(self, data):
-        print(">> [MOCK ARDUINO]", data)
-
-    def close(self):
-        pass
-
-
-if ARDUINO_MOCK:
-    print("ARDUINO_MOCK=1 - running WITHOUT a real Arduino connection.")
-    arduino = _MockArduino()
-else:
-    arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
-    time.sleep(2)
+arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+time.sleep(2)
 
 last_cmd = None
 last_heartbeat = 0.0
@@ -217,7 +192,7 @@ def enter_maintenance():
     global arduino, maintenance_mode
     with _serial_lock:
         if maintenance_mode:
-            return {"msg": "ack", "already": True, "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+            return {"msg": "ack", "already": True, "port": ARDUINO_PORT}
         # Two independently-moving things share this one Arduino: the
         # wheels (stopped by "S", via stop()) and the third motor/auger
         # (stopped by "X" - see platform_third_motor's bridge handler,
@@ -230,19 +205,17 @@ def enter_maintenance():
         # callback that maintenance mode itself would then suppress.
         stop()      # wheels - reentrant, safe under the same lock
         send("X")   # third motor/auger - same reasoning, same lock
-        if not ARDUINO_MOCK:
-            arduino.close()
+        arduino.close()
         maintenance_mode = True
-        return {"msg": "ack", "port": None if ARDUINO_MOCK else ARDUINO_PORT}
+        return {"msg": "ack", "port": ARDUINO_PORT}
 
 def exit_maintenance():
     global arduino, maintenance_mode
     with _serial_lock:
         if not maintenance_mode:
             return {"msg": "ack", "already": True}
-        if not ARDUINO_MOCK:
-            arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
-            time.sleep(2)  # holds _serial_lock for the settle - autonomous_loop()'s heartbeat just waits, doesn't crash
+        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+        time.sleep(2)  # holds _serial_lock for the settle - autonomous_loop()'s heartbeat just waits, doesn't crash
         maintenance_mode = False
         return {"msg": "ack"}
 
