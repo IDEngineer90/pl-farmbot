@@ -72,6 +72,35 @@ class ArmState:
                 "required_action": "arm_initialize",
             }
 
+    def require_ready_for_axes(self, axes):
+        """Like require_ready(), but also checks that every one of
+        `axes` is actually in the calibrated set - the global READY
+        flag alone isn't enough. arm_initialize(include_ext_axes=False)
+        reaches READY after calibrating only J1-J6; without this,
+        arm_move_ext_axes would have no way to tell J7/J8/J9 were never
+        homed/zeroed and would move them against a meaningless
+        reference position."""
+        with self._lock:
+            if self._state != "READY":
+                return {
+                    "success": False,
+                    "error": "ARM_NOT_CALIBRATED",
+                    "state": self._state,
+                    "movement_allowed": False,
+                    "required_action": "arm_initialize",
+                }
+            missing = sorted(set(int(a) for a in axes) - set(self._calibrated_axes))
+            if missing:
+                return {
+                    "success": False,
+                    "error": "AXES_NOT_CALIBRATED",
+                    "state": self._state,
+                    "movement_allowed": False,
+                    "uncalibrated_axes": missing,
+                    "required_action": "arm_initialize (include_ext_axes=true if J7-9 are listed above)",
+                }
+            return None
+
     # ------------------------------------------------------------------
     # Transitions
     # ------------------------------------------------------------------
@@ -135,14 +164,28 @@ class ArmState:
 
     def observe_reply(self, reply):
         """Call this on every move/calibrate/home reply this process
-        gets back. A physical E-stop press sets flag:"EB" on the very
-        next robot_pos reply (teensy81.ino:5390-5394,
-        EstopProg/sendRobotPosRaw) - msg is still "robot_pos", so without
-        this check that reply looks EXACTLY like a normal successful
-        move to every other piece of code here. Returns True if an
-        emergency stop was detected."""
-        if isinstance(reply, dict) and reply.get("flag") == "EB":
+        gets back. A reply's "flag" field can carry a stop condition
+        even though "msg" is still plain "robot_pos" (no "error") -
+        confirmed against the real v8.1 firmware source:
+          - "EB": physical E-stop button pressed (teensy81.ino:5390-
+            5394) -> EMERGENCY_STOP (an operator action).
+          - "EC" + a 1 per J1-J6 (e.g. "EC100000"): encoder discrepancy/
+            collision (teensy81.ino:2356 etc, checkEncoders()) -> FAULT
+            (a mechanical/sensor condition, not an operator action).
+        Without this check, either flag looks EXACTLY like a normal
+        successful move/calibration reply to every other piece of code
+        here. Returns True if a stop condition was detected."""
+        if not isinstance(reply, dict):
+            return False
+        flag = reply.get("flag")
+        if not flag:
+            return False
+        if flag == "EB":
             self.enter_emergency_stop("physical E-stop button pressed (flag=EB in a robot_pos reply)")
+            return True
+        if flag.startswith("EC") and "1" in flag[2:]:
+            joints = [str(i + 1) for i, bit in enumerate(flag[2:8]) if bit == "1"]
+            self.enter_fault(f"encoder discrepancy/collision on J{','.join(joints)} (flag={flag})")
             return True
         return False
 

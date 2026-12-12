@@ -368,10 +368,11 @@ TOOL_SCHEMAS = {
         "description": (
             "Move the AR4 arm to absolute J1-J6 joint angles (degrees). "
             "Refused outright (ARM_NOT_CALIBRATED) unless arm_initialize "
-            "has already reached the READY state - check arm_get_status "
-            "first if unsure. Also rejected (not clamped) if any angle "
-            "is outside this robot's real calibrated axis limits - call "
-            "arm_get_joints first if unsure of a safe starting point."
+            "has already reached the READY state, and (AXES_NOT_CALIBRATED) "
+            "unless J1-J6 specifically are in the calibrated set - check "
+            "arm_get_status first if unsure. Also rejected (not clamped) if "
+            "any angle is outside this robot's real calibrated axis limits - "
+            "call arm_get_joints first if unsure of a safe starting point."
         ),
         "parameters": {
             "type": "object",
@@ -390,7 +391,9 @@ TOOL_SCHEMAS = {
             "Move the AR4 arm to an absolute Cartesian pose [x,y,z,rx,ry,rz] "
             "in mm/degrees (joint-interpolated, firmware solves inverse "
             "kinematics). Refused outright (ARM_NOT_CALIBRATED) unless "
-            "arm_initialize has already reached the READY state. Only a "
+            "arm_initialize has already reached the READY state, and "
+            "(AXES_NOT_CALIBRATED) unless J1-J6 specifically are in the "
+            "calibrated set. Only a "
             "loose reach sanity-check is done here, not exact "
             "reachability - the firmware itself will reject an "
             "actually-unreachable pose with a kinematic error."
@@ -425,7 +428,10 @@ TOOL_SCHEMAS = {
             "absolute positions, independent of the 6-DOF arm's J1-J6 "
             "pose (moving one never moves the other). Refused outright "
             "(ARM_NOT_CALIBRATED) unless arm_initialize has already "
-            "reached the READY state. Any of j7/j8/j9 "
+            "reached the READY state, and (AXES_NOT_CALIBRATED) unless "
+            "J7/J8/J9 specifically are in the calibrated set - this can "
+            "happen even when movement_allowed is true, if arm_initialize "
+            "was last run with include_ext_axes=false. Any of j7/j8/j9 "
             "left out holds that axis at its current reading instead of "
             "moving it - call arm_get_ext_axes first if unsure. Units "
             "are the same as arm_get_ext_axes (0 = home, axisLimPos = "
@@ -528,11 +534,21 @@ TOOL_SCHEMAS = {
             "has no absolute position sensors, only step counts from "
             "wherever it last homed. Takes up to several minutes. Make "
             "sure the arm's path to each limit switch is clear of "
-            "obstacles/people before calling this."
+            "obstacles/people before calling this. Refused outright "
+            "unless operator_confirmed=true."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "operator_confirmed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Must be explicitly true - only set this once a "
+                        "human has confirmed the workspace is clear and "
+                        "an operator is authorizing this physical move."
+                    )
+                },
                 "include_ext_axes": {
                     "type": "boolean",
                     "default": True,
@@ -570,7 +586,8 @@ TOOL_SCHEMAS = {
             "skips this ordering/splitting - faster, but only use it "
             "when you're sure that collision geometry doesn't apply. "
             "Make sure each selected joint's path to its limit switch is "
-            "clear of obstacles/people first."
+            "clear of obstacles/people first. Refused outright unless "
+            "operator_confirmed=true."
         ),
         "parameters": {
             "type": "object",
@@ -580,6 +597,15 @@ TOOL_SCHEMAS = {
                     "items": {"type": "integer", "minimum": 1, "maximum": 9},
                     "minItems": 1,
                     "description": "Which joints to home (1-9), any order/combination - duplicates ignored."
+                },
+                "operator_confirmed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Must be explicitly true - only set this once a "
+                        "human has confirmed the workspace is clear and "
+                        "an operator is authorizing this physical move."
+                    )
                 }
             },
             "required": ["joints"]
@@ -601,7 +627,8 @@ TOOL_SCHEMAS = {
             "you're not certain of the current setup, or the robot IS "
             "set up for digging, use arm_home_ordered or arm_home "
             "instead. Make sure every selected joint's path to its "
-            "limit switch is clear of obstacles/people first."
+            "limit switch is clear of obstacles/people first. Refused "
+            "outright unless operator_confirmed=true."
         ),
         "parameters": {
             "type": "object",
@@ -611,6 +638,15 @@ TOOL_SCHEMAS = {
                     "items": {"type": "integer", "minimum": 1, "maximum": 9},
                     "minItems": 1,
                     "description": "Which joints to home together (1-9), any combination - duplicates ignored."
+                },
+                "operator_confirmed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Must be explicitly true - only set this once a "
+                        "human has confirmed the workspace is clear and "
+                        "an operator is authorizing this physical move."
+                    )
                 }
             },
             "required": ["joints"]

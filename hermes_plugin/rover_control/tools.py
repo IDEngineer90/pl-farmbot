@@ -176,6 +176,20 @@ def _ok(data):
     return json.dumps(data)
 
 
+def _is_true(value):
+    """Strict boolean check for safety-gate args like operator_confirmed
+    - bool("false") is True in plain Python, so a value that arrives as
+    the STRING "false" (e.g. if something upstream of this handler ever
+    forwards tool arguments without enforcing the "boolean" schema type)
+    must NOT be treated as confirmed. Only an actual True, or the exact
+    string "true" (case-insensitive), counts."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
 # ------------------------------------------------------------------
 # Platform bridge client
 # ------------------------------------------------------------------
@@ -586,10 +600,6 @@ def arm_get_joints(args, **kw):
 
 
 def arm_move_joints(args, **kw):
-    rejection = ARM_STATE.require_ready()
-    if rejection is not None:
-        return json.dumps(rejection)
-
     joints = args["joints"]
     if len(joints) != 6:
         return _error("joints must have exactly 6 values")
@@ -599,7 +609,16 @@ def arm_move_joints(args, **kw):
         return _error(f"rejected, not clamped: {reason}")
 
     try:
+        # Connect FIRST, then check readiness - checking readiness before
+        # connecting let a stale READY state (from before an undetected
+        # disconnect) survive long enough to approve a move that
+        # _ensure_arm_connected()'s own reconnect was about to invalidate
+        # out from under it. Connecting first means any invalidation it
+        # triggers is already reflected by the time this checks.
         _ensure_arm_connected()
+        rejection = ARM_STATE.require_ready_for_axes(range(1, 7))
+        if rejection is not None:
+            return json.dumps(rejection)
         result = _arm.move_joints(joints, speed=args.get("speed", 25))
         if result is not None:
             ARM_STATE.observe_reply(result)
@@ -610,10 +629,6 @@ def arm_move_joints(args, **kw):
 
 
 def arm_move_cartesian(args, **kw):
-    rejection = ARM_STATE.require_ready()
-    if rejection is not None:
-        return json.dumps(rejection)
-
     # Loose reach sanity-check only (sum of DH link lengths from
     # ar4_v8_defaults.json: d1+a2+a3+d4+a6 ~= 169.77+64.2+305+222.63+41 =
     # ~802mm max straight-line reach from the base) - NOT exact
@@ -625,7 +640,10 @@ def arm_move_cartesian(args, **kw):
         return _error(f"rejected: distance from base ({reach:.0f}mm) exceeds a loose ~900mm sanity bound")
 
     try:
-        _ensure_arm_connected()
+        _ensure_arm_connected()  # see arm_move_joints - connect before checking readiness
+        rejection = ARM_STATE.require_ready_for_axes(range(1, 7))
+        if rejection is not None:
+            return json.dumps(rejection)
         result = _arm.move_cartesian(
             x, y, z, args["rx"], args["ry"], args["rz"], speed=args.get("speed", 25)
         )
@@ -646,16 +664,15 @@ def arm_get_ext_axes(args, **kw):
 
 
 def arm_move_ext_axes(args, **kw):
-    rejection = ARM_STATE.require_ready()
-    if rejection is not None:
-        return json.dumps(rejection)
-
     j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
     if j7 is None and j8 is None and j9 is None:
         return _error("at least one of j7/j8/j9 is required")
 
     try:
-        _ensure_arm_connected()
+        _ensure_arm_connected()  # see arm_move_joints - connect before checking readiness
+        rejection = ARM_STATE.require_ready_for_axes((7, 8, 9))
+        if rejection is not None:
+            return json.dumps(rejection)
         # NOT "or [0, 0, 0]" - see ar4_v8_client.py's get_ext_axes()
         # docstring: that fallback used to be the ALWAYS-taken path and
         # would silently drive whichever axis was left unspecified back
@@ -717,7 +734,7 @@ def arm_initialize(args, **kw):
     has - operator_confirmed is that same gate, as a tool argument the
     calling agent must be explicitly told to pass.
     """
-    operator_confirmed = bool(args.get("operator_confirmed", False))
+    operator_confirmed = _is_true(args.get("operator_confirmed", False))
     include_ext_axes = bool(args.get("include_ext_axes", True))
     _log_arm_init_event({"event": "arm_initialize_start", "operator_confirmed": operator_confirmed})
 
@@ -802,8 +819,13 @@ def arm_initialize(args, **kw):
     try:
         limit_switches = _arm.test_limit_switches()
     except Exception as e:
-        limit_switches = None
+        ARM_STATE.enter_fault(f"test_limit_switches() raised: {e}")
         _log_arm_init_event({"event": "test_limit_switches_failed", "error": str(e)})
+        return _error(f"test_limit_switches() failed, aborting before any motion: {e}")
+    if not limit_switches:
+        ARM_STATE.enter_fault("test_limit_switches() returned no response")
+        _log_arm_init_event({"event": "test_limit_switches_empty"})
+        return _error("test_limit_switches() returned no response, aborting before any motion")
     _log_arm_init_event({"event": "test_limit_switches", "reply": limit_switches})
 
     try:
@@ -849,16 +871,17 @@ def arm_initialize(args, **kw):
         _log_arm_init_event({"event": "calibration_exception", "error": str(e)})
         return _error(f"calibration failed: {e}")
 
-    ARM_STATE.observe_replies(stages)
+    stop_detected = ARM_STATE.observe_replies(stages)
     _log_arm_init_event({
         "event": "calibration_stages", "stages": stages,
         "duration_s": time.time() - calib_start,
     })
 
     last = stages[-1] if stages else None
-    if ARM_STATE.get() == "EMERGENCY_STOP":
-        _log_arm_init_event({"event": "calibration_emergency_stop"})
-        return _error("calibration halted: physical E-stop was pressed")
+    if stop_detected:
+        fault = ARM_STATE.snapshot().get("fault")
+        _log_arm_init_event({"event": "calibration_stop_flag", "state": ARM_STATE.get(), "fault": fault})
+        return _error(f"calibration halted: {fault}")
     if last is None or last["reply"] is None:
         stage_name = last["stage"] if last else "none"
         ARM_STATE.enter_fault(f"calibration timed out at stage '{stage_name}'")
@@ -883,6 +906,14 @@ def arm_initialize(args, **kw):
                 _log_arm_init_event({"event": f"zero_{label}_failed", "error": str(e)})
                 return _error(f"zeroing {label} failed: {e}")
             _log_arm_init_event({"event": f"zero_{label}", "reply": zero_reply})
+            if ARM_STATE.observe_reply(zero_reply):
+                fault = ARM_STATE.snapshot().get("fault")
+                _log_arm_init_event({"event": f"zero_{label}_stop_flag", "fault": fault})
+                return _error(f"zeroing {label} halted: {fault}")
+            if zero_reply is None or (isinstance(zero_reply, dict) and zero_reply.get("msg") == "error"):
+                ARM_STATE.enter_fault(f"zero_{label}() did not confirm: {zero_reply}")
+                _log_arm_init_event({"event": f"zero_{label}_not_confirmed", "reply": zero_reply})
+                return _error(f"zeroing {label} did not confirm: {zero_reply}")
 
     # Step 6: verify
     ARM_STATE.advance("VERIFYING")
@@ -899,6 +930,12 @@ def arm_initialize(args, **kw):
         ARM_STATE.enter_fault("post-calibration position read incomplete")
         _log_arm_init_event({"event": "verify_incomplete", "joints": joints, "ext_axes": ext_axes, "pose": pose})
         return _error("could not read a complete position after calibration - not marking READY")
+
+    within_limits, limit_reason = _joints_within_limits(joints)
+    if not within_limits:
+        ARM_STATE.enter_fault(f"post-calibration joint reading out of range: {limit_reason}")
+        _log_arm_init_event({"event": "verify_out_of_range", "joints": joints, "reason": limit_reason})
+        return _error(f"post-calibration joint reading out of range, not marking READY: {limit_reason}")
 
     _log_arm_init_event({"event": "verify_ok", "joints": joints, "ext_axes": ext_axes, "pose": pose})
     ARM_STATE.advance("READY")
@@ -917,6 +954,12 @@ def arm_initialize(args, **kw):
 
 
 def arm_home(args, **kw):
+    if not _is_true(args.get("operator_confirmed", False)):
+        return _error(
+            "operator_confirmed must be true - homing drives joints to "
+            "their physical limit switches; confirm the workspace is "
+            "clear and an operator is authorizing this first"
+        )
     try:
         _ensure_arm_connected()
         include_ext = bool(args.get("include_ext_axes", True))
@@ -947,6 +990,12 @@ def arm_home_ordered(args, **kw):
     joints = args.get("joints")
     if not joints:
         return _error("joints is required (non-empty list of ints 1-9)")
+    if not _is_true(args.get("operator_confirmed", False)):
+        return _error(
+            "operator_confirmed must be true - homing drives joints to "
+            "their physical limit switches; confirm the workspace is "
+            "clear and an operator is authorizing this first"
+        )
 
     try:
         _ensure_arm_connected()
@@ -974,6 +1023,12 @@ def arm_home_joints(args, **kw):
     joints = args.get("joints")
     if not joints:
         return _error("joints is required (non-empty list of ints 1-9)")
+    if not _is_true(args.get("operator_confirmed", False)):
+        return _error(
+            "operator_confirmed must be true - homing drives joints to "
+            "their physical limit switches; confirm the workspace is "
+            "clear and an operator is authorizing this first"
+        )
 
     try:
         _ensure_arm_connected()

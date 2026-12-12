@@ -32,6 +32,38 @@
 from ARrobots.ARrobot import ARRobot
 
 
+def _stop_flag_reason(reply):
+    """
+    A robot_pos reply's "flag" field can carry a stop condition even
+    though "msg" is still plain "robot_pos" (no "error") - confirmed
+    against the real v8.1 firmware source (Annin-Robotics/ar4-hmi, tag
+    v8.1):
+      - "EB": physical E-stop button pressed (teensy81.ino:5390-5394,
+        EstopProg/sendRobotPosRaw).
+      - "EC" + one digit per J1-J6 (e.g. "EC100000"): an encoder
+        discrepancy/collision flag per joint (teensy81.ino:2356 etc,
+        checkEncoders()) - sent whenever at least one of those six
+        digits is "1".
+    A caller iterating multiple calibrate()/move stages must check this
+    after EVERY stage, not just rely on msg=="error"/None - neither EB
+    nor EC changes "msg", so a loop that only breaks on those two would
+    keep sending further stages after a real stop condition already
+    fired. Returns a human-readable reason string, or None if the reply
+    is clean.
+    """
+    if not isinstance(reply, dict):
+        return None
+    flag = reply.get("flag")
+    if not flag:
+        return None
+    if flag == "EB":
+        return "physical E-stop button pressed (flag=EB)"
+    if flag.startswith("EC") and "1" in flag[2:]:
+        joints = [str(i + 1) for i, bit in enumerate(flag[2:8]) if bit == "1"]
+        return f"encoder discrepancy/collision on J{','.join(joints)} (flag={flag})"
+    return None
+
+
 class AR4RobotV8(ARRobot):
 
     def config_ext_axis(self, j7, j8, j9):
@@ -215,7 +247,7 @@ class AR4RobotV8(ARRobot):
         for name, stage1, offsets in stages:
             reply = self.calibrate(stage1=stage1, offsets=offsets)
             results.append({"stage": name, "reply": reply})
-            if reply is None or reply.get("msg") == "error":
+            if reply is None or reply.get("msg") == "error" or _stop_flag_reason(reply):
                 break
         return results
 
@@ -275,7 +307,7 @@ class AR4RobotV8(ARRobot):
             offsets = [self._HOME_OFFSETS.get(axis, 0.0) if a == axis else 0.0 for a in range(1, 10)]
             reply = self.calibrate(stage1=stage1, offsets=offsets)
             results.append({"stage": f"home_j{axis}", "reply": reply})
-            if reply is None or reply.get("msg") == "error":
+            if reply is None or reply.get("msg") == "error" or _stop_flag_reason(reply):
                 break
         return results
 

@@ -139,8 +139,8 @@ class ArmInitializeTests(unittest.TestCase):
         tools._arm = self._real_arm
         tools._bridge_call = self._real_bridge_call
 
-    def _init(self, confirmed):
-        return json.loads(tools.arm_initialize({"operator_confirmed": confirmed}))
+    def _init(self, confirmed, **extra):
+        return json.loads(tools.arm_initialize(dict({"operator_confirmed": confirmed}, **extra)))
 
     # 1. Successful initialization ----------------------------------
     def test_successful_initialization(self):
@@ -259,6 +259,97 @@ class ArmInitializeTests(unittest.TestCase):
         self.fake.ext_axes = None
         result = json.loads(tools.arm_move_ext_axes({"j7": 1.0}))
         self.assertIn("error", result)
+
+    # 12. EC (encoder discrepancy) flag halts calibration like EB --------
+    def test_encoder_discrepancy_flag_during_calibration(self):
+        self.fake.home_stages = [
+            {"stage": "home_j9", "reply": {"msg": "robot_pos"}},
+            {"stage": "home_j7_j8", "reply": {"msg": "robot_pos", "flag": "EC100000"}},
+        ]
+        self._init(False)
+        result = self._init(True)
+        self.assertIn("error", result)
+        self.assertEqual(ARM_STATE.get(), "FAULT")
+        self.assertEqual(ARM_STATE.snapshot()["calibrated_axes"], [])
+
+    # 13. Per-axis readiness: ready globally but J7-9 never calibrated ----
+    def test_ext_axes_move_rejected_when_only_j1_j6_calibrated(self):
+        self._init(False)
+        self._init(True, include_ext_axes=False)
+        self.assertEqual(ARM_STATE.get(), "READY")
+        result = json.loads(tools.arm_move_ext_axes({"j7": 1.0}))
+        self.assertEqual(result["error"], "AXES_NOT_CALIBRATED")
+        self.assertFalse(result["movement_allowed"])
+        self.assertEqual(result["uncalibrated_axes"], [7, 8, 9])
+
+        # J1-J6 moves are unaffected - still calibrated.
+        ok_result = json.loads(tools.arm_move_joints({"joints": [1, 2, 3, 4, 5, 6]}))
+        self.assertNotIn("error", ok_result)
+
+    # 14. operator_confirmed arriving as the string "false" is rejected ---
+    def test_operator_confirmed_string_false_is_not_truthy(self):
+        prep = self._init(False)
+        self.assertEqual(prep["state"], "CALIBRATION_REQUIRED")
+
+        result = json.loads(tools.arm_initialize({"operator_confirmed": "false"}))
+        self.assertEqual(result["state"], "CALIBRATION_REQUIRED")
+        self.assertNotEqual(ARM_STATE.get(), "READY")
+
+    def test_operator_confirmed_string_true_is_truthy(self):
+        self._init(False)
+        result = json.loads(tools.arm_initialize({"operator_confirmed": "true"}))
+        self.assertEqual(result["state"], "READY")
+
+    # 15. test_limit_switches failure aborts init before any motion -------
+    def test_limit_switch_check_failure_aborts_init(self):
+        def _boom():
+            raise RuntimeError("serial timeout")
+        self.fake.test_limit_switches = _boom
+        result = self._init(False)
+        self.assertIn("error", result)
+        self.assertEqual(ARM_STATE.get(), "FAULT")
+
+    # 16. A bad zero_j7/j8/j9 reply aborts init, doesn't reach READY ------
+    def test_bad_zero_reply_blocks_ready(self):
+        self.fake.zero_j7 = lambda: {"msg": "error", "data": "zero failed"}
+        self._init(False)
+        result = self._init(True)
+        self.assertIn("error", result)
+        self.assertNotEqual(ARM_STATE.get(), "READY")
+
+    # 17. Out-of-range joint reading after calibration blocks READY -------
+    def test_out_of_range_joint_reading_blocks_ready(self):
+        import rover_control.tools as _t
+        if _t._JOINT_LIMITS is None:
+            self.skipTest("no joint-limits config loaded in this environment")
+        self.fake.joints = [999.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self._init(False)
+        result = self._init(True)
+        self.assertIn("error", result)
+        self.assertNotEqual(ARM_STATE.get(), "READY")
+
+    # 18. arm_home/_ordered/_joints require operator_confirmed ------------
+    def test_arm_home_requires_operator_confirmed(self):
+        result = json.loads(tools.arm_home({}))
+        self.assertIn("error", result)
+        self.assertEqual(self.fake.connected, False)
+
+        result = json.loads(tools.arm_home({"operator_confirmed": True}))
+        self.assertNotIn("error", result)
+
+    def test_arm_home_ordered_requires_operator_confirmed(self):
+        result = json.loads(tools.arm_home_ordered({"joints": [1, 2]}))
+        self.assertIn("error", result)
+
+        result = json.loads(tools.arm_home_ordered({"joints": [1, 2], "operator_confirmed": True}))
+        self.assertNotIn("error", result)
+
+    def test_arm_home_joints_requires_operator_confirmed(self):
+        result = json.loads(tools.arm_home_joints({"joints": [1]}))
+        self.assertIn("error", result)
+
+        result = json.loads(tools.arm_home_joints({"joints": [1], "operator_confirmed": True}))
+        self.assertNotIn("error", result)
 
 
 class ArmStateUnitTests(unittest.TestCase):
