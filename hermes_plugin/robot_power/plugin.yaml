@@ -1,11 +1,12 @@
 name: robot_power
 version: 0.1.0
 description: >
-  Reads battery/power/health data that battery_monitor.py (a standalone
-  background process, NOT part of this plugin or Hermes - see its own
-  header) and PL3.7.py continuously log. Every tool here is a pure file
-  reader; none of them touch Bluetooth or any hardware, and the logging
-  itself runs whether or not anything ever calls these.
+  Reads battery/power/health data that battery_monitor.py (runs on its
+  own daemon thread inside PL3.7.py's process, NOT part of this plugin
+  or Hermes - see its own header) and PL3.7.py continuously log. Every
+  tool here is a pure file reader; none of them touch Bluetooth or any
+  hardware, and the logging itself runs whether or not anything ever
+  calls these.
 provides_tools:
   - robot_get_battery_status
   - robot_get_energy_usage      # scope: today / mission / per_seedling
@@ -24,7 +25,8 @@ python_dependencies: []
 #     (fault_log.jsonl is permanent, like history/events.jsonl).
 #   - Nothing that talks to Bluetooth directly - litime-ble's BLE
 #     connection is exclusive (one central at a time); a tool call
-#     opening a second one would just fight battery_monitor.py for it.
+#     opening a second one would just fight battery_monitor.py's thread
+#     for it.
 #   - energy_per_metre is NOT a separate tool/field anywhere real yet -
 #     platform_get_gps is stubbed (no live distance), so
 #     robot_get_motion_health reports it as null with a reason instead
@@ -32,8 +34,10 @@ python_dependencies: []
 #
 # Depends on (not installed as a Python dependency of THIS plugin, since
 # none of its own code imports them):
-#   - battery_monitor.py running as its own process, which needs the
-#     `litime-ble` pip package and a reachable LiTime BLE battery.
+#   - battery_monitor.py's thread inside PL3.7.py's process, which
+#     needs the `litime-ble` pip package and a reachable LiTime BLE
+#     battery - PL3.7.py imports it defensively, so a missing/broken
+#     install there disables battery monitoring, not the whole rover.
 #   - fault_log.py / mission_tracker.py's cooperating files
 #     (mission_energy_reset_request.json, seedling_planted_request.json)
 #     at the project root, written by PL3.7.py.

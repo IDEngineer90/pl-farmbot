@@ -1,8 +1,9 @@
 # tools.py - handler implementations for robot_power's tools.
 #
-# Pure readers of files battery_monitor.py (a standalone background
-# process - see its own header for why it's not a Hermes plugin itself)
-# and PL3.7.py write: battery_state.json, seedling_energy_log.jsonl,
+# Pure readers of files battery_monitor.py (runs on its own daemon
+# thread inside PL3.7.py's own process - see its own header for why
+# it's not a Hermes plugin itself) and PL3.7.py write: battery_state.json,
+# seedling_energy_log.jsonl,
 # fault_log.jsonl. This plugin never opens Bluetooth or touches hardware
 # directly - "No AI calls are needed for measurement or logging", only
 # for reading the result and deciding what to do about it.

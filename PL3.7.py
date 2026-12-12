@@ -16,6 +16,7 @@
 #   Arduino to activate the third motor. Runs in a background thread so
 #   it doesn't block the UI.
 
+import asyncio
 import os
 import threading
 import numpy as np
@@ -389,6 +390,43 @@ def realsense_thread():
             time.sleep(0.01)
 
 threading.Thread(target=realsense_thread, daemon=True).start()
+
+# ================= BATTERY MONITORING =================
+# battery_monitor.py's own polling loop, run on its own daemon thread
+# with its own asyncio event loop - same architecture as
+# realsense_thread()/autonomous_loop() above, just driving an asyncio
+# coroutine instead of a plain sync one. Runs inside THIS process (no
+# subprocess/systemd unit, no venv path to hardcode - it's the same
+# Python environment this file is already running under) and starts
+# automatically with no separate command needed.
+#
+# Imported defensively: if litime_ble isn't installed yet, or anything
+# else about this import fails, PL3.7 must keep running regardless -
+# the rover's actual movement/camera/mission systems have nothing to do
+# with battery telemetry and shouldn't go down because of it.
+_battery_stop_event = threading.Event()
+try:
+    import battery_monitor
+except Exception as e:
+    battery_monitor = None
+    print(f">> [battery] battery_monitor unavailable, skipping: {e}")
+
+
+def _battery_thread():
+    if battery_monitor is None:
+        return
+    try:
+        asyncio.run(battery_monitor.main(stop_event=_battery_stop_event))
+    except Exception as e:
+        # Bluetooth/adapter errors land here too (caught again, on top of
+        # battery_monitor.main()'s own internal retry loop) so a truly
+        # unexpected failure still can't take this thread's exception into
+        # the Tkinter main thread.
+        print(f">> [battery] monitoring thread exited: {e}")
+
+
+if battery_monitor is not None:
+    threading.Thread(target=_battery_thread, daemon=True).start()
 
 _eye_in_hand_frame_id = 0
 
@@ -1510,6 +1548,7 @@ threading.Thread(target=autonomous_loop, daemon=True).start()
 def on_close():
     global RUNNING
     RUNNING = False
+    _battery_stop_event.set()
     stop()
     try:
         arduino.close()

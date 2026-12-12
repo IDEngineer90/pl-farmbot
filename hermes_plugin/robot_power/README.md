@@ -4,26 +4,40 @@ Hermes plugin for battery/power/health data. Every tool here is a pure
 reader of files written by two things that are **not** Hermes plugins
 and run independently of any AI call:
 
-- `battery_monitor.py` (project root) - a standalone background process
-  that polls a LiTime BLE battery continuously via the `litime-ble`
-  pip package and logs every reading, 24/7, whether or not anything is
-  asking.
+- `battery_monitor.py` (project root) - polls a LiTime BLE battery
+  continuously via the `litime-ble` pip package and logs every
+  reading, 24/7, whether or not anything is asking. Runs EMBEDDED
+  inside `PL3.7.py`'s own process, on its own daemon thread with its
+  own asyncio event loop (started automatically whenever PL3.7 starts -
+  see PL3.7.py's "BATTERY MONITORING" section) - not a separate
+  subprocess or systemd unit, so there's no second Python environment
+  or venv path to manage. Its own `if __name__ == "__main__":` block
+  still works for standalone/bench use too.
 - `PL3.7.py` - writes a few small cross-process marker files (mission
   start, seedling-planted events) and logs its own platform comms
   errors into the shared fault log.
 
 No tool in this plugin touches Bluetooth or any hardware. litime-ble's
 BLE connection is exclusive (one central device at a time), so a tool
-call opening a second connection would just fight `battery_monitor.py`
-for it - this plugin never does that.
+call opening a second connection would just fight battery_monitor's
+thread for it - this plugin never does that.
 
 ## Running the background monitor
 
+Starting PL3.7.py is enough - no separate command needed. The battery's
+MAC address (`C8:47:80:46:BC:ED`, this robot's actual LiTime 51.2V
+100Ah pack) is a real default in `battery_monitor.py`, not a required
+env var; override it only for a bench test against a different pack:
+
 ```
-export BATTERY_MAC="C8:47:80:15:5C:0F"   # the LiTime battery's BLE MAC - use
-                                           # litime-ble's own discovery once to find it
-python battery_monitor.py &               # or set up as a systemd unit
+export BATTERY_MAC="C8:47:80:15:5C:0F"   # optional override
+python PL3.7.py
 ```
+
+If `litime_ble` isn't installed, or anything else about importing
+`battery_monitor` fails, PL3.7 logs it and keeps running without
+battery monitoring - a missing/broken BLE dependency never takes down
+the rover's actual movement/camera/mission systems.
 
 NOT yet validated against real hardware - see `battery_monitor.py`'s own
 header for which thresholds/assumptions are best-effort defaults, not

@@ -1,20 +1,30 @@
 # battery_monitor.py
 #
-# Standalone background service - polls the LiTime BLE battery
-# continuously and logs every reading, independent of Hermes/any LLM call
-# ("No AI calls are needed for measurement or logging" - the data exists
-# whether or not anything is asking). Run this as its own long-lived
-# process on the Pi (systemd unit, or `python battery_monitor.py &`) -
-# it is NOT imported by PL3.7.py: BLE polling has nothing to do with the
-# Arduino/Teensy serial subsystems that file already manages, and mixing
-# another asyncio event loop into its Tkinter mainloop + RealSense +
-# obstacle-avoidance code would be an unnecessary complication for a
-# subsystem nothing else needs synchronously.
+# Polls the LiTime BLE battery continuously and logs every reading,
+# independent of Hermes/any LLM call ("No AI calls are needed for
+# measurement or logging" - the data exists whether or not anything is
+# asking).
+#
+# Normally runs EMBEDDED inside PL3.7.py's own process, on its own
+# daemon thread with its own asyncio event loop (see PL3.7.py's
+# "BATTERY MONITORING" section) - same architecture as that file's
+# realsense_thread()/autonomous_loop() threads, just running an asyncio
+# coroutine (main() below) instead of a plain sync loop. This keeps
+# everything in one Python environment/process (no venv path to
+# hardcode, no separate subprocess/systemd unit, starts automatically
+# whenever PL3.7 does) while staying logically independent: nothing in
+# PL3.7.py's own Tkinter/RealSense/serial code calls into this module
+# except to start main() on its own thread and set a stop event on
+# close.
+#
+# main()'s own `if __name__ == "__main__":` block below still works
+# standalone too (`python battery_monitor.py`) for manual testing/
+# bench debugging without starting all of PL3.7.
 #
 # hermes_plugin/robot_power's tools are pure readers of battery_state.json
 # written here - they never touch Bluetooth themselves. litime-ble's BLE
 # connection is exclusive (one central at a time), so a second concurrent
-# connection attempt from a tool call would just fight this process for it.
+# connection attempt from a tool call would just fight this thread for it.
 #
 # Uses pip package `litime-ble` (MIT, konnexio-inc) -
 # https://github.com/konnexio-inc/litime-ble - a reverse-engineered
@@ -34,18 +44,26 @@ from litime_ble import BatteryClient
 
 from fault_log import log_fault
 
-BATTERY_MAC = os.environ.get("BATTERY_MAC")
-if not BATTERY_MAC:
-    raise RuntimeError(
-        "BATTERY_MAC not set - export the LiTime battery's BLE MAC address "
-        "(e.g. C8:47:80:15:5C:0F) as an environment variable before "
-        "starting this. Run litime-ble's own discovery "
-        "(find_litime_batteries_sync()) once to find it."
-    )
+# This robot's actual battery (LiTime 51.2V 100Ah, BLE name
+# "L-51100GBN250-B01751") - a real default rather than a required env
+# var, so PL3.7.py's own import of this module can't fail just because
+# the var wasn't exported. BATTERY_MAC still overrides it, e.g. for a
+# bench test against a different pack.
+BATTERY_MAC = os.environ.get("BATTERY_MAC") or "C8:47:80:46:BC:ED"
 
 POLL_INTERVAL_S = 3.0      # matches litime-ble's own BatteryClient.stream() default
 RETRY_BACKOFF_S = 5.0      # pause between reconnect attempts after a dropped connection
 SAMPLE_BUFFER_S = 300.0    # how long recent (ts, power_w) samples are kept for pulse correlation
+
+# If a gap this long or longer passes between two successful readings
+# (BLE dropped, retried, eventually reconnected), do NOT integrate that
+# whole gap as energy at the single power reading either side of it -
+# that single instantaneous reading is a poor stand-in for however much
+# the draw actually varied during a real outage, and would otherwise
+# silently over- or under-count Wh. Default is comfortably above one
+# normal retry cycle (RETRY_BACKOFF_S plus however long reconnecting
+# itself takes) so a single transient drop isn't treated as a gap.
+MAX_GAP_FOR_ENERGY_S = float(os.environ.get("BATTERY_MAX_GAP_FOR_ENERGY_S", "15.0"))
 
 # NOT bench-confirmed - LiTime sells multiple pack voltages (12V/24V/36V/
 # 48V), and this project doesn't record which one is installed. These are
@@ -260,12 +278,24 @@ def _check_pulse_correlation(state):
     return state
 
 
-async def main():
+async def main(stop_event=None):
+    """
+    stop_event: an optional threading.Event (set from the thread that
+    started this coroutine, e.g. PL3.7.py's on_close()) - checked
+    between readings and after a dropped-connection backoff so this
+    returns (letting session()'s own `finally` disconnect cleanly)
+    instead of retrying forever. Standalone use (`python
+    battery_monitor.py`) passes None and just runs until killed, same
+    as before.
+    """
+    def _stop_requested():
+        return stop_event is not None and stop_event.is_set()
+
     client = BatteryClient(address=BATTERY_MAC)
     state = _load_state()
     last_ts = state.get("last_reading_ts")
 
-    while True:
+    while not _stop_requested():
         try:
             # litime_ble's stream() does NOT connect for you - it's just a
             # thin loop over read_once_async(), which raises
@@ -277,7 +307,15 @@ async def main():
             async with client.session():
                 async for status in client.stream(interval_s=POLL_INTERVAL_S):
                     now = time.time()
-                    dt_hours = ((now - last_ts) / 3600.0) if last_ts else 0.0
+                    gap_s = (now - last_ts) if last_ts else None
+                    if gap_s is not None and gap_s >= MAX_GAP_FOR_ENERGY_S:
+                        # A comms drop/retry happened since the last reading -
+                        # don't attribute that whole gap's energy to this one
+                        # instantaneous reading (see MAX_GAP_FOR_ENERGY_S).
+                        log_fault("battery_comms", f"resumed after a {gap_s:.0f}s gap - not counting energy for it", gap_s=gap_s)
+                        dt_hours = 0.0
+                    else:
+                        dt_hours = (gap_s / 3600.0) if gap_s else 0.0
                     last_ts = now
 
                     _record_sample(now, status.power_w)
@@ -302,10 +340,15 @@ async def main():
                     })
                     _save_state_atomic(state)
                     _log_reading({"ts": now, **status.to_dict()})
+
+                    if _stop_requested():
+                        break  # exits the async with -> session() disconnects cleanly
         except Exception as e:
             log_fault("battery_comms", f"connection lost/error: {e}")
             print(f"[battery_monitor] {e} - retrying in {RETRY_BACKOFF_S}s")
             await asyncio.sleep(RETRY_BACKOFF_S)
+
+    print("[battery_monitor] stop requested - disconnected")
 
 
 if __name__ == "__main__":
