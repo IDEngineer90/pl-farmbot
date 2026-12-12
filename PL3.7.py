@@ -189,7 +189,7 @@ def send_heartbeat():
             last_heartbeat = time.time()
 
 def enter_maintenance():
-    global arduino, maintenance_mode
+    global arduino, maintenance_mode, _drive_pulse_timer, _drive_pulse_deadline
     with _serial_lock:
         if maintenance_mode:
             return {"msg": "ack", "already": True, "port": ARDUINO_PORT}
@@ -205,6 +205,14 @@ def enter_maintenance():
         # callback that maintenance mode itself would then suppress.
         stop()      # wheels - reentrant, safe under the same lock
         send("X")   # third motor/auger - same reasoning, same lock
+        # Also drop any pending drive-pulse extension - otherwise a drive
+        # command right after exit_maintenance() would see the stale
+        # deadline and extend from it, running longer than requested.
+        with _drive_pulse_lock:
+            if _drive_pulse_timer is not None:
+                _drive_pulse_timer.cancel()
+                _drive_pulse_timer = None
+            _drive_pulse_deadline = 0.0
         arduino.close()
         maintenance_mode = True
         return {"msg": "ack", "port": ARDUINO_PORT}
@@ -751,7 +759,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONTROL_HOST = "127.0.0.1"
 CONTROL_PORT = 8765
-BRIDGE_MAX_PULSE_S = 2.0
+BRIDGE_MAX_PULSE_S = 5.0
 
 # Motion-pulse log for battery_monitor.py's mechanical-resistance
 # correlation (see that file's _check_pulse_correlation) - every bounded
@@ -770,6 +778,32 @@ def _log_motion_pulse(pulse_type, direction, duration):
             }) + "\n")
     except Exception:
         pass  # logging must never block/break the actual motion command
+
+# A "drive" request that arrives while a previous one's stop timer is
+# still pending extends it by this new request's own duration, instead of
+# the earlier timer cutting movement short at its original deadline - so
+# back-to-back commands (e.g. a UI button held down, re-sending every
+# second) read as one continuous move. Still a bounded pulse overall (see
+# this section's header comment) - each individual request is capped at
+# BRIDGE_MAX_PULSE_S same as before, extension is additive on top of
+# whatever time was already left, not unbounded.
+_drive_pulse_lock = threading.Lock()
+_drive_pulse_deadline = 0.0  # time.time() value the current pulse should stop at; 0.0 = none in flight
+_drive_pulse_timer = None
+
+def _extend_drive_pulse(code, requested_duration):
+    global _drive_pulse_timer, _drive_pulse_deadline
+    with _drive_pulse_lock:
+        now = time.time()
+        remaining = max(0.0, _drive_pulse_deadline - now)
+        total_duration = remaining + requested_duration
+        if _drive_pulse_timer is not None:
+            _drive_pulse_timer.cancel()
+        send(code)
+        _drive_pulse_deadline = now + total_duration
+        _drive_pulse_timer = threading.Timer(total_duration, stop)
+        _drive_pulse_timer.start()
+        return total_duration
 
 # Cross-process signal to battery_monitor.py (a separate OS process - see
 # that file's header for why it isn't imported here) that a mission has
@@ -940,11 +974,10 @@ def _handle_control_command(doc):
         code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(direction)
         if code is None:
             return {"msg": "error", "data": "bad direction"}
-        duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
-        _log_motion_pulse("drive", direction, duration)
-        send(code)
-        threading.Timer(duration, stop).start()
-        return {"msg": "ack"}
+        requested_duration = min(float(doc.get("duration", 1.0)), BRIDGE_MAX_PULSE_S)
+        _log_motion_pulse("drive", direction, requested_duration)
+        total_duration = _extend_drive_pulse(code, requested_duration)
+        return {"msg": "ack", "duration_s": total_duration}
 
     if cmd == "stop":
         stop()
