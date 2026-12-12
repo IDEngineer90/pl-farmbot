@@ -84,6 +84,8 @@ BASE_SAFE_DISTANCE = 0.60
 STOP_DISTANCE = 0.25
 WAYPOINT_RADIUS = 0.20
 
+from obstacle_stop import should_emergency_stop
+
 MODE = "MANUAL"
 RUNNING = True
 
@@ -1230,6 +1232,16 @@ def visualization_tick():
             Ld, Cd, Rd, wide, meta = fused_left_center_right(dL, depth_scales[left_serial], band_half, dR, depth_scales[right_serial])
             has_obs, eL, eR, closest_roi = fused_edges(dL, depth_scales[left_serial], obs_thr, dR, depth_scales[right_serial])
 
+        # Same tripwire autonomous_loop() uses, but checked here
+        # unconditionally every tick regardless of MODE - manual driving
+        # (UI buttons, keyboard, or a bridge/Hermes "drive" pulse) had no
+        # obstacle check at all before this; AUTO mode already has its
+        # own (richer) copy inside autonomous_loop(), this is a second,
+        # independent backstop for it, not a replacement.
+        if should_emergency_stop(Cd, closest_roi, STOP_DISTANCE):
+            _drive_pulse.cancel()
+            stop()
+
         # Build left vis
         visL = cv2.applyColorMap(cv2.convertScaleAbs(dL, alpha=0.03), cv2.COLORMAP_JET)
         hL, wL = visL.shape[:2]
@@ -1390,7 +1402,7 @@ def autonomous_loop():
             )
 
         # Emergency stop if too close
-        if min(center_dist, closest_roi) < STOP_DISTANCE:
+        if should_emergency_stop(center_dist, closest_roi, STOP_DISTANCE):
             state = "HOLD"
             stop()
             clear_count = 0
