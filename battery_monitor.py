@@ -267,33 +267,41 @@ async def main():
 
     while True:
         try:
-            async for status in client.stream(interval_s=POLL_INTERVAL_S):
-                now = time.time()
-                dt_hours = ((now - last_ts) / 3600.0) if last_ts else 0.0
-                last_ts = now
+            # litime_ble's stream() does NOT connect for you - it's just a
+            # thin loop over read_once_async(), which raises
+            # BatteryConnectionError if self._client isn't already
+            # connected. session() is the thing that actually calls
+            # connect()/disconnect() (see client.py) - without it every
+            # read_once_async() call fails immediately and this whole loop
+            # just retries the same "Not connected" error forever.
+            async with client.session():
+                async for status in client.stream(interval_s=POLL_INTERVAL_S):
+                    now = time.time()
+                    dt_hours = ((now - last_ts) / 3600.0) if last_ts else 0.0
+                    last_ts = now
 
-                _record_sample(now, status.power_w)
-                state = _maybe_reset_mission_energy(state)
-                state = _roll_energy(state, status.power_w, dt_hours)
-                state = _maybe_log_seedling_energy(state)
-                state = _check_electrical_faults(state, status)
-                state = _check_pulse_correlation(state)
+                    _record_sample(now, status.power_w)
+                    state = _maybe_reset_mission_energy(state)
+                    state = _roll_energy(state, status.power_w, dt_hours)
+                    state = _maybe_log_seedling_energy(state)
+                    state = _check_electrical_faults(state, status)
+                    state = _check_pulse_correlation(state)
 
-                charge_state = getattr(status.charge_state, "value", str(status.charge_state))
-                state.update({
-                    "last_reading_ts": now,
-                    "voltage_v": status.voltage_v,
-                    "current_a": status.current_a,
-                    "power_w": status.power_w,
-                    "soc_percent": status.soc_percent,
-                    "remaining_ah": status.remaining_ah,
-                    "capacity_ah": status.capacity_ah,
-                    "cell_temp_c": status.cell_temp_c,
-                    "bms_temp_c": status.bms_temp_c,
-                    "charge_state": charge_state,
-                })
-                _save_state_atomic(state)
-                _log_reading({"ts": now, **status.to_dict()})
+                    charge_state = getattr(status.charge_state, "value", str(status.charge_state))
+                    state.update({
+                        "last_reading_ts": now,
+                        "voltage_v": status.voltage_v,
+                        "current_a": status.current_a,
+                        "power_w": status.power_w,
+                        "soc_percent": status.soc_percent,
+                        "remaining_ah": status.remaining_ah,
+                        "capacity_ah": status.capacity_ah,
+                        "cell_temp_c": status.cell_temp_c,
+                        "bms_temp_c": status.bms_temp_c,
+                        "charge_state": charge_state,
+                    })
+                    _save_state_atomic(state)
+                    _log_reading({"ts": now, **status.to_dict()})
         except Exception as e:
             log_fault("battery_comms", f"connection lost/error: {e}")
             print(f"[battery_monitor] {e} - retrying in {RETRY_BACKOFF_S}s")
