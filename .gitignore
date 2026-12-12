@@ -19,6 +19,7 @@ captures/
 history/
 calibration/
 firmware/
+logs/
 battery_state.json
 battery_log.jsonl
 motion_log.jsonl

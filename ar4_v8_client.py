@@ -78,18 +78,67 @@ class AR4RobotV8(ARRobot):
         """Zero J9's step counter at its current physical position."""
         return self._zero_axis("zero_j9")
 
+    def get_pose(self):
+        """
+        Override upstream ARRobot.get_pose(): the real v8.1 firmware's
+        robot_pos reply carries a 9-value "pose" field -
+        [x,y,z,rx,ry,rz,J7_pos,J8_pos,J9_pos] (teensy81.ino:1904-1913,
+        sendRobotPosSpline/sendRobotPos), not just the 6-value Cartesian
+        pose this method's name/callers (arm_get_pose's schema promises
+        exactly 6 values) expect. Slice to the first 6 here; J7/J8/J9
+        are get_ext_axes()'s job below, off the same field.
+        """
+        position = self.get_position()
+        if position is None:
+            return None
+        pose = position.get("pose")
+        if pose is None:
+            return None
+        return list(pose[:6])
+
     def get_ext_axes(self):
         """
         Read J7/J8/J9's current position - same "position" units as
         move_ext_axes()/config_ext_axis's axisLimPos below, NOT raw motor
-        steps or mm. get_position()'s "j" reply already reports all 9
-        axes in one line (see move_joint_angles's j7/j8/j9 fields) - this
-        just slices out the last 3 instead of a separate wire command.
+        steps or mm.
+
+        Reads indices 6-8 of the robot_pos reply's "pose" field
+        (teensy81.ino:1904-1913: pose = [x,y,z,rx,ry,rz,J7_pos,J8_pos,
+        J9_pos]) - confirmed directly against the real v8.1 firmware
+        source (Annin-Robotics/ar4-hmi, tag v8.1), not inferred.
+
+        An earlier version of this method read joints[6:9] off
+        get_joints() (the "j" field) instead - "j" is ONLY J1-J6 in this
+        firmware (teensy81.ino:1985-1992, also confirmed against source),
+        always exactly 6 elements, so `len(joints) < 9` was always true
+        and this ALWAYS returned None. That silently made every caller's
+        `get_ext_axes() or [0, 0, 0]` fallback fire on every single call -
+        see move_joint_angles() below, where that fallback used to reset
+        J7/J8/J9 to 0 on every plain 6-DOF move.
         """
-        joints = self.get_joints()
-        if joints is None or len(joints) < 9:
+        position = self.get_position()
+        if position is None:
             return None
-        return list(joints[6:9])
+        pose = position.get("pose")
+        if pose is None or len(pose) < 9:
+            return None
+        return list(pose[6:9])
+
+    def test_limit_switches(self):
+        """
+        J1-J6 limit-switch state only - the real firmware
+        (teensy81.ino:5595-5624) reports only these six; there is no
+        equivalent command for J7/J8/J9's limit switches. Those can only
+        be verified by actually running calibration/zeroing on them (see
+        home_robot()/zero_j7/j8/j9 below) - do not assume a pre-check for
+        them exists.
+
+        Returns the raw reply line (NOT JSON - a plain string like
+        " J1 = 0   J2 = 1   J3 = 0   J4 = 0   J5 = 0   J6 = 0"), or None
+        if nothing came back.
+        """
+        self.send_json({"cmd": "test_limit_switches"})
+        return self.read_response()
 
     def move_ext_axes(self, j7, j8, j9, speed=25, acc=10, dec=10):
         """
@@ -264,8 +313,20 @@ class AR4RobotV8(ARRobot):
         whatever move_ext_axes() above last set them to. Echo the live
         ext-axis reading back instead, so a J1-J6-only move leaves
         J7/J8/J9 wherever they actually are.
+
+        Raises if the current ext-axis position can't be read, rather
+        than falling back to [0, 0, 0] - that fallback used to be the
+        ALWAYS-taken path (see get_ext_axes()'s docstring) and would
+        silently drive a loaded dig/slide carriage back to its limit
+        switch on every ordinary arm move. Reject the move instead.
         """
-        ext = self.get_ext_axes() or [0, 0, 0]
+        ext = self.get_ext_axes()
+        if ext is None:
+            raise RuntimeError(
+                "could not read current external-axis (J7/J8/J9) position - "
+                "refusing to move J1-J6, since this would otherwise silently "
+                "reset J7/J8/J9 to 0"
+            )
 
         self.send_json({
             "cmd": "move_joints",

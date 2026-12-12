@@ -31,6 +31,8 @@ provides_tools:
   - robot_stop        # combined platform_stop + arm_stop in one call
   - arm_get_pose
   - arm_get_joints
+  - arm_get_status       # controller state machine - connection/calibration/movement_allowed
+  - arm_initialize       # mandatory before arm_move_*; two-call gate (prep, then operator_confirmed=true)
   - arm_move_joints
   - arm_move_cartesian
   - arm_get_ext_axes   # J7/J8/J9 carriage - separate from the 6-DOF arm's J1-J6

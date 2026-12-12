@@ -34,6 +34,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -44,6 +45,29 @@ if _PROJECT_DIR and _PROJECT_DIR not in sys.path:
 from ARrobots.ARrobot import ARNano          # noqa: E402
 from ar4_v8_client import AR4RobotV8         # noqa: E402
 from fault_log import log_fault              # noqa: E402
+
+from .arm_state import ARM_STATE             # noqa: E402
+
+# Expected AR4 firmware version this whole project's AR4 v8.1 client
+# code (ar4_v8_client.py, ar4_v8_defaults.json, this plugin) is written
+# against - confirmed against the real firmware's FIRMWARE_VERSION
+# constant (Annin-Robotics/ar4-hmi, tag v8.1). Override only if the
+# Teensy is deliberately running a newer confirmed-compatible build.
+ARM_EXPECTED_FIRMWARE_VERSION = os.environ.get("ARM_EXPECTED_FIRMWARE_VERSION", "8.1")
+
+_LOGS_DIR = os.path.join(_PROJECT_DIR, "logs") if _PROJECT_DIR else "logs"
+_ARM_INIT_LOG_PATH = os.path.join(_LOGS_DIR, "arm_initialization.log")
+
+
+def _log_arm_init_event(record):
+    # Never raises - a logging failure must not take down arm_initialize
+    # itself. Mirrors fault_log.log_fault's own "never raises" stance.
+    try:
+        os.makedirs(_LOGS_DIR, exist_ok=True)
+        with open(_ARM_INIT_LOG_PATH, "a") as f:
+            f.write(json.dumps({"ts": time.time(), **record}, default=str) + "\n")
+    except Exception:
+        pass
 
 TEENSY_PORT = "/dev/ttyACM0"
 TEENSY_BAUD = 115200
@@ -90,7 +114,12 @@ def _ensure_arm_connected():
             return
         if not _arm.connect():
             log_fault("arm_comms", "could not connect to Teensy", port=TEENSY_PORT)
+            ARM_STATE.note_disconnected("could not connect to Teensy")
             raise RuntimeError("could not connect to Teensy")
+        # A FRESH connection was just made - note_connected() always lands
+        # on CALIBRATION_REQUIRED (see its docstring), never READY, even
+        # if this is a reconnect after a transient drop.
+        ARM_STATE.note_connected()
 
 
 def _ensure_nano_connected():
@@ -557,6 +586,10 @@ def arm_get_joints(args, **kw):
 
 
 def arm_move_joints(args, **kw):
+    rejection = ARM_STATE.require_ready()
+    if rejection is not None:
+        return json.dumps(rejection)
+
     joints = args["joints"]
     if len(joints) != 6:
         return _error("joints must have exactly 6 values")
@@ -568,12 +601,19 @@ def arm_move_joints(args, **kw):
     try:
         _ensure_arm_connected()
         result = _arm.move_joints(joints, speed=args.get("speed", 25))
+        if result is not None:
+            ARM_STATE.observe_reply(result)
         return _ok(result if result is not None else {"error": "timed out waiting for move result"})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_move_joints failed: {e}")
         return _error(str(e))
 
 
 def arm_move_cartesian(args, **kw):
+    rejection = ARM_STATE.require_ready()
+    if rejection is not None:
+        return json.dumps(rejection)
+
     # Loose reach sanity-check only (sum of DH link lengths from
     # ar4_v8_defaults.json: d1+a2+a3+d4+a6 ~= 169.77+64.2+305+222.63+41 =
     # ~802mm max straight-line reach from the base) - NOT exact
@@ -589,8 +629,11 @@ def arm_move_cartesian(args, **kw):
         result = _arm.move_cartesian(
             x, y, z, args["rx"], args["ry"], args["rz"], speed=args.get("speed", 25)
         )
+        if result is not None:
+            ARM_STATE.observe_reply(result)
         return _ok(result if result is not None else {"error": "timed out waiting for move result"})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_move_cartesian failed: {e}")
         return _error(str(e))
 
 
@@ -603,13 +646,23 @@ def arm_get_ext_axes(args, **kw):
 
 
 def arm_move_ext_axes(args, **kw):
+    rejection = ARM_STATE.require_ready()
+    if rejection is not None:
+        return json.dumps(rejection)
+
     j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
     if j7 is None and j8 is None and j9 is None:
         return _error("at least one of j7/j8/j9 is required")
 
     try:
         _ensure_arm_connected()
-        current = _arm.get_ext_axes() or [0, 0, 0]
+        # NOT "or [0, 0, 0]" - see ar4_v8_client.py's get_ext_axes()
+        # docstring: that fallback used to be the ALWAYS-taken path and
+        # would silently drive whichever axis was left unspecified back
+        # to 0. Reject instead if the current position can't be read.
+        current = _arm.get_ext_axes()
+        if current is None:
+            return _error("could not read current external-axis position - refusing to move")
         j7 = current[0] if j7 is None else j7
         j8 = current[1] if j8 is None else j8
         j9 = current[2] if j9 is None else j9
@@ -619,9 +672,248 @@ def arm_move_ext_axes(args, **kw):
             return _error(f"rejected, not clamped: {reason}")
 
         result = _arm.move_ext_axes(j7, j8, j9, speed=args.get("speed", 25))
+        if result is not None:
+            ARM_STATE.observe_reply(result)
         return _ok(result if result is not None else {"error": "timed out waiting for move result"})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_move_ext_axes failed: {e}")
         return _error(str(e))
+
+
+def arm_get_status(args, **kw):
+    status = ARM_STATE.snapshot()
+    status["connected"] = _arm.is_connected()
+    if status["connected"]:
+        try:
+            status["joints"] = _arm.get_joints()
+        except Exception as e:
+            status["joints"] = None
+            status["joints_error"] = str(e)
+        try:
+            status["ext_axes"] = _arm.get_ext_axes()
+        except Exception as e:
+            status["ext_axes"] = None
+            status["ext_axes_error"] = str(e)
+        try:
+            status["pose"] = _arm.get_pose()
+        except Exception as e:
+            status["pose"] = None
+            status["pose_error"] = str(e)
+    else:
+        status["joints"] = status["ext_axes"] = status["pose"] = None
+    return _ok(status)
+
+
+def arm_initialize(args, **kw):
+    """
+    Steps 1-6 of the mandatory init/calibration sequence. Idempotent in
+    its first half: calling this with operator_confirmed left false does
+    connect + hello()-validate + update_params + config_ext_axis + the
+    J1-J6 limit-switch read, then stops and reports back WITHOUT moving
+    anything - call it again with operator_confirmed=true once a human
+    has confirmed the workspace is clear to actually run calibration
+    (which drives every joint to its limit switches). There's no
+    console to type "yes" into the way ar4_v8_bringup.py's bench script
+    has - operator_confirmed is that same gate, as a tool argument the
+    calling agent must be explicitly told to pass.
+    """
+    operator_confirmed = bool(args.get("operator_confirmed", False))
+    include_ext_axes = bool(args.get("include_ext_axes", True))
+    _log_arm_init_event({"event": "arm_initialize_start", "operator_confirmed": operator_confirmed})
+
+    # Step 1: connect + hello()
+    try:
+        _ensure_arm_connected()
+    except Exception as e:
+        _log_arm_init_event({"event": "connect_failed", "error": str(e)})
+        return _error(f"could not connect: {e}")
+
+    ARM_STATE.advance("INITIALIZING")
+    try:
+        hello = _arm.hello()
+    except Exception as e:
+        ARM_STATE.enter_fault(f"hello() raised: {e}")
+        _log_arm_init_event({"event": "hello_failed", "error": str(e)})
+        return _error(f"hello() failed: {e}")
+
+    if not isinstance(hello, dict) or not hello:
+        ARM_STATE.enter_fault("hello() returned no/invalid response")
+        _log_arm_init_event({"event": "hello_invalid", "reply": hello})
+        return _error("hello() returned no/invalid response - is the Teensy running the v8.1 JSON firmware?")
+
+    ARM_STATE.set_firmware_info(hello)
+    _log_arm_init_event({"event": "hello", "reply": hello})
+
+    firmware_version = hello.get("FirmwareVersion")
+    if firmware_version != ARM_EXPECTED_FIRMWARE_VERSION:
+        ARM_STATE.enter_fault(f"unexpected FirmwareVersion {firmware_version!r}")
+        _log_arm_init_event({"event": "firmware_version_mismatch", "got": firmware_version})
+        return _error(
+            f"expected FirmwareVersion {ARM_EXPECTED_FIRMWARE_VERSION!r}, got {firmware_version!r} - "
+            "this project's AR4 client code is written against v8.1; set "
+            "ARM_EXPECTED_FIRMWARE_VERSION if this is a deliberate, confirmed-compatible upgrade"
+        )
+
+    if not hello.get("Configured"):
+        ARM_STATE.enter_fault("robot reports Configured=false")
+        _log_arm_init_event({"event": "not_configured", "reply": hello})
+        return _error("robot reports Configured=false (no RobotModel/RobotVersion set in EEPROM) - set_robot_id first")
+
+    if not hello.get("RobotModel"):
+        ARM_STATE.enter_fault("robot reports an empty RobotModel")
+        _log_arm_init_event({"event": "no_robot_model", "reply": hello})
+        return _error("robot reports an empty RobotModel despite Configured=true - treating as unverified")
+
+    # Step 2: load parameters - abort before any motion if this fails
+    try:
+        params_result = _arm.update_params(config_file=_DEFAULTS_PATH)
+    except Exception as e:
+        ARM_STATE.enter_fault(f"update_params() raised: {e}")
+        _log_arm_init_event({"event": "update_params_failed", "error": str(e)})
+        return _error(f"update_params() failed: {e}")
+
+    _log_arm_init_event({"event": "update_params", "reply": params_result})
+    if params_result != "PARAMETERS_UPDATED":
+        ARM_STATE.enter_fault(f"update_params() did not confirm: {params_result}")
+        return _error(f"parameter load failed, aborting before any motion: {params_result}")
+
+    ARM_STATE.advance("PARAMETERS_LOADED")
+
+    # Step 3: configure external axes
+    try:
+        with open(_DEFAULTS_PATH) as f:
+            ext_payload = json.load(f)["_ext_axis_config_ext_axis_command"]["payload"]
+        ext_result = _arm.config_ext_axis(ext_payload["j7"], ext_payload["j8"], ext_payload["j9"])
+    except Exception as e:
+        ARM_STATE.enter_fault(f"config_ext_axis() raised: {e}")
+        _log_arm_init_event({"event": "config_ext_axis_failed", "error": str(e)})
+        return _error(f"config_ext_axis() failed: {e}")
+
+    _log_arm_init_event({"event": "config_ext_axis", "reply": ext_result})
+    if not ext_result.get("ok"):
+        ARM_STATE.enter_fault(f"config_ext_axis() did not confirm: {ext_result}")
+        return _error(f"external-axis configuration did not confirm: {ext_result}")
+
+    # Step 4: pre-calibration checks. test_limit_switches only covers
+    # J1-J6 on this firmware (confirmed against source, see
+    # ar4_v8_client.py's test_limit_switches() docstring) - J7/J8/J9
+    # have no equivalent pre-check; they're verified by the calibration/
+    # zero pass itself in step 5, not here.
+    try:
+        limit_switches = _arm.test_limit_switches()
+    except Exception as e:
+        limit_switches = None
+        _log_arm_init_event({"event": "test_limit_switches_failed", "error": str(e)})
+    _log_arm_init_event({"event": "test_limit_switches", "reply": limit_switches})
+
+    try:
+        platform_status = _bridge_call({"cmd": "get_status"})
+    except Exception as e:
+        platform_status = {"error": str(e)}
+    _log_arm_init_event({
+        "event": "platform_status_snapshot", "reply": platform_status,
+        "note": "best-effort context only - PL3.7.py does not publish a "
+                "live is-currently-moving flag, so this cannot be used as "
+                "a hard stationary check",
+    })
+
+    if not operator_confirmed:
+        ARM_STATE.advance("CALIBRATION_REQUIRED")
+        _log_arm_init_event({"event": "awaiting_operator_confirmation"})
+        return _ok({
+            "state": ARM_STATE.get(),
+            "firmware": hello,
+            "parameters_loaded": True,
+            "external_axes_configured": True,
+            "limit_switch_test_j1_j6": limit_switches,
+            "platform_status": platform_status,
+            "message": (
+                "Parameters and external axes loaded; nothing has moved yet. "
+                "Physical calibration drives every joint to its limit "
+                "switches next. Confirm the workspace is clear, the platform "
+                "is stationary, and an operator is authorizing this, then "
+                "call arm_initialize again with operator_confirmed=true."
+            ),
+        })
+
+    # Step 5: ordered calibration - reuses home_robot()'s existing,
+    # collision-safe staged order (J9, then J7+J8, then J2 alone, then
+    # J1+J3+J4+J5+J6 with the 12 degree J1 offset).
+    ARM_STATE.advance("CALIBRATING")
+    calib_start = time.time()
+    _log_arm_init_event({"event": "calibration_start", "include_ext_axes": include_ext_axes})
+    try:
+        stages = _arm.home_robot(include_ext_axes=include_ext_axes)
+    except Exception as e:
+        ARM_STATE.enter_fault(f"home_robot() raised: {e}")
+        _log_arm_init_event({"event": "calibration_exception", "error": str(e)})
+        return _error(f"calibration failed: {e}")
+
+    ARM_STATE.observe_replies(stages)
+    _log_arm_init_event({
+        "event": "calibration_stages", "stages": stages,
+        "duration_s": time.time() - calib_start,
+    })
+
+    last = stages[-1] if stages else None
+    if ARM_STATE.get() == "EMERGENCY_STOP":
+        _log_arm_init_event({"event": "calibration_emergency_stop"})
+        return _error("calibration halted: physical E-stop was pressed")
+    if last is None or last["reply"] is None:
+        stage_name = last["stage"] if last else "none"
+        ARM_STATE.enter_fault(f"calibration timed out at stage '{stage_name}'")
+        _log_arm_init_event({"event": "calibration_timeout", "stage": stage_name})
+        return _error(f"calibration timed out at stage '{stage_name}' - {len(stages)} stage(s) ran")
+    if last["reply"].get("msg") == "error":
+        ARM_STATE.enter_fault(f"calibration failed at stage '{last['stage']}': {last['reply']}")
+        _log_arm_init_event({"event": "calibration_failed", "stage": last["stage"], "reply": last["reply"]})
+        return _error(f"calibration stopped at stage '{last['stage']}': {last['reply']}")
+
+    calibrated_axes = list(range(1, 10)) if include_ext_axes else [1, 2, 3, 4, 5, 6]
+    ARM_STATE.mark_calibrated(calibrated_axes)
+
+    # Only now that calibration actually succeeded - zeroing before a
+    # confirmed-good calibration pass would record a bogus reference.
+    if include_ext_axes:
+        for label, zero_fn in (("j7", _arm.zero_j7), ("j8", _arm.zero_j8), ("j9", _arm.zero_j9)):
+            try:
+                zero_reply = zero_fn()
+            except Exception as e:
+                ARM_STATE.enter_fault(f"zero_{label}() raised: {e}")
+                _log_arm_init_event({"event": f"zero_{label}_failed", "error": str(e)})
+                return _error(f"zeroing {label} failed: {e}")
+            _log_arm_init_event({"event": f"zero_{label}", "reply": zero_reply})
+
+    # Step 6: verify
+    ARM_STATE.advance("VERIFYING")
+    try:
+        joints = _arm.get_joints()
+        ext_axes = _arm.get_ext_axes() if include_ext_axes else None
+        pose = _arm.get_pose()
+    except Exception as e:
+        ARM_STATE.enter_fault(f"post-calibration position read raised: {e}")
+        _log_arm_init_event({"event": "verify_exception", "error": str(e)})
+        return _error(f"could not verify position after calibration: {e}")
+
+    if joints is None or len(joints) < 6 or pose is None or (include_ext_axes and ext_axes is None):
+        ARM_STATE.enter_fault("post-calibration position read incomplete")
+        _log_arm_init_event({"event": "verify_incomplete", "joints": joints, "ext_axes": ext_axes, "pose": pose})
+        return _error("could not read a complete position after calibration - not marking READY")
+
+    _log_arm_init_event({"event": "verify_ok", "joints": joints, "ext_axes": ext_axes, "pose": pose})
+    ARM_STATE.advance("READY")
+    _log_arm_init_event({"event": "ready", "duration_s": time.time() - calib_start})
+
+    return _ok({
+        "state": "READY",
+        "movement_allowed": True,
+        "firmware": hello,
+        "calibrated_axes": calibrated_axes,
+        "joints": joints,
+        "ext_axes": ext_axes,
+        "pose": pose,
+        "last_calibration": ARM_STATE.snapshot()["last_calibration"],
+    })
 
 
 def arm_home(args, **kw):
@@ -629,17 +921,25 @@ def arm_home(args, **kw):
         _ensure_arm_connected()
         include_ext = bool(args.get("include_ext_axes", True))
         stages = _arm.home_robot(include_ext_axes=include_ext)
+        ARM_STATE.observe_replies(stages)
 
         last = stages[-1] if stages else None
         if last is not None:
             reply = last["reply"]
             if reply is None:
+                ARM_STATE.invalidate(f"arm_home timed out at stage '{last['stage']}'")
                 return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
             if reply.get("msg") == "error":
+                ARM_STATE.invalidate(f"arm_home failed at stage '{last['stage']}': {reply}")
                 return _error(f"homing stopped at stage '{last['stage']}': {reply}")
 
+        # Homing alone does not grant READY - that also requires params/
+        # ext-axis config to have been (re)confirmed via arm_initialize.
+        # This just records which axes are now known-homed.
+        ARM_STATE.mark_calibrated(range(1, 10) if include_ext else range(1, 7))
         return _ok({"stages": stages})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_home raised: {e}")
         return _error(str(e))
 
 
@@ -651,17 +951,22 @@ def arm_home_ordered(args, **kw):
     try:
         _ensure_arm_connected()
         stages = _arm.home_joints_ordered(joints)
+        ARM_STATE.observe_replies(stages)
 
         last = stages[-1] if stages else None
         if last is not None:
             reply = last["reply"]
             if reply is None:
+                ARM_STATE.invalidate(f"arm_home_ordered timed out at stage '{last['stage']}'")
                 return _error(f"homing timed out waiting for stage '{last['stage']}' - {len(stages)} stage(s) ran")
             if reply.get("msg") == "error":
+                ARM_STATE.invalidate(f"arm_home_ordered failed at stage '{last['stage']}': {reply}")
                 return _error(f"homing stopped at stage '{last['stage']}': {reply}")
 
+        ARM_STATE.mark_calibrated(joints)
         return _ok({"stages": stages})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_home_ordered raised: {e}")
         return _error(str(e))
 
 
@@ -673,12 +978,17 @@ def arm_home_joints(args, **kw):
     try:
         _ensure_arm_connected()
         reply = _arm.home_joints(joints)
+        ARM_STATE.observe_reply(reply)
         if reply is None:
+            ARM_STATE.invalidate("arm_home_joints timed out")
             return _error("homing timed out waiting for a reply")
         if reply.get("msg") == "error":
+            ARM_STATE.invalidate(f"arm_home_joints failed: {reply}")
             return _error(f"homing failed: {reply}")
+        ARM_STATE.mark_calibrated(joints)
         return _ok({"reply": reply})
     except Exception as e:
+        ARM_STATE.invalidate(f"arm_home_joints raised: {e}")
         return _error(str(e))
 
 
@@ -710,6 +1020,7 @@ def arm_enter_maintenance(args, **kw):
                 pass  # best-effort final stop, same stance as robot_stop
             _arm.disconnect()
             _ARM_MAINTENANCE = True
+            ARM_STATE.note_disconnected("maintenance mode - firmware upload in progress")
             return _ok({"status": "released", "port": TEENSY_PORT})
         except Exception as e:
             return _error(str(e))

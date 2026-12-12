@@ -367,9 +367,11 @@ TOOL_SCHEMAS = {
         "name": "arm_move_joints",
         "description": (
             "Move the AR4 arm to absolute J1-J6 joint angles (degrees). "
-            "Rejected (not clamped) if any angle is outside this robot's "
-            "real calibrated axis limits - call arm_get_joints first if "
-            "unsure of a safe starting point."
+            "Refused outright (ARM_NOT_CALIBRATED) unless arm_initialize "
+            "has already reached the READY state - check arm_get_status "
+            "first if unsure. Also rejected (not clamped) if any angle "
+            "is outside this robot's real calibrated axis limits - call "
+            "arm_get_joints first if unsure of a safe starting point."
         ),
         "parameters": {
             "type": "object",
@@ -387,8 +389,10 @@ TOOL_SCHEMAS = {
         "description": (
             "Move the AR4 arm to an absolute Cartesian pose [x,y,z,rx,ry,rz] "
             "in mm/degrees (joint-interpolated, firmware solves inverse "
-            "kinematics). Only a loose reach sanity-check is done here, not "
-            "exact reachability - the firmware itself will reject an "
+            "kinematics). Refused outright (ARM_NOT_CALIBRATED) unless "
+            "arm_initialize has already reached the READY state. Only a "
+            "loose reach sanity-check is done here, not exact "
+            "reachability - the firmware itself will reject an "
             "actually-unreachable pose with a kinematic error."
         ),
         "parameters": {
@@ -419,7 +423,9 @@ TOOL_SCHEMAS = {
         "description": (
             "Move the AR4's external axes (J7/J8/J9 carriage) to "
             "absolute positions, independent of the 6-DOF arm's J1-J6 "
-            "pose (moving one never moves the other). Any of j7/j8/j9 "
+            "pose (moving one never moves the other). Refused outright "
+            "(ARM_NOT_CALIBRATED) unless arm_initialize has already "
+            "reached the READY state. Any of j7/j8/j9 "
             "left out holds that axis at its current reading instead of "
             "moving it - call arm_get_ext_axes first if unsure. Units "
             "are the same as arm_get_ext_axes (0 = home, axisLimPos = "
@@ -437,6 +443,73 @@ TOOL_SCHEMAS = {
                 "j9": {"type": "number"},
                 "speed": {"type": "number", "minimum": 1, "maximum": 100, "default": 25,
                           "description": "Percent of max speed."}
+            },
+            "required": []
+        }
+    },
+
+    "arm_get_status": {
+        "name": "arm_get_status",
+        "description": (
+            "Read the arm controller's own state machine: connection "
+            "state, firmware info from the last hello(), whether "
+            "movement is currently allowed, which axes are calibrated, "
+            "and (when connected) live joints/ext_axes/pose. Call this "
+            "before attempting any movement - if movement_allowed is "
+            "false, call arm_initialize first. This state is tracked by "
+            "the controller itself, not by remembering a past tool "
+            "result, so it survives even if nothing has moved recently."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    },
+
+    "arm_initialize": {
+        "name": "arm_initialize",
+        "description": (
+            "Mandatory one-time-per-session AR4 initialization and "
+            "calibration. Required before arm_move_joints/"
+            "arm_move_cartesian/arm_move_ext_axes will accept any "
+            "movement - those are hard-refused until this reaches the "
+            "READY state (check with arm_get_status). "
+            "Call it FIRST with operator_confirmed left false (or "
+            "omitted): this connects, validates firmware "
+            "version/model/Configured status, loads this robot's "
+            "calibrated parameters, configures the external axes, and "
+            "checks the J1-J6 limit switches - nothing moves yet. It "
+            "returns a message asking you to confirm with a human that "
+            "the workspace is clear and the platform is stationary. "
+            "Only call it AGAIN with operator_confirmed=true once that "
+            "human has actually confirmed - this second call is what "
+            "physically drives every joint to its limit switches (J9, "
+            "then J7+J8, then J2 alone, then J1+J3+J4+J5+J6, in that "
+            "fixed collision-safe order) and can take several minutes. "
+            "Calibration is invalidated automatically by a disconnect, "
+            "maintenance mode, a physical E-stop, or a failed move - "
+            "re-run this (from the start) whenever arm_get_status shows "
+            "anything other than READY."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operator_confirmed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Only set true once a human has explicitly "
+                        "confirmed the workspace is clear and the "
+                        "platform is stationary - this is what allows "
+                        "physical calibration motion to start."
+                    )
+                },
+                "include_ext_axes": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "If false, skips calibrating/configuring J7/J8/J9 "
+                        "(the dig/slide carriage) and only calibrates the "
+                        "6-DOF arm."
+                    )
+                }
             },
             "required": []
         }
