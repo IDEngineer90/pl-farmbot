@@ -444,6 +444,35 @@ void handleCommand(
 }
 
 // =====================================================
+// COMMS WATCHDOG
+// =====================================================
+// PL3.7.py's send_heartbeat() sends "H" over this same serial link every
+// ~0.2s, unconditionally, whatever MODE the UI is in (see that file's
+// autonomous_loop()) - so as long as the host process is alive and the
+// USB/serial link is up, SOME byte arrives well under this timeout, even
+// if nothing is actually driving. If NOTHING arrives for
+// WATCHDOG_TIMEOUT_MS (USB unplugged, host crashed/hung, cable fault),
+// stop both motor systems. This is independent of, and in addition to,
+// PL3.7.py's own obstacle/pulse-cap safety logic on the host side, which
+// can't protect against losing the link to this board itself.
+
+#define WATCHDOG_TIMEOUT_MS 1000UL
+
+unsigned long lastCommsMillis = 0;
+
+void checkCommsWatchdog()
+{
+  if (millis() - lastCommsMillis > WATCHDOG_TIMEOUT_MS) {
+    if (wheelsRunning) {
+      stopWheelMotors();
+    }
+    if (thirdMotorRunning) {
+      stopThirdMotor();
+    }
+  }
+}
+
+// =====================================================
 // SERIAL READER
 // =====================================================
 
@@ -451,6 +480,7 @@ void readSerialCommands()
 {
   while (Serial.available() > 0) {
     char received = Serial.read();
+    lastCommsMillis = millis();
 
     if (
       received == '\n' ||
@@ -529,6 +559,10 @@ void setup()
 
   stopWheelMotors();
   stopThirdMotor();
+
+  // Grace period before the first real watchdog check - otherwise it
+  // could fire before the host has had a chance to send anything at all.
+  lastCommsMillis = millis();
 }
 
 // =====================================================
@@ -538,6 +572,7 @@ void setup()
 void loop()
 {
   readSerialCommands();
+  checkCommsWatchdog();
 
   refreshWheelTargets();
   refreshThirdMotorTarget();
