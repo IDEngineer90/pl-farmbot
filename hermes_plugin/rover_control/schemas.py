@@ -34,19 +34,27 @@ TOOL_SCHEMAS = {
     "platform_drive": {
         "name": "platform_drive",
         "description": (
-            "Pulse the platform's wheels in one direction for a short, "
-            "BOUNDED duration (max 2 seconds, enforced by the bridge "
-            "regardless of what is requested) then auto-stop. This is a "
-            "single short pulse, not continuous driving - call it again "
-            "to keep moving, checking status/surroundings between calls. "
-            "Only takes effect in MANUAL mode."
+            "Pulse the platform's wheels in one direction for a "
+            "BOUNDED duration (max 5 seconds, enforced by the bridge "
+            "regardless of what is requested) then auto-stop. The stop "
+            "deadline is RENEWABLE, not additive: calling this again "
+            "before the previous pulse's deadline arrives slides that "
+            "deadline forward from now (and applies the newly requested "
+            "direction immediately) instead of stopping first or "
+            "stacking durations on top of what was already pending - so "
+            "repeated calls read as one continuous move, never a longer "
+            "unattended one. It still always auto-stops within 5 "
+            "seconds of the LATEST call if no further call renews it, "
+            "and obstacle detection or platform_stop can cut movement "
+            "short at any time regardless of the deadline. Only takes "
+            "effect in MANUAL mode."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "direction": {"type": "string", "enum": ["forward", "back", "left", "right"]},
-                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 2.0,
-                               "description": "Pulse length in seconds, capped at 2.0."}
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5.0,
+                               "description": "Pulse length in seconds, capped at 5.0. Call again before it expires to renew the deadline and keep moving."}
             },
             "required": ["direction"]
         }
@@ -96,14 +104,17 @@ TOOL_SCHEMAS = {
         "name": "platform_third_motor",
         "description": (
             "Pulse the third motor (digger auger) in one direction for a "
-            "short, BOUNDED duration (max 2 seconds, enforced by the "
-            "bridge). Not continuous - call again to keep it running."
+            "short, BOUNDED duration (max 5 seconds, enforced by the "
+            "bridge). Not continuous and NOT renewable like "
+            "platform_drive - calling this again starts an independent "
+            "new timer rather than sliding a shared deadline, so call "
+            "again to keep it running."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "direction": {"type": "string", "enum": ["up", "down"]},
-                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 2.0}
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5.0}
             },
             "required": ["direction"]
         }

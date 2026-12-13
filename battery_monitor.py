@@ -78,7 +78,7 @@ HIGH_TEMP_C = float(os.environ.get("BATTERY_HIGH_TEMP_C", "60.0"))
 
 # Mechanical-resistance correlation: a motion pulse's average power draw
 # compared against the rolling median of same-type/same-direction pulses.
-# KNOWN LIMITATION: with a 3s poll interval and pulses capped at 2s
+# KNOWN LIMITATION: with a 3s poll interval and pulses capped at 5s
 # (BRIDGE_MAX_PULSE_S in PL3.7.py), many individual pulses will have ZERO
 # battery samples land inside their window - this correlation is
 # best-effort and sparse, not a sample for every pulse. Shortening

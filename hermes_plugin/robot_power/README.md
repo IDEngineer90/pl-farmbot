@@ -105,7 +105,7 @@ accordingly if you want them counted.
 ## Known limitations
 
 - **Mechanical-resistance correlation is sparse.** `battery_monitor.py`
-  polls every 3s; drive/third_motor pulses are capped at 2s
+  polls every 3s; drive/third_motor pulses are capped at 5s
   (`BRIDGE_MAX_PULSE_S` in `PL3.7.py`). Many individual pulses will have
   zero battery samples land inside their window and simply aren't
   correlated - this is best-effort, not a sample for every pulse.
