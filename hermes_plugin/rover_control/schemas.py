@@ -47,7 +47,13 @@ TOOL_SCHEMAS = {
             "seconds of the LATEST call if no further call renews it, "
             "and obstacle detection or platform_stop can cut movement "
             "short at any time regardless of the deadline. Only takes "
-            "effect in MANUAL mode."
+            "effect in MANUAL mode. For ANY request phrased as a total "
+            "duration longer than one pulse (e.g. \"move forward for 11 "
+            "seconds\"), call platform_drive_timed ONCE instead of "
+            "calling this repeatedly and adding durations yourself - "
+            "chaining platform_drive calls depends on how fast you "
+            "respond and can leave real gaps between calls; "
+            "platform_drive_timed does not."
         ),
         "parameters": {
             "type": "object",
