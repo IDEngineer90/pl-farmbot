@@ -174,6 +174,49 @@ class BatteryMonitorTests(unittest.TestCase):
         state = battery_monitor._load_state()
         self.assertGreater(state["mission_wh_consumed"], 0.0)
 
+    # ------------------------------------------------------------------
+    def test_retry_backoff_is_interrupted_by_stop_event(self):
+        """A dropped connection must not make shutdown wait out the full
+        RETRY_BACKOFF_S - the backoff sleep is polled in small increments
+        and must exit as soon as stop_event is set partway through."""
+        stop_event = threading.Event()
+
+        class _FailingClient(_FakeClient):
+            def session(self_inner):
+                raise RuntimeError("connection lost")
+
+        client = _FailingClient(address=battery_monitor.BATTERY_MAC)
+        battery_monitor.BatteryClient = lambda address=None: client
+        battery_monitor.RETRY_BACKOFF_S = 30.0
+
+        def _stop_soon():
+            time.sleep(0.05)
+            stop_event.set()
+
+        threading.Thread(target=_stop_soon, daemon=True).start()
+
+        start = time.time()
+        asyncio.run(battery_monitor.main(stop_event=stop_event))
+        elapsed = time.time() - start
+
+        self.assertLess(elapsed, 5.0)
+
+    def test_repeated_start_stop_cycles_disconnect_cleanly_each_time(self):
+        """Simulates PL3.7 being closed and reopened several times without
+        a Pi reboot: each cycle must end with the fake BLE client cleanly
+        disconnected and no leftover state blocking the next run."""
+        for _ in range(3):
+            stop_event = threading.Event()
+            client = _FakeClient(address=battery_monitor.BATTERY_MAC)
+            client.readings = [_FakeStatus()]
+            client.stop_on_exit = stop_event
+            battery_monitor.BatteryClient = lambda address=None: client
+
+            asyncio.run(battery_monitor.main(stop_event=stop_event))
+
+            self.assertFalse(client.connected)
+            self.assertTrue(stop_event.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

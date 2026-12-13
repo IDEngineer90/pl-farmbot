@@ -305,6 +305,7 @@ async def main(stop_event=None):
             # read_once_async() call fails immediately and this whole loop
             # just retries the same "Not connected" error forever.
             async with client.session():
+                print(f"[battery_monitor] connected to {BATTERY_MAC}")
                 async for status in client.stream(interval_s=POLL_INTERVAL_S):
                     now = time.time()
                     gap_s = (now - last_ts) if last_ts else None
@@ -343,10 +344,15 @@ async def main(stop_event=None):
 
                     if _stop_requested():
                         break  # exits the async with -> session() disconnects cleanly
+                print("[battery_monitor] session ended, disconnecting")
         except Exception as e:
             log_fault("battery_comms", f"connection lost/error: {e}")
             print(f"[battery_monitor] {e} - retrying in {RETRY_BACKOFF_S}s")
-            await asyncio.sleep(RETRY_BACKOFF_S)
+            # Polled in small increments (rather than one asyncio.sleep(RETRY_BACKOFF_S))
+            # so a shutdown request doesn't have to wait out the whole backoff.
+            backoff_deadline = time.time() + RETRY_BACKOFF_S
+            while not _stop_requested() and time.time() < backoff_deadline:
+                await asyncio.sleep(min(0.2, backoff_deadline - time.time()))
 
     print("[battery_monitor] stop requested - disconnected")
 

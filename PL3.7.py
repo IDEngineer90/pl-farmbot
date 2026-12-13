@@ -390,6 +390,13 @@ threading.Thread(target=realsense_thread, daemon=True).start()
 # the rover's actual movement/camera/mission systems have nothing to do
 # with battery telemetry and shouldn't go down because of it.
 _battery_stop_event = threading.Event()
+_battery_thread_obj = None
+# How long on_close() waits for the battery thread's asyncio loop to reach
+# session()'s finally (which calls disconnect()) before giving up and
+# exiting anyway - generous enough to cover one in-flight BLE connect()
+# (up to 10s, see litime_ble's own timeout) plus a disconnect, but bounded
+# so a stuck adapter can never hang application shutdown forever.
+BATTERY_SHUTDOWN_JOIN_TIMEOUT_S = 15.0
 try:
     import battery_monitor
 except Exception as e:
@@ -400,6 +407,7 @@ except Exception as e:
 def _battery_thread():
     if battery_monitor is None:
         return
+    print(">> [battery] monitoring thread starting")
     try:
         asyncio.run(battery_monitor.main(stop_event=_battery_stop_event))
     except Exception as e:
@@ -408,10 +416,13 @@ def _battery_thread():
         # unexpected failure still can't take this thread's exception into
         # the Tkinter main thread.
         print(f">> [battery] monitoring thread exited: {e}")
+    finally:
+        print(">> [battery] monitoring thread stopped")
 
 
-if battery_monitor is not None:
-    threading.Thread(target=_battery_thread, daemon=True).start()
+if battery_monitor is not None and (_battery_thread_obj is None or not _battery_thread_obj.is_alive()):
+    _battery_thread_obj = threading.Thread(target=_battery_thread, daemon=True)
+    _battery_thread_obj.start()
 
 # ================= ARDUINO COMMS-WATCHDOG POLLING =================
 # The base Arduino's own comms watchdog (IDGPMotorAccelWithDigger_v2.ino's
@@ -1586,8 +1597,13 @@ threading.Thread(target=autonomous_loop, daemon=True).start()
 def on_close():
     global RUNNING
     RUNNING = False
+    stop()  # robot movement first, before waiting on battery thread cleanup below
     _battery_stop_event.set()
-    stop()
+    if _battery_thread_obj is not None:
+        _battery_thread_obj.join(timeout=BATTERY_SHUTDOWN_JOIN_TIMEOUT_S)
+        if _battery_thread_obj.is_alive():
+            print(">> [battery] monitoring thread did not stop within "
+                  f"{BATTERY_SHUTDOWN_JOIN_TIMEOUT_S}s; exiting anyway")
     try:
         arduino.close()
     except Exception:
