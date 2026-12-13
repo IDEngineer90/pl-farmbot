@@ -542,27 +542,58 @@ bool handleCommand(
 // JSON COMMAND HANDLER (new in v2.0)
 // =====================================================
 
-void sendStatus()
+// Non-blocking status reply. get_status is polled by PL3.7.py every ~2s
+// during normal operation (see COMMS WATCHDOG above) - the ~150 bytes this
+// reply used to Serial.print() directly take ~150ms to drain at 9600 baud,
+// but the AVR's Serial TX ring buffer is only 64 bytes, so printing it
+// synchronously blocked inside readSerialCommands() (called at the top of
+// loop(), BEFORE motorA.run()/motorB.run()) for up to ~100ms EVERY poll -
+// a real, periodic stepping gap diagnosed as the platform's recurring
+// movement jiggle, not a comms delay. queueStatus() builds the reply into
+// a buffer once; pumpStatusOutput() drains a few bytes at a time, bounded
+// by Serial.availableForWrite(), called every loop() iteration so run()
+// is never starved waiting for it.
+#define STATUS_BUF_SIZE 160
+char statusBuf[STATUS_BUF_SIZE];
+uint8_t statusLen = 0;
+uint8_t statusSent = 0;
+
+void queueStatus()
 {
-  Serial.print(F("{\"msg\":\"status\",\"wheels_running\":"));
-  Serial.print(wheelsRunning ? "true" : "false");
-  Serial.print(F(",\"dirA\":"));
-  Serial.print(directionA);
-  Serial.print(F(",\"dirB\":"));
-  Serial.print(directionB);
-  Serial.print(F(",\"third_motor_running\":"));
-  Serial.print(thirdMotorRunning ? "true" : "false");
-  Serial.print(F(",\"third_speed\":"));
-  Serial.print(thirdMotorSpeed);
-  Serial.print(F(",\"precision\":"));
-  Serial.print(precisionMode ? "true" : "false");
-  // See COMMS WATCHDOG above - PL3.7.py polls this to notice a trip and
-  // log it (fault_log.py / robot_get_fault_history), then sends
-  // {"cmd":"clear_watchdog"} to acknowledge it so it isn't re-reported
-  // on every subsequent poll.
-  Serial.print(F(",\"watchdog_tripped\":"));
-  Serial.print(watchdogTripped ? "true" : "false");
-  Serial.println(F("}"));
+  char speedBuf[12];
+  dtostrf(thirdMotorSpeed, 0, 2, speedBuf);
+
+  int n = snprintf(statusBuf, STATUS_BUF_SIZE,
+    "{\"msg\":\"status\",\"wheels_running\":%s,\"dirA\":%d,\"dirB\":%d,"
+    "\"third_motor_running\":%s,\"third_speed\":%s,\"precision\":%s,"
+    "\"watchdog_tripped\":%s}\n",
+    wheelsRunning ? "true" : "false",
+    (int)directionA, (int)directionB,
+    thirdMotorRunning ? "true" : "false",
+    speedBuf,
+    precisionMode ? "true" : "false",
+    watchdogTripped ? "true" : "false");
+
+  if (n < 0) {
+    n = 0;
+  } else if (n >= STATUS_BUF_SIZE) {
+    n = STATUS_BUF_SIZE - 1;
+  }
+  statusLen = (uint8_t)n;
+  statusSent = 0;
+}
+
+void pumpStatusOutput()
+{
+  if (statusSent >= statusLen) {
+    return;
+  }
+  int avail = Serial.availableForWrite();
+  while (avail > 0 && statusSent < statusLen) {
+    Serial.write((uint8_t)statusBuf[statusSent]);
+    statusSent++;
+    avail--;
+  }
 }
 
 // Returns true if "cmd" matched a known command name - independent of
@@ -627,7 +658,7 @@ bool handleJsonCommand(JsonDocument &doc)
     }
   }
   else if (strcmp(cmd, "get_status") == 0) {
-    sendStatus();
+    queueStatus();
   }
   else if (strcmp(cmd, "clear_watchdog") == 0) {
     watchdogTripped = false;
@@ -808,4 +839,8 @@ void loop()
   if (thirdMotorRunning) {
     motorC.run();
   }
+
+  // Non-blocking: drains whatever of a queued get_status reply fits
+  // without blocking - see queueStatus()/pumpStatusOutput() above.
+  pumpStatusOutput();
 }
