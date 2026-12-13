@@ -84,7 +84,15 @@ BASE_SAFE_DISTANCE = 0.60
 STOP_DISTANCE = 0.25
 WAYPOINT_RADIUS = 0.20
 
-from obstacle_stop import should_emergency_stop
+from obstacle_stop import should_emergency_stop, ObstacleDebouncer
+
+# camera_sections_4 takes the MINIMUM valid pixel per zone, so a single
+# noisy/near-zero pixel in one frame can trip should_emergency_stop() on
+# its own - require it to persist for a few consecutive visualization_tick()
+# calls (~100ms at 33ms/tick) before actually stopping manual/bridge
+# driving, so a one-frame sensor glitch doesn't jiggle the robot to a stop.
+OBSTACLE_STOP_DEBOUNCE_TICKS = 3
+_obstacle_debouncer = ObstacleDebouncer(OBSTACLE_STOP_DEBOUNCE_TICKS)
 
 MODE = "MANUAL"
 RUNNING = True
@@ -1292,7 +1300,7 @@ def visualization_tick():
         # obstacle check at all before this; AUTO mode already has its
         # own (richer) copy inside autonomous_loop(), this is a second,
         # independent backstop for it, not a replacement.
-        if should_emergency_stop(Cd, closest_roi, STOP_DISTANCE):
+        if _obstacle_debouncer.update(should_emergency_stop(Cd, closest_roi, STOP_DISTANCE)):
             _drive_pulse.cancel()
             stop()
 

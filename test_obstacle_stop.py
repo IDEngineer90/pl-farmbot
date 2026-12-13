@@ -5,7 +5,7 @@
 
 import unittest
 
-from obstacle_stop import should_emergency_stop
+from obstacle_stop import ObstacleDebouncer, should_emergency_stop
 
 
 class ShouldEmergencyStopTests(unittest.TestCase):
@@ -29,6 +29,38 @@ class ShouldEmergencyStopTests(unittest.TestCase):
     def test_takes_the_closer_of_the_two_readings(self):
         self.assertTrue(should_emergency_stop(5.0, 0.05, stop_distance=0.25))
         self.assertFalse(should_emergency_stop(5.0, 5.0, stop_distance=0.25))
+
+
+class ObstacleDebouncerTests(unittest.TestCase):
+    def test_single_hit_does_not_stop(self):
+        d = ObstacleDebouncer(required_consecutive_hits=3)
+        self.assertFalse(d.update(True))
+        self.assertFalse(d.update(True))
+
+    def test_required_consecutive_hits_triggers_stop(self):
+        d = ObstacleDebouncer(required_consecutive_hits=3)
+        d.update(True)
+        d.update(True)
+        self.assertTrue(d.update(True))
+
+    def test_a_clear_reading_resets_the_streak(self):
+        d = ObstacleDebouncer(required_consecutive_hits=3)
+        d.update(True)
+        d.update(True)
+        d.update(False)  # a single noisy-frame glitch clearing must not carry over
+        self.assertFalse(d.update(True))
+        self.assertFalse(d.update(True))
+        self.assertTrue(d.update(True))
+
+    def test_stays_true_while_still_too_close(self):
+        d = ObstacleDebouncer(required_consecutive_hits=2)
+        d.update(True)
+        self.assertTrue(d.update(True))
+        self.assertTrue(d.update(True))
+
+    def test_required_hits_of_one_stops_immediately(self):
+        d = ObstacleDebouncer(required_consecutive_hits=1)
+        self.assertTrue(d.update(True))
 
 
 if __name__ == "__main__":
