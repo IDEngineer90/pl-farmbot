@@ -393,14 +393,55 @@ void setThirdMotorSpeed(
 }
 
 // =====================================================
+// COMMS WATCHDOG
+// =====================================================
+// PL3.7.py's send_heartbeat() sends "H" over this same serial link every
+// ~0.2s, unconditionally, whatever MODE the UI is in (see that file's
+// autonomous_loop()) - so as long as the host process is alive and the
+// USB/serial link is up, a recognized command arrives well under this
+// timeout, even if nothing is actually driving. Only commands actually
+// recognized by handleCommand()/handleJsonCommand() reset this (see
+// processLine() below and this file's own returns) - unrecognized/
+// malformed input (line noise, a flaky connection, wrong baud, bad JSON)
+// does NOT count as proof the host is alive. If nothing recognized
+// arrives for WATCHDOG_TIMEOUT_MS (USB unplugged, host crashed/hung,
+// cable fault, or a badly corrupted link), stop both motor systems and
+// latch watchdogTripped so the host can detect it happened via
+// get_status - see sendStatus() below. This is independent of, and in
+// addition to, PL3.7.py's own obstacle/pulse-cap safety logic on the
+// host side, which can't protect against losing the link to this board
+// itself. Same as the v1 (non-JSON) sketch - kept in sync with it
+// deliberately.
+
+#define WATCHDOG_TIMEOUT_MS 1000UL
+
+unsigned long lastCommsMillis = 0;
+bool watchdogTripped = false;
+
+void checkCommsWatchdog()
+{
+  if (millis() - lastCommsMillis > WATCHDOG_TIMEOUT_MS) {
+    if (wheelsRunning) {
+      stopWheelMotors();
+      watchdogTripped = true;
+    }
+    if (thirdMotorRunning) {
+      stopThirdMotor();
+      watchdogTripped = true;
+    }
+  }
+}
+
+// =====================================================
 // LEGACY SINGLE-LETTER COMMAND HANDLER (unchanged)
 // =====================================================
 
-void handleCommand(
+bool handleCommand(
   char command
 )
 {
   command = toupper(command);
+  bool recognized = true;
 
   switch (command) {
 
@@ -474,15 +515,27 @@ void handleCommand(
       Serial.println("PLBASE");
       break;
 
-    // 'P' (precision) and 'H' (heartbeat) are deliberately NOT handled
-    // here - same as before v2.0. Precision now has a real implementation,
-    // but only via the JSON {"cmd":"set_precision",...} command below;
-    // the single-letter 'P' stays a no-op to avoid guessing which legacy
-    // caller might still rely on it being silently ignored.
+    // -------------------------------------------------
+    // HEARTBEAT (see COMMS WATCHDOG above) - intentionally a no-op
+    // otherwise, same as before this case existed, but must be
+    // explicitly recognized so it counts as proof the host is alive.
+    // -------------------------------------------------
+
+    case 'H':
+      break;
+
+    // 'P' (precision) is deliberately NOT handled here - same as before
+    // v2.0. Precision now has a real implementation, but only via the
+    // JSON {"cmd":"set_precision",...} command below; the single-letter
+    // 'P' stays a no-op to avoid guessing which legacy caller might
+    // still rely on it being silently ignored.
 
     default:
+      recognized = false;
       break;
   }
+
+  return recognized;
 }
 
 // =====================================================
@@ -503,14 +556,26 @@ void sendStatus()
   Serial.print(thirdMotorSpeed);
   Serial.print(F(",\"precision\":"));
   Serial.print(precisionMode ? "true" : "false");
+  // See COMMS WATCHDOG above - PL3.7.py polls this to notice a trip and
+  // log it (fault_log.py / robot_get_fault_history), then sends
+  // {"cmd":"clear_watchdog"} to acknowledge it so it isn't re-reported
+  // on every subsequent poll.
+  Serial.print(F(",\"watchdog_tripped\":"));
+  Serial.print(watchdogTripped ? "true" : "false");
   Serial.println(F("}"));
 }
 
-void handleJsonCommand(JsonDocument &doc)
+// Returns true if "cmd" matched a known command name - independent of
+// whether that command's own sub-fields (e.g. "dir") were valid, since
+// the point is "the host sent something comprehensible", not "the
+// command was fully actionable". Used by processLine() to decide
+// whether this counts towards the comms watchdog (see COMMS WATCHDOG
+// above) - a missing/unknown "cmd" does not.
+bool handleJsonCommand(JsonDocument &doc)
 {
   const char *cmd = doc["cmd"];
   if (!cmd) {
-    return;
+    return false;
   }
 
   if (strcmp(cmd, "hello") == 0) {
@@ -518,11 +583,12 @@ void handleJsonCommand(JsonDocument &doc)
   }
   else if (strcmp(cmd, "drive") == 0) {
     const char *dir = doc["dir"];
-    if (!dir) return;
-    if (strcmp(dir, "forward") == 0) startWheelMotors(1, -1);
-    else if (strcmp(dir, "back") == 0) startWheelMotors(-1, 1);
-    else if (strcmp(dir, "left") == 0) startWheelMotors(-1, -1);
-    else if (strcmp(dir, "right") == 0) startWheelMotors(1, 1);
+    if (dir) {
+      if (strcmp(dir, "forward") == 0) startWheelMotors(1, -1);
+      else if (strcmp(dir, "back") == 0) startWheelMotors(-1, 1);
+      else if (strcmp(dir, "left") == 0) startWheelMotors(-1, -1);
+      else if (strcmp(dir, "right") == 0) startWheelMotors(1, 1);
+    }
   }
   else if (strcmp(cmd, "stop") == 0) {
     // Unified stop - halts BOTH wheels and third motor. The old protocol
@@ -538,16 +604,18 @@ void handleJsonCommand(JsonDocument &doc)
   }
   else if (strcmp(cmd, "third_motor") == 0) {
     const char *dir = doc["dir"];
-    if (!dir) return;
-    if (strcmp(dir, "up") == 0) startThirdMotor(1);
-    else if (strcmp(dir, "down") == 0) startThirdMotor(-1);
+    if (dir) {
+      if (strcmp(dir, "up") == 0) startThirdMotor(1);
+      else if (strcmp(dir, "down") == 0) startThirdMotor(-1);
+    }
   }
   else if (strcmp(cmd, "set_third_speed") == 0) {
     const char *speed = doc["speed"];
-    if (!speed) return;
-    if (strcmp(speed, "slow") == 0) setThirdMotorSpeed(THIRD_SPEED_SLOW);
-    else if (strcmp(speed, "medium") == 0) setThirdMotorSpeed(THIRD_SPEED_MEDIUM);
-    else if (strcmp(speed, "fast") == 0) setThirdMotorSpeed(THIRD_SPEED_FAST);
+    if (speed) {
+      if (strcmp(speed, "slow") == 0) setThirdMotorSpeed(THIRD_SPEED_SLOW);
+      else if (strcmp(speed, "medium") == 0) setThirdMotorSpeed(THIRD_SPEED_MEDIUM);
+      else if (strcmp(speed, "fast") == 0) setThirdMotorSpeed(THIRD_SPEED_FAST);
+    }
   }
   else if (strcmp(cmd, "set_precision") == 0) {
     precisionMode = doc["on"] | false;
@@ -561,8 +629,16 @@ void handleJsonCommand(JsonDocument &doc)
   else if (strcmp(cmd, "get_status") == 0) {
     sendStatus();
   }
-  // Unrecognized "cmd" values are silently ignored, matching the legacy
-  // handler's own default:break; behavior rather than erroring.
+  else if (strcmp(cmd, "clear_watchdog") == 0) {
+    watchdogTripped = false;
+  }
+  else {
+    // Unrecognized "cmd" values are silently ignored, matching the
+    // legacy handler's own default:break; behavior rather than erroring.
+    return false;
+  }
+
+  return true;
 }
 
 // =====================================================
@@ -593,58 +669,32 @@ void processLine(char *line, uint8_t len)
   }
 
   if (len == 1) {
-    handleCommand(line[0]);
+    if (handleCommand(line[0])) {
+      lastCommsMillis = millis();
+    }
     return;
   }
 
   if (line[0] == '{') {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, line, len);
-    if (!err) {
-      handleJsonCommand(doc);
+    if (!err && handleJsonCommand(doc)) {
+      lastCommsMillis = millis();
     }
-    // Malformed JSON is silently dropped - no error reply, matching the
-    // legacy protocol's own silence on unrecognized input.
+    // Malformed JSON, or JSON with an unrecognized "cmd", is silently
+    // dropped - no error reply, matching the legacy protocol's own
+    // silence on unrecognized input - and does not reset the watchdog.
   }
 
-  // Multi-character, non-JSON, non-single-letter lines are ignored.
-}
-
-// =====================================================
-// COMMS WATCHDOG
-// =====================================================
-// PL3.7.py's send_heartbeat() sends "H" over this same serial link every
-// ~0.2s, unconditionally, whatever MODE the UI is in (see that file's
-// autonomous_loop()) - so as long as the host process is alive and the
-// USB/serial link is up, SOME byte arrives well under this timeout, even
-// if nothing is actually driving. If NOTHING arrives for
-// WATCHDOG_TIMEOUT_MS (USB unplugged, host crashed/hung, cable fault),
-// stop both motor systems. This is independent of, and in addition to,
-// PL3.7.py's own obstacle/pulse-cap safety logic on the host side, which
-// can't protect against losing the link to this board itself. Same as
-// the v1 (non-JSON) sketch - kept in sync with it deliberately.
-
-#define WATCHDOG_TIMEOUT_MS 1000UL
-
-unsigned long lastCommsMillis = 0;
-
-void checkCommsWatchdog()
-{
-  if (millis() - lastCommsMillis > WATCHDOG_TIMEOUT_MS) {
-    if (wheelsRunning) {
-      stopWheelMotors();
-    }
-    if (thirdMotorRunning) {
-      stopThirdMotor();
-    }
-  }
+  // Multi-character, non-JSON, non-single-letter lines are ignored, and
+  // likewise do not reset the comms watchdog (see COMMS WATCHDOG above) -
+  // garbage/corrupted data shouldn't look like proof the host is alive.
 }
 
 void readSerialCommands()
 {
   while (Serial.available() > 0) {
     char received = (char)Serial.read();
-    lastCommsMillis = millis();
 
     if (received == '\n' || received == '\r') {
       if (lineLen > 0) {

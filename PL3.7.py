@@ -129,7 +129,12 @@ cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
 
 # ================= SERIAL =================
 
-arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+# timeout=0.3, not the original 1.0 - bounds how long _poll_arduino_watchdog's
+# readline() can hold _serial_lock (shared with every send()/stop()/
+# send_heartbeat() write) when a reply is slow/missing (e.g. v1 firmware,
+# which never replies to the JSON get_status query at all). 0.3s is still
+# generous for a microcontroller reply over a local USB connection.
+arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3)
 time.sleep(2)
 
 last_cmd = None
@@ -221,7 +226,7 @@ def exit_maintenance():
     with _serial_lock:
         if not maintenance_mode:
             return {"msg": "ack", "already": True}
-        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=1)
+        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3)
         time.sleep(2)  # holds _serial_lock for the settle - autonomous_loop()'s heartbeat just waits, doesn't crash
         maintenance_mode = False
         return {"msg": "ack"}
@@ -407,6 +412,44 @@ def _battery_thread():
 
 if battery_monitor is not None:
     threading.Thread(target=_battery_thread, daemon=True).start()
+
+# ================= ARDUINO COMMS-WATCHDOG POLLING =================
+# The base Arduino's own comms watchdog (IDGPMotorAccelWithDigger_v2.ino's
+# COMMS WATCHDOG section) can stop the motors on its own if this process
+# ever stops sending recognized commands - but PL3.7.py otherwise never
+# reads anything back from `arduino` (every other use is a bare
+# arduino.write()), so without this, nothing here would ever learn that
+# happened. Polls get_status periodically; on a trip, logs it once via
+# fault_log.py (same place battery/AR4-arm faults go, surfaced through
+# Hermes' robot_get_fault_history) and sends clear_watchdog so the same
+# trip isn't re-reported on every following poll. Requires v2 firmware -
+# see arduino_watchdog.py's header for what happens against v1.
+from arduino_watchdog import check_watchdog_status
+
+ARDUINO_WATCHDOG_POLL_S = 2.0
+
+def _poll_arduino_watchdog():
+    while RUNNING:
+        time.sleep(ARDUINO_WATCHDOG_POLL_S)
+        if maintenance_mode:
+            continue
+        try:
+            with _serial_lock:
+                if maintenance_mode:
+                    continue
+                arduino.reset_input_buffer()
+                arduino.write(b'{"cmd":"get_status"}\n')
+                line = arduino.readline().decode(errors="replace").strip()
+                if check_watchdog_status(line):
+                    log_fault("arduino_watchdog", "comms watchdog stopped the base Arduino's motors")
+                    arduino.write(b'{"cmd":"clear_watchdog"}\n')
+        except Exception as e:
+            # A serial hiccup here must not take down this thread or
+            # anything else - same stance as every other background loop
+            # in this file (realsense_thread, the battery thread, etc.).
+            print(f">> [arduino_watchdog] poll failed: {e}")
+
+threading.Thread(target=_poll_arduino_watchdog, daemon=True).start()
 
 _eye_in_hand_frame_id = 0
 
