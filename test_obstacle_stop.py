@@ -5,7 +5,7 @@
 
 import unittest
 
-from obstacle_stop import ObstacleDebouncer, should_emergency_stop
+from obstacle_stop import ObstacleDebouncer, is_frame_stale, should_emergency_stop
 
 
 class ShouldEmergencyStopTests(unittest.TestCase):
@@ -61,6 +61,20 @@ class ObstacleDebouncerTests(unittest.TestCase):
     def test_required_hits_of_one_stops_immediately(self):
         d = ObstacleDebouncer(required_consecutive_hits=1)
         self.assertTrue(d.update(True))
+
+
+class IsFrameStaleTests(unittest.TestCase):
+    def test_missing_frame_timestamp_is_stale(self):
+        self.assertTrue(is_frame_stale(None, now=100.0, max_age_s=1.0))
+
+    def test_fresh_frame_is_not_stale(self):
+        self.assertFalse(is_frame_stale(99.5, now=100.0, max_age_s=1.0))
+
+    def test_frame_older_than_max_age_is_stale(self):
+        self.assertTrue(is_frame_stale(98.0, now=100.0, max_age_s=1.0))
+
+    def test_exactly_at_max_age_is_not_stale(self):
+        self.assertFalse(is_frame_stale(99.0, now=100.0, max_age_s=1.0))
 
 
 if __name__ == "__main__":

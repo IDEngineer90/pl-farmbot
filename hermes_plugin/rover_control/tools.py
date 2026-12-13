@@ -256,6 +256,18 @@ def platform_drive(args, **kw):
         return _error(str(e))
 
 
+def platform_drive_timed(args, **kw):
+    try:
+        reply = _bridge_call({
+            "cmd": "drive_timed",
+            "dir": args["direction"],
+            "duration_s": args.get("duration_s", 1.0),
+        })
+        return _ok(reply)
+    except Exception as e:
+        return _error(str(e))
+
+
 def platform_stop(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "stop"}))

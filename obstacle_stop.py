@@ -14,6 +14,14 @@ def should_emergency_stop(center_dist, closest_roi, stop_distance):
     return min(center_dist, closest_roi) < stop_distance
 
 
+def is_frame_stale(frame_ts, now, max_age_s):
+    """True if the last depth frame is missing or too old to trust - a
+    stalled camera feed (disconnect, pipeline hang, dead capture thread)
+    would otherwise leave the obstacle tripwire evaluating the same old
+    frame forever, with no indication anything is wrong."""
+    return frame_ts is None or (now - frame_ts) > max_age_s
+
+
 class ObstacleDebouncer:
     """Requires should_emergency_stop() to read True for several
     consecutive ticks before actually calling for a stop. camera_sections_4

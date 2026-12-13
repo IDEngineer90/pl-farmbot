@@ -60,6 +60,41 @@ TOOL_SCHEMAS = {
         }
     },
 
+    "platform_drive_timed": {
+        "name": "platform_drive_timed",
+        "description": (
+            "Drive the platform continuously in one direction for up to "
+            "18 seconds in ONE call. Unlike platform_drive (a single "
+            "bounded pulse you must re-call to extend, and whose "
+            "duration you'd otherwise have to add up yourself across "
+            "several calls - which OVERCOUNTS whenever renewed pulses "
+            "overlap), this starts a deterministic LOCAL controller on "
+            "the robot that keeps the movement going on its own, "
+            "renewing well ahead of each internal pulse's own expiry, "
+            "against a single absolute time deadline set up front - NOT "
+            "dependent on how fast you call it or respond. Use this "
+            "instead of calling platform_drive repeatedly for one long "
+            "move. It still obeys every existing safety mechanism "
+            "(obstacle detection, platform_stop/robot_stop, mode "
+            "changes, maintenance mode) - any of those ends this "
+            "request's movement immediately and PERMANENTLY; it will "
+            "NOT resume on its own afterward, even if the condition "
+            "that stopped it clears - call platform_drive_timed again "
+            "if you want to try the rest of the move. Calling this "
+            "again before the current one finishes replaces it (does "
+            "not run two at once). Only takes effect in MANUAL mode."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["forward", "back", "left", "right"]},
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 18.0,
+                               "description": "Total continuous movement time in seconds, up to 18.0 - one absolute deadline, not a per-call pulse length."}
+            },
+            "required": ["direction"]
+        }
+    },
+
     "platform_stop": {
         "name": "platform_stop",
         "description": "Immediately stop the platform's wheels.",

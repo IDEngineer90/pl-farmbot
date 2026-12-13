@@ -84,7 +84,7 @@ BASE_SAFE_DISTANCE = 0.60
 STOP_DISTANCE = 0.25
 WAYPOINT_RADIUS = 0.20
 
-from obstacle_stop import should_emergency_stop, ObstacleDebouncer
+from obstacle_stop import should_emergency_stop, ObstacleDebouncer, is_frame_stale
 
 # camera_sections_4 takes the MINIMUM valid pixel per zone, so a single
 # noisy/near-zero pixel in one frame can trip should_emergency_stop() on
@@ -93,6 +93,16 @@ from obstacle_stop import should_emergency_stop, ObstacleDebouncer
 # driving, so a one-frame sensor glitch doesn't jiggle the robot to a stop.
 OBSTACLE_STOP_DEBOUNCE_TICKS = 3
 _obstacle_debouncer = ObstacleDebouncer(OBSTACLE_STOP_DEBOUNCE_TICKS)
+
+# Sticky obstacle-trip flag for platform_drive_timed's local controller
+# (see TimedDrive/_timed_drive_is_safe below): a plain "drive" pulse has no
+# background renewal loop to defeat the obstacle stop above, but a
+# TimedDrive does - without this, it would just renew the pulse again on
+# its very next cycle and undo the obstacle stop. Set the instant the
+# debounced check trips; only cleared by a fresh drive/drive_timed command
+# (an explicit new request), never automatically once the obstacle clears -
+# "a stopped or interrupted movement must remain canceled".
+_obstacle_tripped_event = threading.Event()
 
 MODE = "MANUAL"
 RUNNING = True
@@ -180,10 +190,14 @@ def send(cmd: str):
         if cmd != last_cmd:
             arduino.write((cmd + "\n").encode())
             last_cmd = cmd
-            print(">>", cmd)
+            print(f"{time.time():.3f} >> {cmd}")
+            _log_motion_event("send", cmd=cmd)
 
-def stop():
-    """Stop only once."""
+def stop(reason="unspecified"):
+    """Stop only once. `reason` is diagnostic-only (which caller decided
+    to stop and why - obstacle, explicit stop, mode toggle, maintenance,
+    a timed-drive deadline/cancel/unsafe-check, etc.) - logged so a stop
+    can be traced back to its cause after the fact."""
     global last_cmd
     with _serial_lock:
         if maintenance_mode:
@@ -191,7 +205,15 @@ def stop():
         if last_cmd != "S":
             arduino.write(b"S\n")
             last_cmd = "S"
-            print(">> S")
+            print(f"{time.time():.3f} >> S  (reason={reason})")
+            _log_motion_event("stop", reason=reason)
+
+# Arduino's own comms watchdog trips at WATCHDOG_TIMEOUT_MS=1000ms - a gap
+# this much beyond the intended ~0.2s cadence means autonomous_loop()'s
+# thread was delayed (GC pause, _serial_lock contention from the watchdog
+# poll, etc.) and is worth knowing about well before it could ever get
+# close to actually tripping the Arduino's watchdog.
+HEARTBEAT_DELAY_WARN_S = 0.5
 
 def send_heartbeat():
     """Heartbeat without breaking command de-bounce."""
@@ -199,7 +221,10 @@ def send_heartbeat():
     with _serial_lock:
         if maintenance_mode:
             return
-        if time.time() - last_heartbeat > 0.2:
+        gap = time.time() - last_heartbeat
+        if gap > 0.2:
+            if gap > HEARTBEAT_DELAY_WARN_S:
+                _log_motion_event("heartbeat_delayed", gap_s=round(gap, 3))
             arduino.write(b"H\n")
             last_heartbeat = time.time()
 
@@ -218,12 +243,15 @@ def enter_maintenance():
         # it once this flag flips), so both motors must be stopped HERE,
         # explicitly, before the port closes - not left to a scheduled
         # callback that maintenance mode itself would then suppress.
-        stop()      # wheels - reentrant, safe under the same lock
+        stop(reason="enter_maintenance")  # wheels - reentrant, safe under the same lock
         send("X")   # third motor/auger - same reasoning, same lock
-        # Also drop any pending drive-pulse renewal - otherwise a drive
-        # command right after exit_maintenance() would see the stale
-        # deadline and treat it as already running, cutting the real new
-        # pulse's window short (or reporting a confusing duration).
+        # Also drop any pending drive-pulse renewal/timed-drive controller -
+        # otherwise a drive command right after exit_maintenance() would see
+        # a stale deadline and treat it as already running, cutting the real
+        # new pulse's window short (or reporting a confusing duration), and
+        # a still-running TimedDrive would keep trying to renew against a
+        # closed port.
+        _cancel_active_timed_drive()
         _drive_pulse.cancel()
         arduino.close()
         maintenance_mode = True
@@ -351,7 +379,16 @@ if right_serial is not None:
 
 latest_left = None
 latest_right = None
+latest_frame_ts = None  # time.time() of the last successful frame grab - see MAX_FRAME_AGE_S
 frame_lock = threading.Lock()
+
+# If the depth feed stalls (camera disconnect, pipeline hang, realsense_thread
+# stuck/dead) without this, visualization_tick()/autonomous_loop() would keep
+# evaluating the obstacle tripwire against the SAME stale frame forever,
+# silently driving with no real obstacle protection at all. 1.0s is well
+# above the camera's native ~33ms frame interval - a feed that's actually
+# alive never gets anywhere close to it.
+MAX_FRAME_AGE_S = 1.0
 
 # Held around every wait_for_frames() call on the LEFT pipeline AND
 # around get_latest_eye_in_hand_frame()'s stop/restart-with-color dance,
@@ -361,7 +398,7 @@ frame_lock = threading.Lock()
 camera_reconfig_lock = threading.Lock()
 
 def realsense_thread():
-    global latest_left, latest_right, RUNNING
+    global latest_left, latest_right, latest_frame_ts, RUNNING
     while RUNNING:
         try:
             with camera_reconfig_lock:
@@ -378,6 +415,7 @@ def realsense_thread():
             with frame_lock:
                 latest_left = arrL
                 latest_right = arrR
+                latest_frame_ts = time.time()
 
         except Exception:
             time.sleep(0.01)
@@ -456,11 +494,15 @@ def _poll_arduino_watchdog():
             with _serial_lock:
                 if maintenance_mode:
                     continue
+                t0 = time.monotonic()
                 arduino.reset_input_buffer()
                 arduino.write(b'{"cmd":"get_status"}\n')
                 line = arduino.readline().decode(errors="replace").strip()
+                latency_s = time.monotonic() - t0
+                _log_motion_event("watchdog_poll", latency_s=round(latency_s, 3), got_reply=bool(line))
                 if check_watchdog_status(line):
                     log_fault("arduino_watchdog", "comms watchdog stopped the base Arduino's motors")
+                    _log_motion_event("watchdog_tripped")
                     arduino.write(b'{"cmd":"clear_watchdog"}\n')
         except Exception as e:
             # A serial hiccup here must not take down this thread or
@@ -737,7 +779,9 @@ def toggle_mode():
     global MODE
     MODE = "AUTO" if MODE == "MANUAL" else "MANUAL"
     mode_label.config(text=f"Mode: {MODE}")
-    stop()
+    _cancel_active_timed_drive()
+    _drive_pulse.cancel()
+    stop(reason="mode_toggle")
 
 tk.Button(root, text="Toggle AUTO / MANUAL", width=25, command=toggle_mode).pack(pady=5)
 
@@ -840,10 +884,57 @@ def _log_motion_pulse(pulse_type, direction, duration):
     except Exception:
         pass  # logging must never block/break the actual motion command
 
+# Command-lifecycle diagnostic log - separate file from MOTION_LOG_FILE
+# (which battery_monitor.py's pulse correlation parses with a specific
+# schema - ts_start/ts_end/type/direction/duration_s per SCHEDULED pulse,
+# not touched here) since this instead records what ACTUALLY happened and
+# why: every real direction/stop command sent to the Arduino, with a
+# reason for every stop, plus the watchdog poll's own measured serial
+# round-trip latency - the evidence needed to tell a missed renewal, an
+# obstacle trip, a watchdog trip, or an Arduino-side stepping stall apart
+# after the fact, instead of guessing.
+MOTION_EVENTS_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motion_events.jsonl")
+
+def _log_motion_event(event, **fields):
+    try:
+        record = {"ts": time.time(), "event": event}
+        record.update(fields)
+        with open(MOTION_EVENTS_LOG_FILE, "a") as f:
+            f.write(json.dumps(record) + "\n")
+    except Exception:
+        pass  # logging must never block/break the actual motion command
+
 # Renewable (not accumulating) drive-pulse deadline - see drive_pulse.py
 # for why this logic lives in its own module and the full reasoning.
 from drive_pulse import DrivePulse
-_drive_pulse = DrivePulse(send, stop, BRIDGE_MAX_PULSE_S)
+_drive_pulse = DrivePulse(send, lambda: stop(reason="drive_pulse_expired"), BRIDGE_MAX_PULSE_S)
+
+# ---- platform_drive_timed: one deterministic local controller for one
+# continuous drive request up to TIMED_DRIVE_MAX_S, independent of how
+# fast the caller (Hermes agent) can issue renewal calls of its own - see
+# timed_drive.py for the full reasoning. Reuses _drive_pulse/stop() as its
+# underlying bounded pulse/stop action, so every existing safety net
+# (obstacle debounce, Arduino comms watchdog, send()'s de-dup) still
+# applies unchanged; this only adds the renewal scheduling on top.
+from timed_drive import TimedDrive
+
+TIMED_DRIVE_MAX_S = 18.0
+TIMED_DRIVE_RENEW_INTERVAL_S = 2.0  # well under BRIDGE_MAX_PULSE_S - renews with margin to spare
+
+_timed_drive_lock = threading.Lock()
+_active_timed_drive = None
+
+def _cancel_active_timed_drive():
+    """Ends whatever TimedDrive is currently running, if any - called by
+    every path that must immediately terminate movement (explicit stop,
+    obstacle trip, maintenance mode, mode toggle) so a still-renewing
+    timed drive can't undo that stop on its own next cycle."""
+    with _timed_drive_lock:
+        if _active_timed_drive is not None:
+            _active_timed_drive.cancel()
+
+def _timed_drive_is_safe():
+    return RUNNING and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
 
 # Cross-process signal to battery_monitor.py (a separate OS process - see
 # that file's header for why it isn't imported here) that a mission has
@@ -1006,7 +1097,7 @@ def _handle_control_command(doc):
     # unlikely. `arduino` is closed during maintenance - any of these would
     # throw on arduino.write() anyway, but this returns a clear reason
     # instead of a raw "I/O operation on closed file" traceback.
-    if maintenance_mode and cmd in ("drive", "stop", "third_motor", "set_precision"):
+    if maintenance_mode and cmd in ("drive", "drive_timed", "stop", "third_motor", "set_precision"):
         return {"msg": "error", "data": "platform is in maintenance mode (firmware upload in progress) - call exit_maintenance first"}
 
     if cmd == "drive":
@@ -1015,13 +1106,47 @@ def _handle_control_command(doc):
         if code is None:
             return {"msg": "error", "data": "bad direction"}
         requested_duration = float(doc.get("duration", 1.0))
+        _cancel_active_timed_drive()
+        _obstacle_tripped_event.clear()
         duration = _drive_pulse.renew(code, requested_duration)
         _log_motion_pulse("drive", direction, duration)
         return {"msg": "ack", "duration_s": duration}
 
+    if cmd == "drive_timed":
+        # One request, one deterministic local controller, instead of the
+        # caller chaining several platform_drive calls and adding up their
+        # (possibly overlapping) durations itself - see timed_drive.py.
+        direction = doc.get("dir")
+        code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(direction)
+        if code is None:
+            return {"msg": "error", "data": "bad direction"}
+        requested_duration = float(doc.get("duration_s", doc.get("duration", 1.0)))
+        duration = max(0.1, min(requested_duration, TIMED_DRIVE_MAX_S))
+
+        global _active_timed_drive
+        with _timed_drive_lock:
+            if _active_timed_drive is not None:
+                _active_timed_drive.cancel()
+            _obstacle_tripped_event.clear()
+
+            def _stop_with_reason():
+                stop(reason=f"timed_drive_{controller.stop_reason}")
+
+            controller = TimedDrive(
+                _drive_pulse.renew, _stop_with_reason, _timed_drive_is_safe,
+                pulse_s=BRIDGE_MAX_PULSE_S, renew_interval_s=TIMED_DRIVE_RENEW_INTERVAL_S,
+            )
+            _active_timed_drive = controller
+
+        _log_motion_pulse("drive_timed", direction, duration)
+        _log_motion_event("drive_timed_start", direction=direction, requested_duration_s=duration)
+        controller.start(code, duration)
+        return {"msg": "ack", "duration_s": duration}
+
     if cmd == "stop":
+        _cancel_active_timed_drive()
         _drive_pulse.cancel()
-        stop()
+        stop(reason="explicit_stop_command")
         return {"msg": "ack"}
 
     if cmd == "set_precision":
@@ -1282,6 +1407,7 @@ def visualization_tick():
     with frame_lock:
         dL = None if latest_left is None else latest_left.copy()
         dR = None if latest_right is None else latest_right.copy()
+        frame_ts = latest_frame_ts
 
     if dL is not None:
         band_half = int(globals().get("_dyn_band_half", BAND_BASE))
@@ -1299,10 +1425,15 @@ def visualization_tick():
         # (UI buttons, keyboard, or a bridge/Hermes "drive" pulse) had no
         # obstacle check at all before this; AUTO mode already has its
         # own (richer) copy inside autonomous_loop(), this is a second,
-        # independent backstop for it, not a replacement.
-        if _obstacle_debouncer.update(should_emergency_stop(Cd, closest_roi, STOP_DISTANCE)):
+        # independent backstop for it, not a replacement. A stale feed
+        # (camera stalled/disconnected) counts as "too close" too - driving
+        # blind on an old frame forever is not an acceptable fallback.
+        stale = is_frame_stale(frame_ts, time.time(), MAX_FRAME_AGE_S)
+        if _obstacle_debouncer.update(should_emergency_stop(Cd, closest_roi, STOP_DISTANCE) or stale):
+            _obstacle_tripped_event.set()
+            _cancel_active_timed_drive()
             _drive_pulse.cancel()
-            stop()
+            stop(reason="stale_depth" if stale else "obstacle")
 
         # Build left vis
         visL = cv2.applyColorMap(cv2.convertScaleAbs(dL, alpha=0.03), cv2.COLORMAP_JET)
@@ -1605,7 +1736,9 @@ threading.Thread(target=autonomous_loop, daemon=True).start()
 def on_close():
     global RUNNING
     RUNNING = False
-    stop()  # robot movement first, before waiting on battery thread cleanup below
+    _cancel_active_timed_drive()
+    _drive_pulse.cancel()
+    stop(reason="app_closing")  # robot movement first, before waiting on battery thread cleanup below
     _battery_stop_event.set()
     if _battery_thread_obj is not None:
         _battery_thread_obj.join(timeout=BATTERY_SHUTDOWN_JOIN_TIMEOUT_S)

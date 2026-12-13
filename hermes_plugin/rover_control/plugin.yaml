@@ -9,6 +9,7 @@ provides_tools:
   - platform_get_status
   - platform_get_gps   # STUBBED - hardcoded data, see tools.py's comment block
   - platform_drive
+  - platform_drive_timed   # one call for one continuous move up to TIMED_DRIVE_MAX_S, see tools.py
   - platform_stop
   - platform_set_precision
   - platform_enter_maintenance   # releases the base-Arduino USB port for robot_firmware to flash
@@ -74,4 +75,6 @@ python_dependencies:
 #     motion IS callable - see arm_move_ext_axes/arm_get_ext_axes above - just
 #     not re-configuring the axis length/rotation/steps or re-zeroing it.)
 #   - platform_drive/platform_third_motor sent for longer than a short pulse:
-#     the firmware bridge itself caps duration at BRIDGE_MAX_PULSE_S (2s).
+#     the firmware bridge itself caps duration at BRIDGE_MAX_PULSE_S (5s) -
+#     platform_drive_timed is the tool for a longer continuous move (up to
+#     TIMED_DRIVE_MAX_S=18s), via its own local renewal controller.
