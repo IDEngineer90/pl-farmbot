@@ -99,7 +99,7 @@ TARGETS = {
     },
     "mega": {
         "fqbn": "arduino:avr:mega",
-        "baud": 9600,
+        "baud": 115200,
         "maintenance": "platform",
         "port_env": "ARDUINO_PORT",
     },

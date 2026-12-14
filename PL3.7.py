@@ -71,7 +71,7 @@ class _GNSSDisabled:
 gnss_rtk = _GNSSDisabled()
 
 # ================= CONFIG =================
-ARDUINO_BAUD = 9600
+ARDUINO_BAUD = int(os.environ.get("ARDUINO_BAUD", "115200"))
 
 # Auto-detected (the Arduino identifies itself with "PLBASE" - see the
 # 'I' case in IDGPMotorAccelWithDigger.ino), not a fixed /dev/ttyUSBx:

@@ -832,7 +832,7 @@ void setup()
   motorB.setCurrentPosition(0);
   motorC.setCurrentPosition(0);
 
-  Serial.begin(9600);
+  Serial.begin(115200);
 
   stopWheelMotors();
   stopThirdMotor();

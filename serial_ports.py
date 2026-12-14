@@ -79,7 +79,7 @@ def _probe_arduino(device, baud, timeout):
     return False
 
 
-def find_arduino_port(baud=9600, timeout=2.0, exclude=None, env_var="ARDUINO_PORT"):
+def find_arduino_port(baud=115200, timeout=2.0, exclude=None, env_var="ARDUINO_PORT"):
     """Identify the base Arduino by sending 'I' and checking for the
     "PLBASE" identify reply."""
     override = os.environ.get(env_var)
