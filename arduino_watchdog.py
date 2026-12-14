@@ -1,28 +1,43 @@
 # arduino_watchdog.py
-#
-# Pure parsing/decision logic for PL3.7.py's base-Arduino comms-watchdog
-# poll - split out, like drive_pulse.py and obstacle_stop.py, purely so
-# it's unit-testable without a camera or a real Arduino attached.
-#
-# Requires the base Arduino to be running IDGPMotorAccelWithDigger_v2.ino
-# (adds the JSON get_status/clear_watchdog commands) - the original
-# single-letter-only sketch has no way to report this at all. Against
-# v1, polling simply never detects a trip (the JSON get_status query is
-# unrecognized noise to it, so no reply ever comes back) - harmless, not
-# an error.
-
+# Compact W/C watchdog telemetry, with explicit legacy JSON compatibility.
 import json
 
 
-def check_watchdog_status(status_line):
-    """Given a raw reply line to {"cmd":"get_status"}, return True if it
-    reports watchdog_tripped - False on anything unparseable (including
-    an empty/timed-out read, or valid JSON that isn't an object), never
-    raises."""
+def watchdog_query(protocol="compact"):
+    if protocol == "compact":
+        return b"W\n"
+    if protocol == "json":
+        return b'{"cmd":"get_status"}\n'
+    raise ValueError("unknown watchdog protocol")
+
+
+def watchdog_clear(protocol="compact"):
+    if protocol == "compact":
+        return b"C\n"
+    if protocol == "json":
+        return b'{"cmd":"clear_watchdog"}\n'
+    raise ValueError("unknown watchdog protocol")
+
+
+def parse_watchdog_status(status_line):
+    """Return True/False for a valid reply, None for missing/invalid data."""
+    if not isinstance(status_line, str):
+        return None
+    line = status_line.strip()
+    if line == "W1":
+        return True
+    if line == "W0":
+        return False
     try:
-        status = json.loads(status_line)
+        status = json.loads(line)
     except (ValueError, TypeError):
-        return False
+        return None
     if not isinstance(status, dict):
-        return False
-    return bool(status.get("watchdog_tripped"))
+        return None
+    value = status.get("watchdog_tripped")
+    return value if isinstance(value, bool) else None
+
+
+def check_watchdog_status(status_line):
+    """Compatibility helper: True only for an explicitly reported trip."""
+    return parse_watchdog_status(status_line) is True

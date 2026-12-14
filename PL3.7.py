@@ -481,9 +481,14 @@ if battery_monitor is not None and (_battery_thread_obj is None or not _battery_
 # Hermes' robot_get_fault_history) and sends clear_watchdog so the same
 # trip isn't re-reported on every following poll. Requires v2 firmware -
 # see arduino_watchdog.py's header for what happens against v1.
-from arduino_watchdog import check_watchdog_status
+from arduino_watchdog import watchdog_query, watchdog_clear, parse_watchdog_status
 
 ARDUINO_WATCHDOG_POLL_S = 2.0
+# New firmware uses the compact W/C protocol. Set to json temporarily when
+# running a previously flashed v2 board that does not recognize W/C.
+ARDUINO_WATCHDOG_PROTOCOL = os.environ.get("ARDUINO_WATCHDOG_PROTOCOL", "compact").lower()
+if ARDUINO_WATCHDOG_PROTOCOL not in ("compact", "json"):
+    raise ValueError("ARDUINO_WATCHDOG_PROTOCOL must be compact or json")
 
 def _poll_arduino_watchdog():
     while RUNNING:
@@ -496,14 +501,15 @@ def _poll_arduino_watchdog():
                     continue
                 t0 = time.monotonic()
                 arduino.reset_input_buffer()
-                arduino.write(b'{"cmd":"get_status"}\n')
+                arduino.write(watchdog_query(ARDUINO_WATCHDOG_PROTOCOL))
                 line = arduino.readline().decode(errors="replace").strip()
                 latency_s = time.monotonic() - t0
-                _log_motion_event("watchdog_poll", latency_s=round(latency_s, 3), got_reply=bool(line))
-                if check_watchdog_status(line):
+                tripped = parse_watchdog_status(line)
+                _log_motion_event("watchdog_poll", latency_s=round(latency_s, 3), got_reply=bool(line), valid_reply=tripped is not None, protocol=ARDUINO_WATCHDOG_PROTOCOL)
+                if tripped is True:
                     log_fault("arduino_watchdog", "comms watchdog stopped the base Arduino's motors")
                     _log_motion_event("watchdog_tripped")
-                    arduino.write(b'{"cmd":"clear_watchdog"}\n')
+                    arduino.write(watchdog_clear(ARDUINO_WATCHDOG_PROTOCOL))
         except Exception as e:
             # A serial hiccup here must not take down this thread or
             # anything else - same stance as every other background loop

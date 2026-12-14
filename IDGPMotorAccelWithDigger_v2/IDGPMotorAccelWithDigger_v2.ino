@@ -436,6 +436,8 @@ void checkCommsWatchdog()
 // LEGACY SINGLE-LETTER COMMAND HANDLER (unchanged)
 // =====================================================
 
+void queueWatchdogStatus();
+
 bool handleCommand(
   char command
 )
@@ -524,6 +526,15 @@ bool handleCommand(
     case 'H':
       break;
 
+    // Fast watchdog telemetry: no JSON parsing or float/string formatting.
+    case 'W':
+      queueWatchdogStatus();
+      break;
+
+    case 'C':
+      watchdogTripped = false;
+      break;
+
     // 'P' (precision) is deliberately NOT handled here - same as before
     // v2.0. Precision now has a real implementation, but only via the
     // JSON {"cmd":"set_precision",...} command below; the single-letter
@@ -558,6 +569,17 @@ char statusBuf[STATUS_BUF_SIZE];
 uint8_t statusLen = 0;
 uint8_t statusSent = 0;
 
+void queueWatchdogStatus()
+{
+  // Do not corrupt an earlier reply that is still draining.
+  if (statusSent < statusLen) return;
+  statusBuf[0] = 'W';
+  statusBuf[1] = watchdogTripped ? '1' : '0';
+  statusBuf[2] = '\n';
+  statusLen = 3;
+  statusSent = 0;
+}
+
 void queueStatus()
 {
   char speedBuf[12];
@@ -588,7 +610,8 @@ void pumpStatusOutput()
   if (statusSent >= statusLen) {
     return;
   }
-  int avail = Serial.availableForWrite();
+  // Bound work per loop even when a legacy full status reply is queued.
+  int avail = min(Serial.availableForWrite(), 4);
   while (avail > 0 && statusSent < statusLen) {
     Serial.write((uint8_t)statusBuf[statusSent]);
     statusSent++;
