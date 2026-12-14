@@ -75,5 +75,46 @@ class TestLimitSwitchesTests(unittest.TestCase):
         self.assertIn("J2 = 1", self.robot.test_limit_switches())
 
 
+class _FakeSerial:
+    def __init__(self, raw_line):
+        self.is_open = True
+        self._raw_line = raw_line
+
+    def readline(self):
+        return self._raw_line
+
+
+class ReadLineTolerantDecodeTests(unittest.TestCase):
+    """Covers the bug found investigating a real hello() crash: a
+    freshly-flashed Teensy whose EEPROM identity block was never
+    written by set_robot_id reads back as raw 0xFF bytes, which the
+    firmware embeds directly into hello()'s JSON string fields. Those
+    bytes aren't valid UTF-8, so upstream ARRobot.read_line()'s strict
+    decode("utf-8") raised UnicodeDecodeError instead of letting
+    hello() return cleanly (with Configured=false / an empty
+    RobotModel, which tools.py's arm_initialize already checks for).
+    """
+
+    def setUp(self):
+        self.robot = AR4RobotV8(port="COM_TEST")
+
+    def test_decodes_invalid_utf8_bytes_instead_of_raising(self):
+        self.robot.serial_connection = _FakeSerial(
+            b'{"DriverModel":"\xff\xff\xff","Configured":false}\n'
+        )
+        line = self.robot.read_line()
+        self.assertNotIn("\n", line)
+        self.assertTrue(line.startswith('{"DriverModel":"'))
+
+    def test_clean_ascii_line_is_unaffected(self):
+        self.robot.serial_connection = _FakeSerial(b'{"msg":"hello"}\n')
+        self.assertEqual(self.robot.read_line(), '{"msg":"hello"}')
+
+    def test_raises_if_not_connected(self):
+        self.robot.serial_connection = None
+        with self.assertRaises(RuntimeError):
+            self.robot.read_line()
+
+
 if __name__ == "__main__":
     unittest.main()

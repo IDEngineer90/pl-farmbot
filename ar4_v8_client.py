@@ -370,3 +370,32 @@ class AR4RobotV8(ARRobot):
         })
 
         return self._wait_for_message(["robot_pos", "error"], timeout=120)
+
+    def read_line(self):
+        """
+        Override upstream ARRobot.read_line(): that version does a
+        strict decode("utf-8"), which raises UnicodeDecodeError if the
+        firmware's reply contains invalid bytes. That happens in
+        practice on a freshly-flashed Teensy whose EEPROM identity
+        block (DriverModel/SerialNumber/AssetTag/RobotModel/
+        RobotVersion) has never been written by the vendor's
+        set_robot_id step - unwritten flash reads back as raw 0xFF,
+        which the firmware stuffs into hello()'s JSON string fields
+        as-is. That crashed hello() (and therefore arm_initialize)
+        with a raw UnicodeDecodeError instead of surfacing the
+        Configured=false / empty-RobotModel checks tools.py's
+        arm_initialize already has for exactly this situation (see its
+        "set_robot_id first" error).
+
+        ARRobot's other read paths (_drain_pending/queue_move/command)
+        already decode with errors="replace" for the same reason;
+        only read_line() (used by hello()/get_position(), so also
+        get_joints()/get_pose()) didn't. Matching that existing
+        tolerant pattern here, rather than editing the vendored
+        ARrobot.py directly - see this file's own header comment for
+        why upstream stays untouched.
+        """
+        if not self.is_connected():
+            raise RuntimeError("Robot is not connected")
+
+        return self.serial_connection.readline().decode(errors="replace").strip()
