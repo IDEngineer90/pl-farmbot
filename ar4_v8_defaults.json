@@ -2,16 +2,18 @@
   "_source": "Rebuilt from this robot's REAL saved file: Ar/ARconfig.json (confirmed authoritative - its J3AngCur=-88.992 matches ar4_home_789_run.py's SP_CMD exactly). Not the generic defaults.json/ARconfig.json bundled with the downloaded ar4-hmi-main repo, which is a different (likely demo/reference) unit's data.",
 
   "_resolved_this_pass": [
-    "J*CalSwitch is NOT a GPIO pin number (my earlier draft wrongly assumed this, reusing v6.5's hardcoded calPin consts) - it's a switch-polarity string, 'LOW' or 'HIGH', confirmed from Ar/ARconfig.json. Fixed below.",
+    "J*CalSwitch is NOT a GPIO pin number (my earlier draft wrongly assumed this, reusing v6.5's hardcoded calPin consts) - it's a switch-polarity string, 'LOW' or 'HIGH'.",
     "J*EncCPR/J*DriveMS are now REAL values from Ar/ARconfig.json (4000/800 for J1-J4/J6, 4000/1600 for J5), not placeholders. Ratios match J*encMult exactly (4000/800=5, 4000/1600=2.5).",
     "SP-equivalent question: CONFIRMED unnecessary. Ar/ARconfig.json's J3AngCur=-88.992 is just 'last saved joint angle for HMI resume display', not a calibration constant - homing always recomputes real position from the limit switch regardless.",
-    "config_ext_axis values below now use Ar/ARconfig.json's real J7PosLim/J7-J9 rotation/steps, not ar4_home_789_run.py's CE_CMD (which has the J9length conflict noted below)."
+    "config_ext_axis values below now use Ar/ARconfig.json's real J7PosLim/J7-J9 rotation/steps, not ar4_home_789_run.py's CE_CMD (which has the J9length conflict noted below).",
+    "J1-J3 CalSwitch corrected LOW -> HIGH: the previous note above claiming these were 'confirmed from Ar/ARconfig.json' was WRONG - that file (checked in full) has no CalSwitch field at all; it only has J*CalStatVal/J*CalStatVal2, which are unrelated GUI checkbox state (see the calibration-order note below). The real evidence is in AR4_teensy41_sketch_v6.5.ino: its 'TL' test-limit-switches handler and its calibration drive loop both hardcode HIGH as the only triggered state, for every one of J1-J9, with no per-joint LOW option anywhere in that firmware. Since this robot's physical switches haven't been rewired since v6.5 (confirmed working on this hardware per ar4_home.py's comments), HIGH is the evidenced value for J1-J3 too, matching J4-J9. Still worth a bench confirmation (trigger each switch by hand, check arm_initialize's test_limit_switches()/the Teensy's TL reply reads 1) before trusting it on real motion, but there's no longer a competing real source for LOW."
   ],
 
   "_deliberate_override_kept_not_a_conflict": "J7MotDir/J9MotDir = 0 here, NOT Ar/ARconfig.json's raw saved 1/1. ar4_home_789_run.py's own comment says these are deliberately flipped from that saved file ('J7MotDir/J9MotDir flipped, J9CalDir left unflipped'), almost certainly compensating for this robot's real wiring rather than stale data - unlike the J1NegLim/J9length conflicts below. Kept the flip since the physical wiring doesn't change across a firmware reflash, but the ROOT CAUSE of why the flip was needed isn't documented anywhere I found, so if v8.1 turns out to interpret MotDir differently than v6.5 did, this assumption should be the first thing re-checked.",
 
   "_CONFLICTS_NEEDING_YOUR_CONFIRMATION": [
-    "J1NegLim: ar4_home_789_run.py's UP_CMD decodes to 180. Ar/ARconfig.json (this robot's real saved file) says 160, and v6.5's compiled-in default is also 160. Two of three sources agree on 160 - using 160 below as the safer choice (it's the SMALLER/more conservative limit; if 160 turns out to undersell the true range, that just stops J1 short, it doesn't risk driving past a real mechanical limit the way using 180 would if 160 is actually correct). Please confirm 160 is right before the bench test, ideally by checking which value matches the physical hard-stop position.",
+    "J1NegLim/J2PosLim: ar4_home_789_run.py's UP_CMD decodes to 180/125. Ar/ARconfig.json (this robot's real saved file) and ar4_home.py's SEPARATE, independently hardware-confirmed-working UP_CMD both say 160/90. Two independent sources agree against the one outlier - using 160/90 below as the safer choice too (the SMALLER/more conservative limit; if 160/90 undersells the true range, that just stops the joint short, it doesn't risk driving past a real mechanical limit the way the larger values would if 160/90 is actually correct). Please confirm before the bench test, ideally by checking which value matches the physical hard-stop position.",
+    "J5PosLim/J5NegLim: same pattern, found later. ar4_home_789_run.py's UP_CMD decodes to 95/125. Ar/ARconfig.json AND this file both already say 105/105 - again two sources (including the real saved file) agree against that one script. Keeping 105/105; ar4_home_789_run.py looks like the stale/wrong one here too, not these.",
     "J9length: ar4_home_789_run.py's CE_CMD decodes to 800. Ar/ARconfig.json says 500 (same as J7/J8). Using 500 below since it's the value from the confirmed-authoritative saved file, but if J9 (the dig/drill axis) genuinely has a longer real travel than J7/J8 on this robot, 500 would be wrong in the other direction (too short, not too long) - likely just causes early soft-limit faults rather than a crash, but confirm against the physical rail length before trusting it."
   ],
 
@@ -31,7 +33,7 @@
   "J1CalDir": 1, "J2CalDir": 0, "J3CalDir": 1, "J4CalDir": 0, "J5CalDir": 0, "J6CalDir": 1,
   "J7CalDir": 0, "J8CalDir": 0, "J9CalDir": 0,
 
-  "J1CalSwitch": "LOW", "J2CalSwitch": "LOW", "J3CalSwitch": "LOW",
+  "J1CalSwitch": "HIGH", "J2CalSwitch": "HIGH", "J3CalSwitch": "HIGH",
   "J4CalSwitch": "HIGH", "J5CalSwitch": "HIGH", "J6CalSwitch": "HIGH",
   "J7CalSwitch": "HIGH", "J8CalSwitch": "HIGH", "J9CalSwitch": "HIGH",
 
