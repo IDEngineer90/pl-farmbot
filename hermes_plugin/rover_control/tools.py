@@ -1154,10 +1154,14 @@ def arm_get_tcp_pose(args, **kw):
 
 def arm_get_object_relative_pose(args, **kw):
     try:
-        from arm_spatial_planning import transform, vec
+        from arm_spatial_planning import vec
+        from arm_pick_place import geometry
         import numpy as np
         cfg, cal, serial, offset = _spatial_config()
         _ensure_arm_connected()
+        if ARM_STATE.require_ready_for_axes(range(1, 10)) is not None:
+            raise ValueError("all arm and carriage axes must be calibrated")
+        _task_platform_stopped()
         # Operator must keep arm, platform and carriage stationary during capture.
         before = vec(_arm.get_pose(), 6)
         ext_before = vec(_arm.get_ext_axes(), 3)
@@ -1178,14 +1182,24 @@ def arm_get_object_relative_pose(args, **kw):
         req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as response:
             detected = json.loads(response.read(1024 * 1024))
+        pixels = detected["pixels"]
+        if not isinstance(pixels, list) or not 24 <= len(pixels) <= 512:
+            raise ValueError("invalid object pixel sample count")
+        if len({tuple(p) for p in pixels}) != len(pixels):
+            raise ValueError("duplicate object pixels")
         samples = _bridge_call_require_ack({"cmd": "get_camera_points",
-                   "capture_id": capture["capture_id"], "pixels": detected["pixels"]})
+                   "capture_id": capture["capture_id"], "pixels": pixels})
+        _task_platform_stopped()
+        if not np.allclose(before, vec(_arm.get_pose(),6), atol=0.1, rtol=0) or not np.allclose(ext_before, vec(_arm.get_ext_axes(),3), atol=0.1, rtol=0):
+            raise ValueError("arm or carriage moved during detection")
         if samples["camera_serial"] != serial:
             raise ValueError("capture camera does not match hand-eye calibration")
         if len(samples["points_mm"]) < 10:
             raise ValueError("insufficient valid object depth samples")
-        result = transform(before, *cal, offset, samples["points_mm"])
+        result = geometry(before, *cal, offset, samples["points_mm"], len(pixels))
         result.update({"capture_id": capture["capture_id"], "object": args["object"],
+                       "flange_pose_at_capture": before.tolist(), "observed_at": time.time(),
+                       "color_image_path": capture["color_image_path"], "bbox": detected.get("bbox"),
                        "frame": "ar4_base_at_capture", "ext_axes_at_capture": ext_before.tolist(),
                        "collision_checked": False, "execution_allowed": False})
         return _ok(result)
@@ -1204,3 +1218,227 @@ def arm_generate_grasp_candidates(args, **kw):
         return _ok({"candidates": candidates, "warning": "Geometry only: no IK, collision or execution approval"})
     except Exception as e:
         return _error(str(e))
+
+# Supervised manipulation pilot. Never execute generated poses automatically.
+# The registration wrapper serializes ordinary tool calls within this process.
+# Local physical isolation from other processes/manual controls is still required.
+import functools
+import uuid
+from pathlib import Path
+
+_TASK_LOCK = threading.RLock()
+_TASK_CANCEL = threading.Event()
+_TASK = None
+_TASK_PATH = Path(_LOGS_DIR)/"arm_task.json"
+_APPROVAL_PATH = Path(_LOGS_DIR)/"arm_task_approval.json"
+
+def _task_platform_stopped():
+    p = _bridge_call_require_ack({"cmd":"get_status"})
+    if p.get("mode")!="MANUAL" or p.get("maintenance_mode") or p.get("last_cmd")!="S":
+        raise ValueError("stop base and select MANUAL first; physically immobilize base/auger")
+    if p.get("metric_active"):
+        raise ValueError("metric movement active")
+
+def _task_config():
+    cfg, cal, serial, offset = _spatial_config()
+    with open(os.path.join(_PROJECT_DIR,"arm_task_config.json")) as f:
+        task_cfg=json.load(f)
+    if cfg.get("flange_axes_verified") is not True:
+        raise ValueError("verify flange axes first")
+    return task_cfg, offset
+
+def _task_save():
+    from arm_pick_place import atomic_json
+    atomic_json(_TASK_PATH,_TASK)
+
+def _task_active():
+    return _TASK is not None and _TASK["state"] in ("awaiting_approval","executing")
+
+def _task_observe(object_name):
+    reply=json.loads(arm_get_object_relative_pose({"object":object_name}))
+    if "error" in reply: raise ValueError(reply["error"])
+    return reply
+
+def arm_detect_objects(args, **kw):
+    # Single unique query; native detector rejects ambiguity, no guessed boxes.
+    return arm_get_object_relative_pose(args,**kw)
+
+def arm_locate_object(args, **kw):
+    return arm_get_object_relative_pose(args,**kw)
+
+def arm_plan_grasp(args, **kw):
+    try:
+        from arm_pick_place import plan_pick
+        cfg, offset=_task_config()
+        obs=_task_observe(args["object"])
+        return _ok({"observation":obs,"candidates":plan_pick(obs,cfg,offset,args["object"]),
+                    "collision_checked":False,"execution_allowed":False})
+    except Exception as e: return _error(str(e))
+
+def _task_begin(args,kind):
+    global _TASK
+    from arm_pick_place import plan_pick, make_steps
+    from arm_spatial_planning import vec
+    if _task_active(): raise ValueError("task already active")
+    if os.environ.get("ROVER_SUPERVISED_ARM_TASKS")!="1":
+        raise ValueError("supervised task pilot disabled locally")
+    _task_platform_stopped()
+    _ensure_arm_connected()
+    if ARM_STATE.require_ready_for_axes(range(1,10)) is not None:
+        raise ValueError("all axes must be calibrated")
+    cfg,offset=_task_config()
+    name=args["object"]
+    if name not in cfg["objects"]: raise ValueError("object profile not locally taught")
+    observation=None
+    placement=None
+    candidate=None
+    if kind in ("pick_place","place"):
+        placement=cfg["placements"][args["placement"]][name]
+    if kind in ("pick","pick_place"):
+        observation=_task_observe(name)
+        if time.time()-observation["observed_at"]>30: raise ValueError("stale observation")
+        options=plan_pick(observation,cfg,offset,name)
+        idx=args.get("candidate_index",0)
+        if type(idx) is not int or not 0<=idx<len(options): raise ValueError("bad candidate index")
+        candidate=options[idx]
+    steps=make_steps(candidate,placement,kind!="place")
+    if kind=="place":
+        steps.insert(0,{"action":"verify","label":"verify correct object held and taught placement compatible"})
+    _TASK_CANCEL.clear()
+    _APPROVAL_PATH.unlink(missing_ok=True)
+    _TASK={"id":uuid.uuid4().hex,"kind":kind,"object":name,
+           "state":"awaiting_approval","index":0,"steps":steps,
+           "expected_pose":vec(_arm.get_pose(),6).tolist(),
+           "ext_axes":vec(_arm.get_ext_axes(),3).tolist(),
+           "observation":observation,"completed":[],"created_at":time.time(),
+           "collision_checked":False,"supervised_only":True}
+    _task_save()
+    return _TASK
+
+def arm_pick_object(args,**kw):
+    try: return _ok(_task_begin(args,"pick"))
+    except Exception as e: return _error(str(e))
+
+def arm_place_object(args,**kw):
+    try: return _ok(_task_begin(args,"place"))
+    except Exception as e: return _error(str(e))
+
+def arm_pick_and_place(args,**kw):
+    try: return _ok(_task_begin(args,"pick_place"))
+    except Exception as e: return _error(str(e))
+
+def arm_get_task_status(args,**kw):
+    if _TASK is not None: return _ok(_TASK)
+    try:
+        prev=json.loads(_TASK_PATH.read_text())
+        if prev.get("state") in ("awaiting_approval","executing"):
+            prev.update(state="interrupted",reason="Hermes restarted; do not resume automatically")
+        return _ok(prev)
+    except FileNotFoundError: return _ok({"state":"idle"})
+    except Exception as e: return _error(str(e))
+
+def _task_check():
+    import numpy as np
+    from arm_pick_place import pose_matches
+    from arm_spatial_planning import vec
+    if _TASK_CANCEL.is_set(): raise RuntimeError("canceled")
+    _task_platform_stopped()
+    _ensure_arm_connected()
+    if ARM_STATE.require_ready_for_axes(range(1,10)) is not None: raise RuntimeError("arm readiness lost")
+    if not pose_matches(_arm.get_pose(),_TASK["expected_pose"]):
+        raise RuntimeError("arm pose changed; replan")
+    if not np.allclose(vec(_arm.get_ext_axes(),3),_TASK["ext_axes"],atol=.1,rtol=0):
+        raise RuntimeError("carriage changed; replan")
+
+def arm_task_step(args,**kw):
+    import numpy as np
+    from arm_pick_place import check_approval, pose_matches
+    from arm_spatial_planning import vec
+    if not _task_active() or _TASK["state"]!="awaiting_approval": return _error("no pending stage")
+    if args.get("task_id")!=_TASK["id"]: return _error("task ID mismatch")
+    if os.environ.get("ROVER_SUPERVISED_ARM_TASKS")!="1": return _error("pilot disabled")
+    try:
+        ticket=json.loads(_APPROVAL_PATH.read_text())
+        _APPROVAL_PATH.unlink()
+        check_approval(ticket,_TASK)
+    except Exception as e: return _error("local operator approval required: "+str(e))
+    try:
+        _task_check()
+        step=_TASK["steps"][_TASK["index"]]
+        _TASK["state"]="executing"
+        _task_save()
+        action=step["action"]
+        if action=="move":
+            pose=vec(step["pose"],6)
+            if np.linalg.norm(pose[:3])>850: raise ValueError("outside rough reach bound")
+            if _TASK_CANCEL.is_set(): raise RuntimeError("canceled")
+            reply=_arm.move_cartesian(*pose.tolist(),speed=5)
+            if not isinstance(reply,dict) or reply.get("msg")!="robot_pos" or ARM_STATE.observe_reply(reply):
+                raise RuntimeError("move not confirmed")
+            if reply.get("flag") not in (None,"","EC000000"):
+                raise RuntimeError("unexpected motion flag")
+            if not pose_matches(_arm.get_pose(),pose): raise RuntimeError("target pose not reached")
+            _TASK["expected_pose"]=pose.tolist()
+        elif action in ("open","close"):
+            _ensure_nano_connected()
+            if _TASK_CANCEL.is_set(): raise RuntimeError("canceled")
+            result=_nano.gripper_open() if action=="open" else _nano.gripper_close()
+            if result is False or isinstance(result,dict) and ("error" in result or result.get("msg")=="error"):
+                raise RuntimeError("gripper command failed")
+            # Existing Nano client may be fire-and-forget. Physical verify
+            # stages remain mandatory; never infer held/released from this.
+        elif action=="reobserve":
+            obs=_task_observe(_TASK["object"])
+            old=_TASK["observation"]
+            if np.linalg.norm(vec(obs["center_base_mm"],3)-vec(old["center_base_mm"],3))>8:
+                raise RuntimeError("object moved or localization changed; replan")
+            if abs(np.dot(vec(obs["principal_axis_base"],3),vec(old["principal_axis_base"],3)))<.97:
+                raise RuntimeError("object orientation changed; replan")
+            _TASK["reobservation"]=obs
+        elif action=="verify":
+            # Local operator ticket is the evidence, not an AI-generated boolean.
+            pass
+        else: raise RuntimeError("unknown action")
+        _task_check()
+        _TASK["completed"].append({"index":_TASK["index"],"action":action,"time":time.time()})
+        _TASK["index"]+=1
+        _TASK["state"]="completed_supervised" if _TASK["index"]==len(_TASK["steps"]) else "awaiting_approval"
+        _task_save()
+        return _ok(_TASK)
+    except Exception as e:
+        _TASK_CANCEL.set()
+        _TASK.update(state="failed",reason=str(e),gripper_state="unknown; inspect physically")
+        try: _arm.stop()
+        except Exception: pass
+        try: _task_save()
+        except Exception: pass
+        return _error(str(e))
+
+def arm_task_cancel(args,**kw):
+    _TASK_CANCEL.set()
+    result=robot_stop({},**kw)
+    if _TASK is not None and _TASK["state"]=="awaiting_approval":
+        _TASK.update(state="canceled",reason="operator stop",gripper_state="inspect physically")
+        _task_save()
+    return result
+
+def guarded_handler(name,handler):
+    # Emergency stop never waits behind a blocked serial move.
+    @functools.wraps(handler)
+    def wrapped(args,**kw):
+        if name in ("arm_stop","robot_stop","platform_stop","mission_pause","mission_cancel","arm_task_cancel"):
+            _TASK_CANCEL.set()
+            if name in ("platform_stop","mission_pause","mission_cancel") and _task_active():
+                try: _arm.stop()
+                except Exception: pass
+            return handler(args,**kw)
+        if not _TASK_LOCK.acquire(blocking=False): return _error("another rover tool is running")
+        try:
+            if _task_active() and _TASK_CANCEL.is_set():
+                _TASK.update(state="canceled",reason="stop requested")
+                _task_save()
+            if _task_active() and name not in ("arm_get_task_status","arm_task_step"):
+                return _error("supervised arm task active; finish/cancel task first")
+            return handler(args,**kw)
+        finally: _TASK_LOCK.release()
+    return wrapped

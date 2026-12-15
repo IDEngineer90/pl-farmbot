@@ -6,6 +6,15 @@ description: >
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - arm_task_cancel
+  - arm_get_task_status
+  - arm_task_step
+  - arm_pick_and_place
+  - arm_place_object
+  - arm_pick_object
+  - arm_plan_grasp
+  - arm_locate_object
+  - arm_detect_objects
   - platform_get_status
   - platform_get_gps   # STUBBED - hardcoded data, see tools.py's comment block
   - platform_drive

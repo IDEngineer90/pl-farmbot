@@ -13,5 +13,5 @@ def register(ctx):
             name=name,
             toolset="rover_control",
             schema=schema,
-            handler=handler,
+            handler=tool_impl.guarded_handler(name, handler),
         )

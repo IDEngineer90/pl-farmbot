@@ -1,0 +1,17 @@
+{
+  "objects": {
+    "wooden block": {
+      "center_z_offset_mm": null,
+      "max_visible_width_mm": null,
+      "approach_mm": null
+    }
+  },
+  "placements": {
+    "tray": {
+      "wooden block": {
+        "preplace_flange_mm_deg": null,
+        "place_flange_mm_deg": null
+      }
+    }
+  }
+}
