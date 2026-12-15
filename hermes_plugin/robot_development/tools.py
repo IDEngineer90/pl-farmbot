@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 from .schemas import TOOL_SCHEMAS
+from . import experience
 
 def _connect():
     # Separate from repository and live controller state.
@@ -15,6 +16,7 @@ def _connect():
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(str(directory / "records.sqlite3"), timeout=5)
     db.execute("CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, ts REAL NOT NULL, body TEXT NOT NULL)")
+    db.execute("CREATE INDEX IF NOT EXISTS records_kind_ts ON records(kind,ts)")
     return db
 
 def _validate(name, args):
@@ -79,6 +81,15 @@ def _dispatch(name, args):
     db = _connect()
     try:
         with db:
+            if name in ("robot_find_similar_failures", "robot_retrieve_experience"):
+                return experience.retrieve(db,args,name=="robot_find_similar_failures")
+            if name in ("robot_analyze_failure_patterns","robot_prioritize_improvements"):
+                return experience.patterns(db,args)
+            if name == "robot_get_experience_record":
+                row = db.execute("SELECT id,kind,ts,body FROM records WHERE id=?", (args["record_id"],)).fetchone()
+                if not row:
+                    raise ValueError("Unknown record_id")
+                return {"record_id":row[0],"kind":row[1],"ts":row[2],"body":json.loads(row[3]),"status":"unverified","execution_authorized":False}
             if name == "robot_list_development_records":
                 kind = args.get("kind")
                 limit = args.get("limit", 20)
@@ -94,10 +105,22 @@ def _dispatch(name, args):
                 parent = db.execute("SELECT kind FROM records WHERE id=?", (args["record_id"],)).fetchone()
                 if not parent:
                     raise ValueError("Unknown record_id")
-                expected = {"robot_test_tool":"robot_develop_tool","robot_evaluate_skill":"robot_create_skill"}.get(name)
-                if expected and parent[0] != expected:
+                expected = {"robot_test_tool":("robot_develop_tool",),"robot_evaluate_skill":("robot_create_skill",),
+                            "robot_generate_hypothesis":(experience.FAILURE,),
+                            "robot_create_experiment":(experience.FAILURE,"robot_generate_hypothesis"),
+                            "robot_compare_experiment_results":(experience.EXPERIMENT,),
+                            "robot_record_lesson":(experience.COMPARISON,)}.get(name)
+                if expected and parent[0] not in expected:
                     raise ValueError("Incorrect parent record kind")
+            if "capture_id" in args:
+                context = db.execute("SELECT kind FROM records WHERE id=?", (args["capture_id"],)).fetchone()
+                if not context or context[0] != "robot_capture_failure_context":
+                    raise ValueError("Unknown failure context record")
             payload = dict(args)
+            if name == "robot_capture_failure_context":
+                payload["snapshot"] = experience.capture(_inspect,args.get("window_seconds",120))
+            if name == "robot_compare_experiment_results":
+                payload["comparison"] = experience.comparison(args)
             if "trials" in args:
                 payload["success_rate"] = args["successes"] / args["trials"]
             record_id = uuid.uuid4().hex
@@ -105,6 +128,12 @@ def _dispatch(name, args):
             result = {"record_id":record_id,"status":"pending_human_review" if name == "robot_request_approval" else "recorded_unverified","execution_authorized":False}
             if "success_rate" in payload:
                 result["success_rate"] = payload["success_rate"]
+            if name == "robot_capture_failure_context":
+                result["snapshot"] = payload["snapshot"]
+            if name == "robot_compare_experiment_results":
+                result.update(payload["comparison"])
+            if name == "robot_record_lesson":
+                result["status"] = "pending_independent_review"
             if name == "robot_manage_budget":
                 # Decimal accounting is intentionally deferred; these are unverified estimates.
                 totals = {"income":0.0,"expense":0.0}
