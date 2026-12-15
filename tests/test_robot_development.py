@@ -1,6 +1,10 @@
 import json
 import sqlite3
 import unittest
+import os
+import tempfile
+import time
+from pathlib import Path
 from unittest.mock import patch
 from hermes_plugin.robot_development import tools, register
 
@@ -27,7 +31,7 @@ class DevelopmentTests(unittest.TestCase):
             def register_tool(self,**kw): self.names.append(kw["name"])
         c=Context()
         register(c)
-        self.assertEqual(len(set(c.names)),16)
+        self.assertEqual(len(set(c.names)),27)
     def test_code_inert_and_review_pending(self):
         r=self.call("robot_develop_tool",title="candidate",source="raise RuntimeError('never executed')",test_plan="offline")
         self.assertFalse(r["execution_authorized"])
@@ -53,6 +57,52 @@ class DevelopmentTests(unittest.TestCase):
         self.assertEqual(r["unverified_ledger_usd"]["net"],30)
     def test_no_extra_approval_parameter(self):
         self.assertIn("error",self.call("robot_request_approval",record_id="unknown",reason="test",approved=True))
+
+    def failure(self, **extra):
+        return self.call("robot_learn_from_failure",title="Screwdriver grasp failed",
+                         evidence="Gripper missed screwdriver",hypothesis="Orientation error",
+                         next_step="Test orientation offline",**extra)
+    def test_context_and_link(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"ROVER_PROJECT_DIR":d}):
+            now=time.time()
+            Path(d,"battery_state.json").write_text(json.dumps({"last_reading_ts":now,"soc_percent":80}))
+            Path(d,"fault_log.jsonl").write_text(json.dumps({"ts":now,"category":"arm_fault","detail":"Example"})+"\n"+json.dumps({"ts":now-10000,"category":"old"})+"\n")
+            c=self.call("robot_capture_failure_context",title="Failure snapshot")
+            self.assertEqual(len(c["snapshot"]["logs"]["fault_log.jsonl"]["events"]),1)
+            self.assertFalse(c["snapshot"]["host_snapshot"]["battery"]["stale"])
+            f=self.failure(capture_id=c["record_id"])
+            self.assertIn("record_id",f)
+            self.assertIn("error",self.failure(capture_id="missing"))
+    def test_retrieval_and_ranking(self):
+        f=self.failure(category="grasp",severity=4)
+        self.failure(category="grasp",severity=3)
+        self.failure(category="power",severity=2)
+        a=self.call("robot_analyze_failure_patterns",days=7)
+        self.assertEqual(a["categories"][0]["category"],"grasp")
+        self.assertEqual(a["categories"][0]["priority_score"],7)
+        self.assertEqual(len(self.call("robot_find_similar_failures",query="screwdriver")["matches"]),3)
+        self.call("robot_record_success",title="Screwdriver placed",task="screwdriver",outcome="placed",evidence="operator report")
+        r=self.call("robot_retrieve_experience",query="screwdriver",limit=10)
+        self.assertEqual(len(r["matches"]),4)
+        self.assertFalse(r["execution_authorized"])
+        self.assertEqual(self.call("robot_get_experience_record",record_id=f["record_id"])["body"]["severity"],4)
+    def test_experiment_and_lesson_chain(self):
+        f=self.failure()
+        h=self.call("robot_generate_hypothesis",record_id=f["record_id"],hypothesis="Orientation",evidence="Observed",alternative="Depth")
+        e=self.call("robot_create_experiment",record_id=h["record_id"],title="Offline comparison",baseline="Center",candidate="Orientation",metric="Success",controls="Same recorded scenes",stop_conditions="No hardware access")
+        data=dict(record_id=e["record_id"],baseline_trials=10,baseline_successes=5,candidate_trials=10,candidate_successes=8,evidence="External offline results")
+        c=self.call("robot_compare_experiment_results",**data)
+        self.assertEqual(c["delta_percentage_points"],30)
+        self.assertFalse(c["execution_authorized"])
+        self.assertIn("error",self.call("robot_compare_experiment_results",**dict(data,candidate_successes=11)))
+        l=self.call("robot_record_lesson",record_id=c["record_id"],title="Orientation hypothesis",lesson="Compare orientation",evidence="Reported trials")
+        self.assertEqual(l["status"],"pending_independent_review")
+        self.assertIn("error",self.call("robot_record_lesson",record_id=f["record_id"],title="Bad link",lesson="Example",evidence="Example"))
+    def test_invalid_metadata(self):
+        self.assertIn("error",self.failure(severity=6))
+        self.assertIn("error",self.failure(category="unknown"))
+        self.assertIn("error",self.call("robot_find_similar_failures",query="the and"))
+        self.assertIn("error",self.call("robot_get_experience_record",record_id="missing"))
 
 if __name__ == "__main__":
     unittest.main()
