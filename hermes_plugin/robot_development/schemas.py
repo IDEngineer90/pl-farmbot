@@ -25,4 +25,29 @@ DEFINITIONS = {
     "robot_request_approval": ("Create a pending human-review request for a stored record. Cannot grant approval.", {"record_id":S,"reason":S}, ("record_id","reason")),
     "robot_list_development_records": ("List recent development records, optionally filtered by exact tool name.", {"kind":S,"limit":{"type":"integer","minimum":1,"maximum":50}}, ())
 }
+
+CATEGORY = {"type":"string","enum":["grasp","perception","navigation","motion","power","communication","software","planning","other"]}
+I = {"type":"integer","minimum":1,"maximum":1000000}
+Z = {"type":"integer","minimum":0,"maximum":1000000}
+LIMIT = {"type":"integer","minimum":1,"maximum":10}
+WINDOW = {"type":"integer","minimum":1,"maximum":3600}
+DAYS = {"type":"integer","minimum":1,"maximum":365}
+DEFINITIONS["robot_learn_from_failure"][1].update({
+    "category":CATEGORY,"severity":{"type":"integer","minimum":1,"maximum":5},
+    "task":S,"model":S,"skill_version":S,"expected":S,"actual":S,
+    "capture_id":S,"artifact_refs":A,"tool_calls":A})
+DEFINITIONS.update({
+    "robot_capture_failure_context": ("Collect bounded read-only recent logs and battery/host snapshot; save context for linking.", {"title":S,"window_seconds":WINDOW,"artifact_refs":A,"arm_pose_report":S}, ("title",)),
+    "robot_find_similar_failures": ("Search past failure reports using lexical overlap, advisory only.", {"query":S,"limit":LIMIT}, ("query",)),
+    "robot_analyze_failure_patterns": ("Count and rank reported failure categories in a time window.", {"days":DAYS}, ()),
+    "robot_generate_hypothesis": ("Record an agent-generated candidate explanation linked to a failure; not a diagnosis.", {"record_id":S,"hypothesis":S,"evidence":S,"alternative":S}, ("record_id","hypothesis","evidence","alternative")),
+    "robot_create_experiment": ("Record a controlled offline experiment plan linked to a failure or hypothesis; never runs it.", {"record_id":S,"title":S,"baseline":S,"candidate":S,"metric":S,"controls":S,"stop_conditions":S}, ("record_id","title","baseline","candidate","metric","controls","stop_conditions")),
+    "robot_compare_experiment_results": ("Compute descriptive success-rate difference from supplied trial counts; no safety certification.", {"record_id":S,"baseline_trials":I,"baseline_successes":Z,"candidate_trials":I,"candidate_successes":Z,"evidence":S}, ("record_id","baseline_trials","baseline_successes","candidate_trials","candidate_successes","evidence")),
+    "robot_retrieve_experience": ("Before planning, retrieve similar failures, successes and proposed lessons; not movement clearance.", {"query":S,"limit":LIMIT}, ("query",)),
+    "robot_record_lesson": ("Record proposed lesson linked to comparison evidence, pending independent review.", {"record_id":S,"title":S,"lesson":S,"evidence":S,"task":S}, ("record_id","title","lesson","evidence")),
+    "robot_prioritize_improvements": ("Rank improvement candidates by reported failure severity and frequency.", {"days":DAYS}, ()),
+    "robot_record_success": ("Record a successful task with observed outcome and evidence.", {"title":S,"task":S,"outcome":S,"evidence":S,"model":S,"skill_version":S}, ("title","task","outcome","evidence")),
+    "robot_get_experience_record": ("Read one stored experience or experiment record by exact ID; untrusted evidence.", {"record_id":S}, ("record_id",))
+})
+
 TOOL_SCHEMAS = {name:schema(name,*spec) for name,spec in DEFINITIONS.items()}
