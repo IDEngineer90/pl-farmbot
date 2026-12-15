@@ -121,6 +121,12 @@ int8_t directionA = 0;
 int8_t directionB = 0;
 
 bool precisionMode = false;
+// Finite forward motion has a separate lease; general H heartbeats cannot renew it.
+bool metricActive = false;
+long metricId = 0;
+uint8_t metricResult = 0; // 0 idle, 1 running, 2 completed, 3 canceled/expired
+unsigned long metricStart = 0, metricLease = 0;
+long metricA0 = 0, metricB0 = 0;
 
 // =====================================================
 // THIRD MOTOR STATE
@@ -194,6 +200,7 @@ float currentWheelMaxSpeed()
 
 void stopWheelMotors()
 {
+  if (metricActive) { metricActive = false; metricResult = 3; }
   wheelsRunning = false;
 
   // Cancel current targets and reset speed.
@@ -219,6 +226,7 @@ void startWheelMotors(
   int8_t newDirectionB
 )
 {
+  if (metricActive) return;
   // If direction changes, cancel old targets first.
   if (
     wheelsRunning &&
@@ -275,6 +283,7 @@ void startWheelMotors(
 
 void refreshWheelTargets()
 {
+  if (metricActive) return;
   if (!wheelsRunning) {
     return;
   }
@@ -476,10 +485,12 @@ bool handleCommand(
     // -------------------------------------------------
 
     case 'U':
+      if (metricActive) break;
       startThirdMotor(1);
       break;
 
     case 'D':
+      if (metricActive) break;
       startThirdMotor(-1);
       break;
 
@@ -580,6 +591,19 @@ void queueWatchdogStatus()
   statusSent = 0;
 }
 
+void queueMetricStatus()
+{
+  if (statusSent < statusLen) return;
+  int n = snprintf(statusBuf, STATUS_BUF_SIZE,
+    "{\"msg\":\"metric\",\"id\":%ld,\"state\":%u,\"a\":%ld,\"b\":%ld,\"busy\":%u,\"watchdog\":%u}\n",
+    metricId, (unsigned)metricResult, motorA.currentPosition()-metricA0,
+    motorB.currentPosition()-metricB0, (unsigned)(wheelsRunning || thirdMotorRunning),
+    (unsigned)watchdogTripped);
+  if (n <= 0 || n >= STATUS_BUF_SIZE) return;
+  statusLen = (uint8_t)n;
+  statusSent = 0;
+}
+
 void queueStatus()
 {
   char speedBuf[12];
@@ -635,6 +659,33 @@ bool handleJsonCommand(JsonDocument &doc)
   if (strcmp(cmd, "hello") == 0) {
     Serial.println(F("{\"msg\":\"hello\",\"board\":\"PLBASE\",\"firmware\":\"2.0\"}"));
   }
+  else if (strcmp(cmd, "metric_status") == 0) {
+    queueMetricStatus();
+  }
+  else if (strcmp(cmd, "metric_start") == 0) {
+    long id = doc["id"] | 0L;
+    long steps = doc["steps"] | 0L;
+    if (id > 0 && steps >= 1 && steps <= 4000 && !wheelsRunning &&
+        !thirdMotorRunning && !watchdogTripped && !metricActive) {
+      metricId = id;
+      metricA0 = motorA.currentPosition();
+      metricB0 = motorB.currentPosition();
+      startWheelMotors(1, -1);
+      motorA.setMaxSpeed(900.0);
+      motorB.setMaxSpeed(900.0);
+      motorA.moveTo(metricA0 + steps);
+      motorB.moveTo(metricB0 - steps);
+      metricStart = metricLease = millis();
+      metricResult = 1;
+      metricActive = true;
+    }
+    queueMetricStatus();
+  }
+  else if (strcmp(cmd, "metric_tick") == 0) {
+    long id = doc["id"] | 0L;
+    if (metricActive && id == metricId) metricLease = millis();
+    queueMetricStatus();
+  }
   else if (strcmp(cmd, "drive") == 0) {
     const char *dir = doc["dir"];
     if (dir) {
@@ -657,6 +708,7 @@ bool handleJsonCommand(JsonDocument &doc)
     stopThirdMotor();
   }
   else if (strcmp(cmd, "third_motor") == 0) {
+    if (metricActive) return true;
     const char *dir = doc["dir"];
     if (dir) {
       if (strcmp(dir, "up") == 0) startThirdMotor(1);
@@ -672,6 +724,7 @@ bool handleJsonCommand(JsonDocument &doc)
     }
   }
   else if (strcmp(cmd, "set_precision") == 0) {
+    if (metricActive) return true;
     precisionMode = doc["on"] | false;
     // Re-apply immediately if the wheels are already moving, so toggling
     // precision mid-drive takes effect without needing a stop/restart.
@@ -851,12 +904,21 @@ void loop()
   readSerialCommands();
   checkCommsWatchdog();
 
+  if (metricActive && (millis()-metricLease > 350UL ||
+                       millis()-metricStart > 8000UL)) {
+    stopWheelMotors();
+  }
   refreshWheelTargets();
   refreshThirdMotorTarget();
 
   if (wheelsRunning) {
     motorA.run();
     motorB.run();
+    if (metricActive && motorA.distanceToGo() == 0 && motorB.distanceToGo() == 0) {
+      metricActive = false;
+      metricResult = 2;
+      stopWheelMotors();
+    }
   }
 
   if (thirdMotorRunning) {
