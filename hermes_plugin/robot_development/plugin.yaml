@@ -1,0 +1,23 @@
+name: robot_development
+version: 0.1.0
+description: Experimental proposal-only learning, skill development and economic planning. No execution, deployment, payments or hardware control.
+provides_tools:
+  - robot_inspect_self
+  - robot_identify_capability_gap
+  - robot_discover_tasks
+  - robot_research_solution
+  - robot_develop_tool
+  - robot_test_tool
+  - robot_create_skill
+  - robot_evaluate_skill
+  - robot_compare_models
+  - robot_learn_from_failure
+  - robot_propose_upgrade
+  - robot_evaluate_task_cost
+  - robot_find_business_opportunity
+  - robot_manage_budget
+  - robot_request_approval
+  - robot_list_development_records
+requires_env:
+  - ROVER_PROJECT_DIR
+python_dependencies: []
