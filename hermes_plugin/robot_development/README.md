@@ -104,3 +104,35 @@ Automatic observations do not capture full images or sensor snapshots.
 Run offline tests before any hardware integration:
     python3 -m unittest discover -s tests -p 'test_experience_hooks.py' -v
     python3 -m unittest discover -s tests -p 'test_robot_development.py' -v
+
+
+## Task lifecycle and idle planning (0.3.0)
+
+The direct-task workflow uses robot_before_task(task, expected, optional category,
+model and skill_version) before planning, then robot_after_task(task_run_id,
+outcome, evidence, optional severity) on every terminal outcome, including
+cancelled or unknown. The former retrieves advisory experience and opens a
+persistent task run; the latter records duration and the reported outcome,
+captures read-only failure context, and closes the run transactionally.
+Duplicate closure returns the original result ID. After a restart, reconcile
+open runs using robot_list_open_tasks; do not assume an interrupted task
+succeeded. There is no global Hermes lifecycle integration for arbitrary
+voice requests yet: configure the task agent to explicitly call these tools.
+Existing mission start/progress and completion wrappers continue to provide
+mission advisory retrieval and reported outcome recording separately.
+
+Set ROBOT_EXPERIENCE_HOOKS=1 and ROBOT_IDLE_HOOK=1 before Hermes loads the
+development plugin to enable the optional once-per-minute idle monitor.
+The monitor records planning opportunities only when there are no open
+tracked tasks, the mission is completed/cancelled or empty, the battery
+reading is fresh and above 20%, and observed activity has been quiet for
+five minutes. Unknown mission state is not eligible. The cooldown is 15
+minutes, with a cap of 1000 idle records. No automatic physical work, model
+invocation, agent wakeup, spending or code deployment occurs. Lack of
+observed activity is NOT verified physical stillness. Other processes,
+manual control and untracked tasks may be active. The result must never
+serve as a movement authorization. The same eligibility check can be called
+explicitly with robot_on_idle, and recorded proposals can be listed with
+robot_list_development_records(kind="robot_on_idle").
+Both environment switches default off; explicit lifecycle tools are available
+when the plugin is enabled. No controller code or firmware changed here.
