@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 from .schemas import TOOL_SCHEMAS
-from . import experience
+from . import experience, task_hooks
 
 def _connect():
     # Separate from repository and live controller state.
@@ -81,6 +81,16 @@ def _dispatch(name, args):
     db = _connect()
     try:
         with db:
+            if name == task_hooks.BEFORE:
+                return task_hooks.before_task(db,args)
+            if name == task_hooks.AFTER:
+                return task_hooks.after_task(db,args,_inspect)
+            if name == task_hooks.IDLE:
+                return task_hooks.on_idle(db,_inspect)
+            if name == "robot_list_open_tasks":
+                task_hooks._schema(db)
+                rows=db.execute("SELECT t.id,t.started,r.body FROM task_runs t JOIN records r ON r.id=t.id WHERE t.finished IS NULL ORDER BY t.started LIMIT 32")
+                return {"open_tasks":[{"task_run_id":i,"started":ts,"task":json.loads(b)["task"][:300]} for i,ts,b in rows],"execution_authorized":False}
             if name in ("robot_find_similar_failures", "robot_retrieve_experience"):
                 return experience.retrieve(db,args,name=="robot_find_similar_failures")
             if name in ("robot_analyze_failure_patterns","robot_prioritize_improvements"):
@@ -93,7 +103,7 @@ def _dispatch(name, args):
             if name == "robot_list_development_records":
                 kind = args.get("kind")
                 limit = args.get("limit", 20)
-                if kind is not None and kind not in TOOL_SCHEMAS:
+                if kind is not None and kind not in TOOL_SCHEMAS and kind != "robot_observed_tool_call":
                     raise ValueError("Unknown record kind")
                 if kind:
                     rows = db.execute("SELECT id,kind,ts,body FROM records WHERE kind=? ORDER BY ts DESC LIMIT ?", (kind,limit))
