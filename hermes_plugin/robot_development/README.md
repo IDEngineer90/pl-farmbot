@@ -79,3 +79,28 @@ policy are still required before unattended operation.
 
 Offline test:
     python3 -m unittest discover -s tests -p 'test_robot_development.py' -v
+
+
+## Automatic observation (experimental opt-in)
+
+Set ROBOT_EXPERIENCE_HOOKS=1 in the actual Hermes process environment before
+loading rover_control in a restricted test profile. Default is disabled.
+The rover_control registration wrapper observes selected platform, arm,
+gripper, perception and mission-completion calls. It preserves original
+motion replies and exceptions, and never wraps emergency/stop handlers.
+A bounded asynchronous queue writes observations to the same SQLite database
+on the same host and OS account. Queue saturation, disk errors and the
+5000 automatic-record cap can drop observations; this is not a safety log.
+No automatic records are deleted; arrange operator-managed archival.
+Mission progress/start responses can include up to three untrusted historical
+matches in experience_advisory. This is advisory after the mission-state
+call, not an interception of the LLM's private planning or an authorization.
+Direct non-mission voice tasks still need explicit robot_retrieve_experience.
+A controller ACK or pose reply is not a verified physical success.
+Mission outcomes are agent-reported, not independently validated.
+Asynchronous physical failures after a tool returns are not intercepted.
+The observer never retries, modifies commands or acquires hardware.
+Automatic observations do not capture full images or sensor snapshots.
+Run offline tests before any hardware integration:
+    python3 -m unittest discover -s tests -p 'test_experience_hooks.py' -v
+    python3 -m unittest discover -s tests -p 'test_robot_development.py' -v
