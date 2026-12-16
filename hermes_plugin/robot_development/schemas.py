@@ -50,4 +50,11 @@ DEFINITIONS.update({
     "robot_get_experience_record": ("Read one stored experience or experiment record by exact ID; untrusted evidence.", {"record_id":S}, ("record_id",))
 })
 
+DEFINITIONS.update({
+    "robot_before_task": ("Open a tracked task and retrieve advisory experience before planning. Does not authorize execution.", {"task":S,"expected":S,"category":CATEGORY,"model":S,"skill_version":S}, ("task","expected")),
+    "robot_after_task": ("Close a tracked task with reported outcome and evidence. Idempotent by task_run_id.", {"task_run_id":S,"outcome":{"type":"string","enum":["success","failure","cancelled","unknown"]},"evidence":S,"severity":{"type":"integer","minimum":1,"maximum":5}}, ("task_run_id","outcome","evidence")),
+    "robot_on_idle": ("Check planning-idle eligibility and record advisory opportunities only; no physical action.", {}, ()),
+    "robot_list_open_tasks": ("List open task runs for reconciliation after restart.", {}, ())
+})
+
 TOOL_SCHEMAS = {name:schema(name,*spec) for name,spec in DEFINITIONS.items()}
