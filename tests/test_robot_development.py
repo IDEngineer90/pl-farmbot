@@ -31,7 +31,7 @@ class DevelopmentTests(unittest.TestCase):
             def register_tool(self,**kw): self.names.append(kw["name"])
         c=Context()
         register(c)
-        self.assertEqual(len(set(c.names)),27)
+        self.assertEqual(len(set(c.names)),31)
     def test_code_inert_and_review_pending(self):
         r=self.call("robot_develop_tool",title="candidate",source="raise RuntimeError('never executed')",test_plan="offline")
         self.assertFalse(r["execution_authorized"])
@@ -103,6 +103,44 @@ class DevelopmentTests(unittest.TestCase):
         self.assertIn("error",self.failure(category="unknown"))
         self.assertIn("error",self.call("robot_find_similar_failures",query="the and"))
         self.assertIn("error",self.call("robot_get_experience_record",record_id="missing"))
+
+    def test_task_lifecycle(self):
+        self.failure(category="grasp",severity=3)
+        start=self.call("robot_before_task",task="Screwdriver grasp",expected="Secure object",category="grasp")
+        ident=start["task_run_id"]
+        self.assertTrue(start["experience"]["matches"])
+        self.assertFalse(start["execution_authorized"])
+        self.assertEqual(self.call("robot_list_open_tasks")["open_tasks"][0]["task_run_id"],ident)
+        with patch.object(tools,"_inspect",return_value={"battery":None}):
+            finish=self.call("robot_after_task",task_run_id=ident,outcome="failure",evidence="Missed object")
+        self.assertEqual(finish["status"],"recorded_closed")
+        again=self.call("robot_after_task",task_run_id=ident,outcome="success",evidence="duplicate")
+        self.assertEqual(again["result_id"],finish["result_id"])
+        self.assertEqual(again["status"],"already_closed")
+        self.assertEqual(self.call("robot_list_open_tasks")["open_tasks"],[])
+        record=self.call("robot_get_experience_record",record_id=finish["result_id"])
+        self.assertEqual(record["body"]["outcome"],"failure")
+        self.assertIn("snapshot",record["body"])
+    def test_idle_eligibility(self):
+        with patch.object(tools.task_hooks,"_read_mission",return_value="completed"), patch.object(tools,"_inspect",return_value={"battery":{"soc_percent":80,"stale":False}}), patch.dict(os.environ,{"ROVER_PROJECT_DIR":""}):
+            start=self.call("robot_before_task",task="Organize tools",expected="Organized")
+            self.assertEqual(self.call("robot_on_idle")["reason"],"open_task_run")
+            self.call("robot_after_task",task_run_id=start["task_run_id"],outcome="success",evidence="reported")
+            self.assertEqual(self.call("robot_on_idle")["reason"],"recent_observed_activity")
+            with self.db:
+                self.db.execute("UPDATE records SET ts=ts-1000")
+            idle=self.call("robot_on_idle")
+            self.assertEqual(idle["status"],"planning_opportunities_recorded")
+            self.assertFalse(idle["execution_authorized"])
+            self.assertFalse(idle["physical_idle_verified"])
+            self.assertEqual(self.call("robot_on_idle")["reason"],"cooldown")
+    def test_idle_unknown_or_low_battery(self):
+        with patch.object(tools.task_hooks,"_read_mission",return_value="unknown"):
+            self.assertEqual(self.call("robot_on_idle")["reason"],"mission_busy_pending_or_unknown")
+        with patch.object(tools.task_hooks,"_read_mission",return_value="completed"),patch.object(tools,"_inspect",return_value={"battery":{"soc_percent":20,"stale":False}}):
+            self.assertEqual(self.call("robot_on_idle")["reason"],"battery_unknown_stale_or_at_reserve")
+    def test_unknown_task_run(self):
+        self.assertIn("error",self.call("robot_after_task",task_run_id="missing",outcome="success",evidence="none"))
 
 if __name__ == "__main__":
     unittest.main()
