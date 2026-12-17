@@ -397,6 +397,18 @@ MAX_FRAME_AGE_S = 1.0
 # object would raise, or worse, leave it in an inconsistent state).
 camera_reconfig_lock = threading.Lock()
 
+# Opt-in supervised depth-only mapping. The arm and carriage must be held
+# in the physically verified navigation pose for the entire mapping session.
+_mapping_feed = None
+if os.environ.get("ROVER_MAPPING_ENABLE") == "1":
+    try:
+        from mapping.frame_feed import FrameFeed, runtime_dir
+        if os.environ.get("ROVER_MAPPING_SERIAL") != left_serial:
+            raise ValueError("mapping camera serial must match existing wrist camera")
+        _mapping_feed = FrameFeed(runtime_dir(), rs)
+    except Exception as e:
+        print(f">> [mapping] disabled: {e}")
+
 def realsense_thread():
     global latest_left, latest_right, latest_frame_ts, RUNNING
     while RUNNING:
@@ -416,6 +428,9 @@ def realsense_thread():
                 latest_left = arrL
                 latest_right = arrR
                 latest_frame_ts = time.time()
+
+            if _mapping_feed is not None and dL:
+                _mapping_feed.offer(dL)
 
         except Exception:
             time.sleep(0.01)
@@ -541,6 +556,8 @@ def get_latest_eye_in_hand_frame():
 
     Returns (None, None, None, frame_id) if no color frame came back."""
     global _eye_in_hand_frame_id
+    if _mapping_feed is not None:
+        _mapping_feed.invalidate()
     with camera_reconfig_lock:
         pipelines[left_serial].stop()
         try:
