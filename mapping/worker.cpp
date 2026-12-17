@@ -2,7 +2,7 @@
 #include <rtabmap/core/Rtabmap.h>
 #include <rtabmap/core/Odometry.h>
 #include <rtabmap/core/OdometryInfo.h>
-#include <rtabmap/core/CameraModel.h>
+#include <rtabmap/core/LaserScan.h>
 #include <rtabmap/core/SensorData.h>
 #include <opencv2/core.hpp>
 #include <atomic>
@@ -30,25 +30,22 @@ static double now() {
 struct Frame {
     std::string session;
     unsigned long long seq = 0;
-    double stamp = 0, fx = 0, fy = 0, cx = 0, cy = 0;
-    cv::Mat rgb, depth;
+    double stamp = 0;
+    cv::Mat points;
 };
 static bool read_frame(const fs::path &path, Frame &f) {
     std::ifstream in(path, std::ios::binary);
     std::string line, magic;
     if (!std::getline(in, line) || line.size() > 512) return false;
     std::istringstream h(line);
-    int w = 0, height = 0;
-    if (!(h >> magic >> f.session >> f.seq >> f.stamp >> w >> height >> f.fx >> f.fy >> f.cx >> f.cy)
-        || magic != "PLRGBD1" || f.session.size() != 32 ||
+    int count = 0;
+    if (!(h >> magic >> f.session >> f.seq >> f.stamp >> count)
+        || magic != "PLSCAN1" || f.session.size() != 32 ||
         f.session.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        w <= 0 || w > 640 || height <= 0 || height > 480 ||
-        !std::isfinite(f.stamp) || !std::isfinite(f.fx) || !std::isfinite(f.fy) ||
-        !std::isfinite(f.cx) || !std::isfinite(f.cy) || f.fx <= 0 || f.fy <= 0) return false;
-    f.rgb = cv::Mat(height, w, CV_8UC3);
-    f.depth = cv::Mat(height, w, CV_32FC1);
-    in.read(reinterpret_cast<char*>(f.rgb.data), w * height * 3);
-    in.read(reinterpret_cast<char*>(f.depth.data), w * height * 4);
+        count < 100 || count > 30000 || !std::isfinite(f.stamp)) return false;
+    f.points = cv::Mat(1, count, CV_32FC3);
+    in.read(reinterpret_cast<char*>(f.points.data), count * 3 * sizeof(float));
+    if (!in || !cv::checkRange(f.points)) return false;
     return bool(in) && in.peek() == EOF;
 }
 static void publish(const fs::path &dir, const std::string &state, const Frame &f,
@@ -93,6 +90,13 @@ int main(int argc, char **argv) {
         params["Rtabmap/MemoryThr"]="300";
         params["Rtabmap/DetectionRate"]="0"; // caller gates map updates
         params["RGBD/CreateOccupancyGrid"]="true";
+        params["Odom/Strategy"]="0";
+        params["Reg/Strategy"]="1";
+        params["Kp/MaxFeatures"]="0";
+        params["RGBD/ProximityBySpace"]="true";
+        params["Grid/Sensor"]="0";
+        params["Grid/3D"]="true";
+        params["Icp/VoxelSize"]="0.05";
         params["Grid/CellSize"]="0.05";
         params["Grid/RangeMax"]="4";
         std::unique_ptr<Odometry> odom(Odometry::create(params));
@@ -102,8 +106,9 @@ int main(int argc, char **argv) {
         publish(dir, "waiting_for_frames", last, Transform(), updates);
         while (running) {
             Frame f;
-            if (!read_frame(dir/"frame.bin", f) || now()-f.stamp > 1.0 || now()-f.stamp < -0.1) {
+            if (!fs::exists(dir/"capture.enabled") || !read_frame(dir/"frame.bin", f) || now()-f.stamp > 1.0 || now()-f.stamp < -0.1) {
                 publish(dir,"waiting_for_fresh_frames",last,Transform(),updates);
+                if (!last.session.empty()) break; // a gap invalidates the reference
                 std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue;
             }
             if (!last.session.empty() && f.session != last.session) {
@@ -114,12 +119,12 @@ int main(int argc, char **argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue;
             }
             last=f;
-            CameraModel camera(f.fx,f.fy,f.cx,f.cy,CameraModel::opticalRotation(),0,f.rgb.size());
-            SensorData data(f.rgb,f.depth,camera,0,f.stamp);
+            LaserScan scan(f.points, f.points.cols, 4.0f, LaserScan::kXYZ, Transform::getIdentity());
+            SensorData data(scan, 0, f.stamp);
             OdometryInfo info;
             Transform odom_pose=odom->process(data,&info);
             if (odom_pose.isNull()) {
-                publish(dir,"tracking_lost",f,Transform(),updates); continue;
+                publish(dir,"tracking_lost",f,Transform(),updates); break; // no automatic recovery in the pilot
             }
             if (f.stamp-last_update >= 1.0) {
                 if (map.process(data,odom_pose)) ++updates;
