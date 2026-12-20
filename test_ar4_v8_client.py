@@ -12,7 +12,10 @@
 # move. External axes actually live in "pose"[6:9] (teensy81.ino:1904-
 # 1913) - confirmed against the real firmware source, not inferred.
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from ar4_v8_client import AR4RobotV8
 
@@ -114,6 +117,89 @@ class ReadLineTolerantDecodeTests(unittest.TestCase):
         self.robot.serial_connection = None
         with self.assertRaises(RuntimeError):
             self.robot.read_line()
+
+
+class EncoderLoopModeTests(unittest.TestCase):
+    def setUp(self):
+        self.robot = AR4RobotV8(port="COM_TEST")
+        self.sent = []
+        # Exercise the real send_json() + ancestor serialization, while
+        # forbidding any real serial I/O.
+        self.robot.send = lambda line: self.sent.append(json.loads(line))
+        self.robot.read_response = lambda: "PARAMETERS_UPDATED"
+        self.robot._wait_for_message = lambda *a, **k: {"msg": "robot_pos"}
+        self.robot.get_joints = lambda: [1, 2, 3, 4, 5, 6]
+        self.robot.get_ext_axes = lambda: [12.5, 3.0, 7.0]
+        self.defaults = Path(__file__).with_name("ar4_v8_defaults.json")
+
+    def test_initialization_loads_open_loop_without_changing_firmware_params(self):
+        config = json.loads(self.defaults.read_text())
+        self.assertEqual(config["encoder_loop_mode"], "111111")
+        self.assertEqual(self.robot.encoder_loop_mode, "000000")
+        self.assertEqual(self.robot.update_params(self.defaults), "PARAMETERS_UPDATED")
+        self.assertEqual(self.robot.encoder_loop_mode, "111111")
+        self.assertEqual(self.sent[-1], {"cmd": "update_params", "params":
+                                        self.robot._build_update_params_payload(config)})
+
+    def test_all_motion_methods_send_configured_loop_mode(self):
+        self.robot.update_params(self.defaults)
+        self.robot.move_joint_angles(1, 2, 7, 4, 5, 6)
+        self.assertEqual(self.sent[-1]["j"], [1, 2, 7, 4, 5, 6, 12.5, 3.0, 7.0])
+        self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+        self.robot.move_ext_axes(2, 3, 4)
+        self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+        self.robot.move_cartesian(100, 0, 200, 0, 0, 0)
+        self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+        self.robot.move_linear(100, 0, 200, 0, 0, 0)
+        self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+        for cmd in self.robot._ENCODER_MOTION_COMMANDS:
+            with self.subTest(cmd=cmd):
+                original = {"cmd": cmd}
+                self.robot.send_json(original)
+                self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+                self.assertNotIn("loop_mode", original)
+
+    def test_stop_homing_and_status_commands_unchanged(self):
+        self.robot.update_params(self.defaults)
+        for cmd in ("stop", "calibrate", "calibrate_stage2", "get_position", "test_limit_switches"):
+            self.robot.send_json({"cmd": cmd})
+            self.assertEqual(self.sent[-1], {"cmd": cmd})
+
+    def test_rejected_parameter_load_does_not_enable_open_loop(self):
+        self.robot.read_response = lambda: "FAILED"
+        self.assertEqual(self.robot.update_params(self.defaults), "UPDATE FAILED: FAILED")
+        self.assertEqual(self.robot.encoder_loop_mode, "000000")
+
+    def test_missing_and_invalid_modes(self):
+        config = json.loads(self.defaults.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            del config["encoder_loop_mode"]
+            path.write_text(json.dumps(config))
+            self.robot.update_params(path)
+            self.assertEqual(self.robot.encoder_loop_mode, "000000")
+            for mode in (None, 111111, "", "11111", "11111x", "1111111"):
+                config["encoder_loop_mode"] = mode
+                path.write_text(json.dumps(config))
+                before = len(self.sent)
+                with self.assertRaises(ValueError):
+                    self.robot.update_params(path)
+                self.assertEqual(len(self.sent), before)
+
+    def test_mode_cannot_be_overridden_by_motion_request(self):
+        with self.assertRaises(ValueError):
+            self.robot.send_json({"cmd": "move_joints", "loop_mode": "111111"})
+        self.robot.update_params(self.defaults)
+        with self.assertRaises(ValueError):
+            self.robot.send_json({"cmd": "move_joints", "loop_mode": "000000"})
+
+    def test_encoder_dependent_position_correction_and_uncontrolled_motion_blocked(self):
+        self.robot.update_params(self.defaults)
+        before = len(self.sent)
+        for cmd in ("correct_position", "home_position", "play_gcode_file", "play_gcode_file_steps"):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                self.robot.send_json({"cmd": cmd})
+        self.assertEqual(len(self.sent), before)
 
 
 if __name__ == "__main__":

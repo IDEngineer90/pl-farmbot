@@ -29,6 +29,8 @@
 # Kept as a subclass rather than editing ARrobot.py directly, so that file
 # stays a clean, diffable copy of upstream - see its own header comment.
 
+import json
+
 from ARrobots.ARrobot import ARRobot
 
 
@@ -65,6 +67,63 @@ def _stop_flag_reason(reply):
 
 
 class AR4RobotV8(ARRobot):
+    # AR4 v8.1's checkEncoders() checks a joint only when its LoopMode
+    # is 0; 1 means open-loop step counting for that joint. The firmware
+    # reads these six digits on EACH motion command, not in update_params.
+    # Default to encoder monitoring until a trusted hardware config is
+    # loaded successfully. Never infer mode from an alarm or an AI request.
+    _ENCODER_MOTION_COMMANDS = frozenset({
+        "move_joints", "move_j", "move_l", "move_a", "move_c", "move_vis",
+        "live_joint_jog", "live_cart_jog", "live_tool_jog", "jog_t",
+        "write_gcode_move", "write_gcode_move_precalc",
+    })
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._encoder_loop_mode = "000000"
+
+    @property
+    def encoder_loop_mode(self):
+        """Host-configured J1-J6 motion mode (not a firmware readback)."""
+        return self._encoder_loop_mode
+
+    def update_params(self, config_file="defaults.json"):
+        # Keep the upstream update_params wire format, including its encoder
+        # scaling values; zeroing CPR or drive microsteps is not a way to
+        # disable encoder checks. Only the host uses encoder_loop_mode.
+        config_path = self._find_config_file(config_file)
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        mode = config.get("encoder_loop_mode", "000000")
+        if not isinstance(mode, str) or len(mode) != 6 or any(c not in "01" for c in mode):
+            raise ValueError("encoder_loop_mode must be a six-character string of 0/1 (J1-J6)")
+
+        payload = self._build_update_params_payload(config)
+        self.send_json({"cmd": "update_params", "params": payload})
+        response = self.read_response()
+        if response == "PARAMETERS_UPDATED":
+            self._encoder_loop_mode = mode
+            return response
+        return f"UPDATE FAILED: {response}"
+
+    def send_json(self, command_dict):
+        cmd = command_dict.get("cmd")
+        if cmd in self._ENCODER_MOTION_COMMANDS:
+            # Centralize this for inherited Cartesian/linear/spline moves,
+            # joint moves and external-axis moves. A caller cannot silently
+            # override the hardware configuration.
+            if "loop_mode" in command_dict and command_dict["loop_mode"] != self.encoder_loop_mode:
+                raise ValueError("motion loop_mode conflicts with configured encoder_loop_mode")
+            command_dict = dict(command_dict, loop_mode=self.encoder_loop_mode)
+        elif "1" in self.encoder_loop_mode and cmd in {
+            "correct_position", "home_position", "play_gcode_file",
+            "play_gcode_file_steps",
+        }:
+            # These paths can read absent encoders or execute motion without
+            # accepting our per-motion loop mode (SD playback uses stored
+            # settings). Do not use them for an encoder-free configuration.
+            raise ValueError(f"{cmd} is not supported with open-loop joints")
+        return super().send_json(command_dict)
 
     def config_ext_axis(self, j7, j8, j9):
         """
