@@ -35,6 +35,7 @@ provides_tools:
   - arm_get_status       # controller state machine - connection/calibration/movement_allowed
   - arm_initialize       # mandatory before arm_move_*; two-call gate (prep, then operator_confirmed=true)
   - arm_move_joints
+  - arm_move_joint_relative  # signed degrees, 1-based J1-J6, hold other axes
   - arm_move_cartesian
   - arm_get_ext_axes   # J7/J8/J9 carriage - separate from the 6-DOF arm's J1-J6
   - arm_move_ext_axes

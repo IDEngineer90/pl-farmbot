@@ -281,3 +281,32 @@ Never ignore an EC/EB flag if one is received. Before a physical test,
 review the local configuration and verify the workspace is clear. After
 installing encoders, set the mode for only those connected, validated axes
 to zero and reinitialize with operator confirmation.
+
+### Relative single-joint movement
+
+For "move joint 3 by five degrees", call the registered tool:
+
+```json
+{"tool":"arm_move_joint_relative","joint":3,"degrees":5,"speed":5}
+```
+
+Joint numbers are **1–6**, angles are signed degrees (negative reverses
+direction), and speed is percentage of maximum (default 5). The controller
+reads one live firmware position, computes the selected joint target, keeps
+the other five joint angles and J7–J9 targets unchanged, and sends one
+nine-axis command through the existing configured encoder loop mode. It
+requires READY and J1–J9 calibrated, finite position feedback, and valid
+configured limits. It refuses a target outside limits rather than clamping,
+does not home or clear alarms automatically, and never retries movement.
+Other concurrent arm transactions in the same plugin process return
+`ARM_BUSY` rather than queue. Use a single controller process owning the
+Teensy serial connection; this is not a cross-process lock. Explicit
+`arm_stop`/`robot_stop` requests invalidate calibration and can interrupt
+the pending relative move without waiting for the transaction lock.
+A software stop request is not proof that physical motion stopped; use the
+hardware E-stop for urgent safety.
+
+Results distinguish requested targets from firmware-reported positions.
+With encoders disconnected, the report is based on step counts, not
+independent physical measurement. Clear the workspace and validate small
+moves on hardware; joint limits are not collision avoidance.

@@ -398,7 +398,8 @@ TOOL_SCHEMAS = {
             "needs to stop right now and you don't want to figure out "
             "which subsystem is moving. Combines platform_stop + arm_stop; "
             "call those individually only if you specifically want one "
-            "subsystem left alone."
+            "subsystem left alone. The arm stop invalidates calibration; "
+            "a sent stop request is not confirmation of physical standstill."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -434,6 +435,30 @@ TOOL_SCHEMAS = {
                           "description": "Percent of max speed."}
             },
             "required": ["joints"]
+        }
+    },
+
+    "arm_move_joint_relative": {
+        "name": "arm_move_joint_relative",
+        "description": (
+            "Move exactly one AR4 arm joint relative to its current firmware-reported angle. "
+            "Use this for commands like 'move joint 3 by 5 degrees'; do not calculate absolute "
+            "targets yourself. Joint numbers are 1-6 (not zero-based); signed degrees, not radians. "
+            "The controller reads the live pose, holds all other joints and external axes, checks "
+            "configured limits and READY/calibration for J1-J9, and refuses faults or invalid feedback. "
+            "Default speed is 5 percent. Does NOT home, clear faults, retry or perform collision planning. "
+            "Open-loop position is estimated from steps; ensure the workspace is clear."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "joint": {"type": "integer", "minimum": 1, "maximum": 6},
+                "degrees": {"type": "number", "description": "Signed angle change in degrees; nonzero."},
+                "speed": {"type": "number", "minimum": 1, "maximum": 100, "default": 5,
+                          "description": "Percent of maximum speed."}
+            },
+            "required": ["joint", "degrees"],
+            "additionalProperties": False
         }
     },
 
@@ -708,9 +733,11 @@ TOOL_SCHEMAS = {
     "arm_stop": {
         "name": "arm_stop",
         "description": (
-            "Immediately abort any in-progress AR4 arm move - a real, "
-            "firmware-confirmed soft stop (teensy81.ino handles it the "
-            "moment it's read, even mid-move), not a cosmetic no-op."
+            "Send a soft-stop request to the AR4 without waiting for another "
+            "arm transaction. Invalidates calibration and cancels an undispatched "
+            "relative move. A sent request is not confirmation of physical "
+            "standstill; firmware handling can depend on the motion mode. "
+            "Use the physical E-stop for urgent physical safety."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
