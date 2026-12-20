@@ -806,6 +806,12 @@ def arm_initialize(args, **kw):
         ARM_STATE.enter_fault(f"update_params() did not confirm: {params_result}")
         return _error(f"parameter load failed, aborting before any motion: {params_result}")
 
+    # This is a host policy, not firmware readback: v8.1 consumes loop_mode
+    # on each motion command. Surface it so an operator can verify init.
+    encoder_loop_mode = _arm.encoder_loop_mode
+    _log_arm_init_event({"event": "encoder_loop_mode_configured",
+                         "encoder_loop_mode": encoder_loop_mode,
+                         "position_feedback": "step_count_only" if encoder_loop_mode == "111111" else "configured_per_joint"})
     ARM_STATE.advance("PARAMETERS_LOADED")
 
     # Step 3: configure external axes
@@ -858,6 +864,7 @@ def arm_initialize(args, **kw):
             "state": ARM_STATE.get(),
             "firmware": hello,
             "parameters_loaded": True,
+            "encoder_loop_mode": encoder_loop_mode,
             "external_axes_configured": True,
             "limit_switch_test_j1_j6": limit_switches,
             "platform_status": platform_status,
@@ -956,6 +963,7 @@ def arm_initialize(args, **kw):
     return _ok({
         "state": "READY",
         "movement_allowed": True,
+        "encoder_loop_mode": encoder_loop_mode,
         "firmware": hello,
         "calibrated_axes": calibrated_axes,
         "joints": joints,

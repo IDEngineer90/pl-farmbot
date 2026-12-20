@@ -256,3 +256,28 @@ accumulate indefinitely:
 - `arm_move_cartesian`'s reach check is a loose ~900mm straight-line sanity
   bound, not real reachability - the firmware's own kinematic-error
   reporting is the actual check.
+
+### AR4 without connected encoders (current hardware)
+
+During `arm_initialize`, the client reads the host-only
+`encoder_loop_mode` field in `ar4_v8_defaults.json`. It is a six-character
+J1–J6 string: `1` selects open-loop step tracking, `0` selects encoder
+discrepancy monitoring. This specific robot currently has no connected
+encoders, so the configuration is `111111`. When the field is absent,
+the client defaults to `000000`.
+
+The official v8.1 firmware reads `loop_mode` on each supported motion
+command, rather than as part of `update_params`. The client injects the
+loaded setting in every supported motion payload. Initialization includes
+the configured mode in its response and logs; it is not a firmware
+readback. The existing encoder scaling values are unchanged. Encoder-based
+position correction and unsupported debug/SD playback moves are refused
+when any joint is open-loop.
+
+**Open-loop positions are step-count estimates, not physical measurements.**
+The encoder discrepancy check cannot detect missed steps on these axes.
+Keep homing, E-stop, joint limits, and all fault/READY gates in place.
+Never ignore an EC/EB flag if one is received. Before a physical test,
+review the local configuration and verify the workspace is clear. After
+installing encoders, set the mode for only those connected, validated axes
+to zero and reinitialize with operator confirmation.

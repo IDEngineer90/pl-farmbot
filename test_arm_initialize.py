@@ -39,6 +39,7 @@ class FakeArm:
         self.connected = False
         self.hello_reply = dict(HELLO_OK)
         self.update_params_reply = "PARAMETERS_UPDATED"
+        self.encoder_loop_mode = "111111"
         self.config_ext_axis_reply = {"ok": True, "raw": "Ext_Axes_Calebrated"}
         self.limit_switches_reply = " J1 = 0   J2 = 0   J3 = 0   J4 = 0   J5 = 0   J6 = 0"
         self.home_stages = [
@@ -146,11 +147,13 @@ class ArmInitializeTests(unittest.TestCase):
     def test_successful_initialization(self):
         prep = self._init(False)
         self.assertEqual(prep["state"], "CALIBRATION_REQUIRED")
+        self.assertEqual(prep["encoder_loop_mode"], "111111")
         self.assertEqual(ARM_STATE.get(), "CALIBRATION_REQUIRED")
 
         result = self._init(True)
         self.assertEqual(result["state"], "READY")
         self.assertTrue(result["movement_allowed"])
+        self.assertEqual(result["encoder_loop_mode"], "111111")
         self.assertEqual(ARM_STATE.get(), "READY")
         self.assertEqual(ARM_STATE.snapshot()["calibrated_axes"], list(range(1, 10)))
 

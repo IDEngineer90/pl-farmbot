@@ -47,6 +47,9 @@
   "J1StepDeg": 88.888, "J2StepDeg": 111.111, "J3StepDeg": 111.111,
   "J4StepDeg": 99.555, "J5StepDeg": 43.72,   "J6StepDeg": 44.444,
 
+  "_encoder_loop_mode_note": "This physical AR4 currently has no J1-J6 encoders connected. Host-only setting, sent as loop_mode on each supported v8.1 motion command: 1=open-loop, 0=encoder discrepancy monitoring. Re-enable only for physically installed and validated encoders. Positions are computed from steps, not independently measured; never bypass E-stop, soft limits, homing or FAULT checks. Keep CPR and DriveMS values unchanged.",
+  "encoder_loop_mode": "111111",
+
   "J1EncCPR": 4000, "J1DriveMS": 800,
   "J2EncCPR": 4000, "J2DriveMS": 800,
   "J3EncCPR": 4000, "J3DriveMS": 800,
