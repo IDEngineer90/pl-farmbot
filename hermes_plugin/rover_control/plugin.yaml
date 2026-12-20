@@ -59,6 +59,33 @@ provides_tools:
   - robot_get_state
   - robot_acquire_control
   - robot_release_control
+  - arm_validate_trajectory
+  - arm_execute_sequence
+  - arm_approach_object
+  - arm_pick_object
+  - arm_place_object
+  - arm_verify_grasp
+  - platform_calibrate_motion
+  - platform_move_distance
+  - platform_rotate_degrees
+  - platform_navigate_to_location
+  - platform_approach_object
+  - platform_explore_area
+  - robot_remember_location
+  - robot_remember_object
+  - robot_find_object
+  - robot_get_local_map
+  - robot_compare_environment
+  - robot_list_skills
+  - robot_validate_skill
+  - robot_execute_skill
+  - robot_get_skill_progress
+  - robot_cancel_skill
+  - robot_test_skill
+  - robot_learn_from_failure
+  - robot_evaluate_performance
+  - robot_suggest_improvement
+  - robot_compare_models
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")
