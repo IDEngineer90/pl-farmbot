@@ -14,6 +14,9 @@ import json
 import os
 import sys
 import unittest
+from unittest.mock import patch
+import tempfile
+from pathlib import Path
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("ROVER_PROJECT_DIR", _PROJECT_DIR)
@@ -120,6 +123,14 @@ class FakeArm:
 
 class ArmInitializeTests(unittest.TestCase):
     def setUp(self):
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        runtime_patch = patch.object(tools.ops, "ROOT", Path(runtime.name))
+        runtime_patch.start()
+        self.addCleanup(runtime_patch.stop)
+        mode_patch = patch.dict(os.environ, {"ROVER_REQUIRE_CONTROL_LEASE": "0"})
+        mode_patch.start()
+        self.addCleanup(mode_patch.stop)
         self.fake = FakeArm()
         self._real_arm = tools._arm
         tools._arm = self.fake

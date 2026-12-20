@@ -1091,6 +1091,22 @@ def _handle_control_command(doc):
             # a shared variable, so they're not available here yet.
         }
 
+    if cmd == "check_clearance":
+        # Reuse the live depth pipeline, not an RGB capture or a new camera.
+        from platform_clearance import describe_clearance
+        with frame_lock:
+            left = None if latest_left is None else latest_left.copy()
+            right = None if latest_right is None else latest_right.copy()
+            timestamp = latest_frame_ts
+        threshold = doc.get("clearance_m", BASE_SAFE_DISTANCE)
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not STOP_DISTANCE <= threshold <= 6:
+            return {"msg": "error", "data": "clearance_m outside supported bounds"}
+        return describe_clearance(left, right, depth_scales.get(left_serial),
+                                  depth_scales.get(right_serial), frame_ts=timestamp,
+                                  now=time.time(), max_age_s=MAX_FRAME_AGE_S,
+                                  expect_right=right_serial is not None, band_half=BAND_BASE,
+                                  clearance_m=threshold)
+
     if cmd == "enter_maintenance":
         return enter_maintenance()
 
@@ -1103,7 +1119,7 @@ def _handle_control_command(doc):
     # unlikely. `arduino` is closed during maintenance - any of these would
     # throw on arduino.write() anyway, but this returns a clear reason
     # instead of a raw "I/O operation on closed file" traceback.
-    if maintenance_mode and cmd in ("drive", "drive_timed", "stop", "third_motor", "set_precision"):
+    if maintenance_mode and cmd in ("drive", "drive_timed", "stop", "stop_all", "third_motor", "set_precision"):
         return {"msg": "error", "data": "platform is in maintenance mode (firmware upload in progress) - call exit_maintenance first"}
 
     if cmd == "drive":
@@ -1149,10 +1165,12 @@ def _handle_control_command(doc):
         controller.start(code, duration)
         return {"msg": "ack", "duration_s": duration}
 
-    if cmd == "stop":
+    if cmd in ("stop", "stop_all"):
         _cancel_active_timed_drive()
         _drive_pulse.cancel()
         stop(reason="explicit_stop_command")
+        if cmd == "stop_all":
+            send("X")  # auxiliary motor; wheel stop alone does not stop it
         return {"msg": "ack"}
 
     if cmd == "set_precision":
