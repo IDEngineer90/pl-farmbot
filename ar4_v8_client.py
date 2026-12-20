@@ -419,15 +419,28 @@ class AR4RobotV8(ARRobot):
                 "reset J7/J8/J9 to 0"
             )
 
+        self.send_joint_targets([j1, j2, j3, j4, j5, j6], ext, speed, acc, dec)
+        return self.wait_joint_targets()
+
+    def send_joint_targets(self, joints, ext_axes, speed=25, acc=10, dec=10):
+        """Send a nine-axis target from one validated position snapshot.
+
+        Splitting send/wait lets the controller arbitrate a stop against
+        dispatch without preventing a stop during the reply wait.
+        The caller owns the position/limit/readiness validation.
+        """
+        if len(joints) != 6 or len(ext_axes) != 3:
+            raise ValueError("expected six joint angles and three external-axis positions")
         self.send_json({
             "cmd": "move_joints",
-            "j": [j1, j2, j3, j4, j5, j6] + list(ext),
+            "j": list(joints) + list(ext_axes),
             "spd_type": "percent",
             "spd": speed,
             "acc": acc,
             "dec": dec
         })
 
+    def wait_joint_targets(self):
         return self._wait_for_message(["robot_pos", "error"], timeout=120)
 
     def read_line(self):

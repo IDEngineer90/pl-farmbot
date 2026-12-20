@@ -31,6 +31,8 @@
 import base64
 import http.client
 import json
+import math
+from functools import wraps
 import os
 import sys
 import threading
@@ -104,6 +106,37 @@ _nano_connect_lock = threading.Lock()
 # already holding this lock.
 _arm_connect_lock = threading.RLock()
 _ARM_MAINTENANCE = False
+_arm_transaction_lock = threading.RLock()
+_arm_stop_generation = 0
+
+
+def _arm_serial_transaction(handler):
+    # Reject overlapping calls rather than queue a stale movement or let
+    # two callers consume each other's serial replies. Stop deliberately
+    # bypasses this lock; maintenance can still release the connection.
+    @wraps(handler)
+    def guarded(args, **kw):
+        if not _arm_transaction_lock.acquire(blocking=False):
+            return json.dumps({"success": False, "error": "ARM_BUSY",
+                               "message": "another arm transaction is active; do not queue or retry motion automatically"})
+        try:
+            return handler(args, **kw)
+        finally:
+            _arm_transaction_lock.release()
+    return guarded
+
+
+def _request_arm_stop():
+    global _arm_stop_generation
+    # The relative move takes this same (brief) lock at dispatch. An
+    # operator stop between the read and send cancels that move.
+    with _arm_connect_lock:
+        _arm_stop_generation += 1
+        _ensure_arm_connected()
+        try:
+            _arm.stop()
+        finally:
+            ARM_STATE.invalidate("arm stop requested; position/calibration validity must be re-established")
 
 
 def _ensure_arm_connected():
@@ -519,11 +552,7 @@ def robot_stop(args, **kw):
         result["platform"] = {"error": str(e)}
 
     try:
-        _ensure_arm_connected()
-        # .stop() bypasses _arm's own command_lock by design (see the
-        # header comment) - it reaches the Teensy even while this same
-        # _arm instance is mid-move from a concurrent arm_move_* call.
-        _arm.stop()
+        _request_arm_stop()
         result["arm"] = {"status": "stop sent"}
     except Exception as e:
         result["arm"] = {"error": str(e)}
@@ -595,6 +624,7 @@ def _ext_axes_within_limits(j7, j8, j9):
 # Arm / gripper tools - short-lived connection per call
 # ------------------------------------------------------------------
 
+@_arm_serial_transaction
 def arm_get_pose(args, **kw):
     try:
         _ensure_arm_connected()
@@ -603,6 +633,7 @@ def arm_get_pose(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_get_joints(args, **kw):
     try:
         _ensure_arm_connected()
@@ -611,6 +642,7 @@ def arm_get_joints(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_move_joints(args, **kw):
     joints = args["joints"]
     if len(joints) != 6:
@@ -632,14 +664,135 @@ def arm_move_joints(args, **kw):
         if rejection is not None:
             return json.dumps(rejection)
         result = _arm.move_joints(joints, speed=args.get("speed", 25))
-        if result is not None:
-            ARM_STATE.observe_reply(result)
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+        if result is None:
+            ARM_STATE.invalidate("arm_move_joints timed out waiting for move result")
+            return _error("timed out waiting for move result")
+        ARM_STATE.observe_reply(result)
+        if result.get("msg") == "error":
+            ARM_STATE.invalidate(f"arm_move_joints firmware error: {result}")
+        return _ok(result)
     except Exception as e:
         ARM_STATE.invalidate(f"arm_move_joints failed: {e}")
         return _error(str(e))
 
 
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _relative_position(reply):
+    """Validate the complete v8.1 position reply, including stop flags."""
+    if not isinstance(reply, dict) or reply.get("msg") != "robot_pos":
+        raise ValueError(f"no valid robot_pos reply: {reply!r}")
+    flag = reply.get("flag")
+    if not isinstance(flag, str):
+        raise ValueError("position reply missing a valid firmware flag")
+    if ARM_STATE.observe_reply(reply):
+        raise ValueError(f"firmware stop/fault: {flag}")
+    if flag not in ("", "EC000000"):
+        ARM_STATE.enter_fault(f"unexpected firmware flag: {flag}")
+        raise ValueError(f"unexpected firmware flag: {flag}")
+    joints, pose = reply.get("j"), reply.get("pose")
+    if not isinstance(joints, list) or len(joints) != 6 or not all(map(_finite_number, joints)):
+        raise ValueError("expected six finite joint angles in degrees")
+    if not isinstance(pose, list) or len(pose) != 9 or not all(map(_finite_number, pose)):
+        raise ValueError("expected nine finite pose values (including J7-J9)")
+    return list(joints), list(pose[6:9])
+
+
+@_arm_serial_transaction
+def arm_move_joint_relative(args, **kw):
+    """Move one J1-J6 by signed degrees using a single live snapshot."""
+    joint, degrees, speed = args.get("joint"), args.get("degrees"), args.get("speed", 5)
+    if type(joint) is not int or not 1 <= joint <= 6:
+        return _error("joint must be an integer from 1 to 6 (J1-J6)")
+    if not _finite_number(degrees) or degrees == 0:
+        return _error("degrees must be a finite nonzero signed number")
+    if not _finite_number(speed) or not 1 <= speed <= 100:
+        return _error("speed must be a finite percentage from 1 to 100")
+    # Relative moves must fail closed when any configured limit is absent
+    # or malformed. Unlike the older absolute helpers, never skip bounds.
+    limits = _JOINT_LIMITS
+    ext_limits = _EXT_AXIS_LIMITS
+    if (not limits or len(limits) != 6 or
+            any(not _finite_number(v) or v <= 0 for pair in limits for v in pair) or
+            not ext_limits or set(ext_limits) != {7, 8, 9} or
+            any(not _finite_number(v) or v <= 0 for v in ext_limits.values())):
+        return _error("valid configured J1-J9 limits are required; refusing motion")
+
+    try:
+        with _arm_connect_lock:
+            _ensure_arm_connected()
+            # Firmware commands contain nine targets, even when only one
+            # changes. Require a valid reference for every held axis.
+            rejection = ARM_STATE.require_ready_for_axes(range(1, 10))
+            if rejection is not None:
+                return json.dumps(rejection)
+            stop_generation = _arm_stop_generation
+
+        before, ext = _relative_position(_arm.get_position())
+        ok, reason = _joints_within_limits(before)
+        if not ok:
+            raise ValueError(f"starting position outside configured limits: {reason}")
+        ok, reason = _ext_axes_within_limits(*ext)
+        if not ok:
+            raise ValueError(f"starting position outside configured limits: {reason}")
+
+        target = list(before)
+        target[joint - 1] += degrees
+        if not all(map(_finite_number, target)):
+            return _error("target is not finite")
+        ok, reason = _joints_within_limits(target)
+        if not ok:
+            return _error(f"rejected, not clamped: {reason}")
+
+        with _arm_connect_lock:
+            if _arm_stop_generation != stop_generation or _ARM_MAINTENANCE:
+                return _error("stop or maintenance requested; relative move cancelled before dispatch")
+            if not _arm.is_connected():
+                ARM_STATE.note_disconnected("disconnected before relative move")
+                return _error("arm disconnected before relative move")
+            rejection = ARM_STATE.require_ready_for_axes(range(1, 10))
+            if rejection is not None:
+                return json.dumps(rejection)
+            _arm.send_joint_targets(target, ext, speed=speed)
+
+        # Do not hold the connection lock while waiting for the firmware;
+        # a stop must remain callable here. Never automatically retry.
+        reply = _arm.wait_joint_targets()
+        after, ext_after = _relative_position(reply)
+        with _arm_connect_lock:
+            if (_arm_stop_generation != stop_generation or _ARM_MAINTENANCE
+                    or not _arm.is_connected() or ARM_STATE.get() != "READY"):
+                ARM_STATE.invalidate("relative move interrupted or controller state changed")
+                return _error("relative move interrupted; verify controller state before further motion")
+        # Report firmware position, not independently measured motion.
+        # Allow for step quantization and firmware's decimal serialization,
+        # but treat a material discrepancy as an uncertain move, not an
+        # invitation to retry or command a corrective movement.
+        if (any(abs(a - b) > 0.1 for a, b in zip(after, target)) or
+                any(abs(a - b) > 0.02 for a, b in zip(ext_after, ext))):
+            ARM_STATE.invalidate("relative move reported position differs from target")
+            return _ok({"success": False, "error": "POSITION_MISMATCH",
+                        "joint": joint, "target_degrees": target[joint - 1],
+                        "reported_degrees": after[joint - 1],
+                        "reported_joints": after, "reported_ext_axes": ext_after,
+                        "movement_allowed": False})
+        return _ok({"success": True, "joint": joint, "delta_degrees": degrees,
+                    "before_degrees": before[joint - 1],
+                    "target_degrees": target[joint - 1],
+                    "reported_degrees": after[joint - 1], "speed_percent": speed,
+                    "reported_joints": after, "reported_ext_axes": ext_after,
+                    "position_source": "firmware_reported (open-loop joints use step counts)"})
+    except Exception as e:
+        ARM_STATE.invalidate(f"arm_move_joint_relative failed: {e}")
+        return _error(f"relative move refused or incomplete: {e}; no automatic retry")
+
+
+@_arm_serial_transaction
 def arm_move_cartesian(args, **kw):
     # Loose reach sanity-check only (sum of DH link lengths from
     # ar4_v8_defaults.json: d1+a2+a3+d4+a6 ~= 169.77+64.2+305+222.63+41 =
@@ -659,14 +812,19 @@ def arm_move_cartesian(args, **kw):
         result = _arm.move_cartesian(
             x, y, z, args["rx"], args["ry"], args["rz"], speed=args.get("speed", 25)
         )
-        if result is not None:
-            ARM_STATE.observe_reply(result)
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+        if result is None:
+            ARM_STATE.invalidate("arm_move_cartesian timed out waiting for move result")
+            return _error("timed out waiting for move result")
+        ARM_STATE.observe_reply(result)
+        if result.get("msg") == "error":
+            ARM_STATE.invalidate(f"arm_move_cartesian firmware error: {result}")
+        return _ok(result)
     except Exception as e:
         ARM_STATE.invalidate(f"arm_move_cartesian failed: {e}")
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_get_ext_axes(args, **kw):
     try:
         _ensure_arm_connected()
@@ -675,6 +833,7 @@ def arm_get_ext_axes(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_move_ext_axes(args, **kw):
     j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
     if j7 is None and j8 is None and j9 is None:
@@ -701,14 +860,19 @@ def arm_move_ext_axes(args, **kw):
             return _error(f"rejected, not clamped: {reason}")
 
         result = _arm.move_ext_axes(j7, j8, j9, speed=args.get("speed", 25))
-        if result is not None:
-            ARM_STATE.observe_reply(result)
-        return _ok(result if result is not None else {"error": "timed out waiting for move result"})
+        if result is None:
+            ARM_STATE.invalidate("arm_move_ext_axes timed out waiting for move result")
+            return _error("timed out waiting for move result")
+        ARM_STATE.observe_reply(result)
+        if result.get("msg") == "error":
+            ARM_STATE.invalidate(f"arm_move_ext_axes firmware error: {result}")
+        return _ok(result)
     except Exception as e:
         ARM_STATE.invalidate(f"arm_move_ext_axes failed: {e}")
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_get_status(args, **kw):
     status = ARM_STATE.snapshot()
     status["connected"] = _arm.is_connected()
@@ -733,6 +897,7 @@ def arm_get_status(args, **kw):
     return _ok(status)
 
 
+@_arm_serial_transaction
 def arm_initialize(args, **kw):
     """
     Steps 1-6 of the mandatory init/calibration sequence. Idempotent in
@@ -973,6 +1138,7 @@ def arm_initialize(args, **kw):
     })
 
 
+@_arm_serial_transaction
 def arm_home(args, **kw):
     if not _is_true(args.get("operator_confirmed", False)):
         return _error(
@@ -1006,6 +1172,7 @@ def arm_home(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_home_ordered(args, **kw):
     joints = args.get("joints")
     if not joints:
@@ -1039,6 +1206,7 @@ def arm_home_ordered(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_home_joints(args, **kw):
     joints = args.get("joints")
     if not joints:
@@ -1069,8 +1237,7 @@ def arm_home_joints(args, **kw):
 
 def arm_stop(args, **kw):
     try:
-        _ensure_arm_connected()
-        _arm.stop()
+        _request_arm_stop()
         return _ok({"status": "stop sent"})
     except Exception as e:
         return _error(str(e))
@@ -1101,6 +1268,7 @@ def arm_enter_maintenance(args, **kw):
             return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_exit_maintenance(args, **kw):
     global _ARM_MAINTENANCE
     with _arm_connect_lock:
@@ -1146,6 +1314,7 @@ def _spatial_config():
     return cfg, cal, meta["camera_serial"], vec(cfg["tcp_offset_flange_mm"], 3)
 
 
+@_arm_serial_transaction
 def arm_get_tcp_pose(args, **kw):
     try:
         from ar4_pose_math import rotation_from_pose
@@ -1160,6 +1329,7 @@ def arm_get_tcp_pose(args, **kw):
         return _error(str(e))
 
 
+@_arm_serial_transaction
 def arm_get_object_relative_pose(args, **kw):
     try:
         from arm_spatial_planning import transform, vec
