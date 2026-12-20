@@ -34,6 +34,8 @@ import json
 import math
 from functools import wraps
 import os
+from pathlib import Path
+import hashlib
 import sys
 import threading
 import time
@@ -49,6 +51,7 @@ from ar4_v8_client import AR4RobotV8         # noqa: E402
 from fault_log import log_fault              # noqa: E402
 
 from .arm_state import ARM_STATE             # noqa: E402
+from . import operator_store as ops
 
 # Expected AR4 firmware version this whole project's AR4 v8.1 client
 # code (ar4_v8_client.py, ar4_v8_defaults.json, this plugin) is written
@@ -123,6 +126,25 @@ def _arm_serial_transaction(handler):
             return handler(args, **kw)
         finally:
             _arm_transaction_lock.release()
+    return guarded
+
+
+def _control_action(handler):
+    """Admission and serialization across cooperative Hermes processes.
+
+    A held lease requires its token for every covered mutating tool, even
+    old commands. Stops remain outside the lock and never require a token.
+    """
+    @wraps(handler)
+    def guarded(args, **kw):
+        try:
+            with ops.action_lock():
+                ops.authorize(args.get("control_token"))
+                return handler(args, **kw)
+        except ops.Busy as e:
+            return _ok({"success": False, "error": "ARM_BUSY" if handler.__name__.startswith("arm_") else "ROBOT_BUSY", "message": str(e)})
+        except Exception as e:
+            return _error(str(e))
     return guarded
 
 
@@ -277,6 +299,7 @@ def platform_get_gps(args, **kw):
     })
 
 
+@_control_action
 def platform_drive(args, **kw):
     try:
         reply = _bridge_call({
@@ -289,6 +312,7 @@ def platform_drive(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def platform_drive_timed(args, **kw):
     try:
         reply = _bridge_call({
@@ -342,6 +366,7 @@ def platform_exit_maintenance(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def platform_set_precision(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "set_precision", "on": bool(args["on"])}))
@@ -349,6 +374,7 @@ def platform_set_precision(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def platform_third_motor(args, **kw):
     try:
         reply = _bridge_call({
@@ -361,6 +387,7 @@ def platform_third_motor(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def platform_set_third_speed(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "set_third_speed", "speed": args["speed"]}))
@@ -458,6 +485,7 @@ def platform_describe_image(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_create(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "mission_create", "tasks": args["tasks"]}))
@@ -465,6 +493,7 @@ def mission_create(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_start(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "mission_start"}))
@@ -479,6 +508,7 @@ def mission_pause(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_resume(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "mission_resume"}))
@@ -500,6 +530,7 @@ def mission_get_progress(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_start_current_task(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "mission_start_current_task"}))
@@ -507,6 +538,7 @@ def mission_start_current_task(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_complete_task(args, **kw):
     try:
         return _ok(_bridge_call({
@@ -519,6 +551,7 @@ def mission_complete_task(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def mission_reset(args, **kw):
     try:
         return _ok(_bridge_call({"cmd": "mission_reset"}))
@@ -547,7 +580,14 @@ def robot_stop(args, **kw):
     # because the first stop call had a problem."
     result = {}
     try:
-        result["platform"] = _bridge_call({"cmd": "stop"})
+        reply = _bridge_call({"cmd": "stop_all"})
+        if reply.get("msg") != "ack":
+            # Old bridge may not have stop_all yet. Still request wheel
+            # stop rather than giving up, but never claim auxiliary stop.
+            result["platform"] = {"wheel_stop": _bridge_call({"cmd": "stop"}),
+                                  "auxiliary_stop": "unconfirmed; update PL3.7.py"}
+        else:
+            result["platform"] = reply
     except Exception as e:
         result["platform"] = {"error": str(e)}
 
@@ -642,6 +682,7 @@ def arm_get_joints(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_move_joints(args, **kw):
     joints = args["joints"]
@@ -703,14 +744,26 @@ def _relative_position(reply):
     return list(joints), list(pose[6:9])
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_move_joint_relative(args, **kw):
     """Move one J1-J6 by signed degrees using a single live snapshot."""
+    return _move_one_joint(args, relative=True)
+
+
+@_control_action
+@_arm_serial_transaction
+def arm_move_joint_absolute(args, **kw):
+    """Set one J1-J6 to an absolute angle, holding all other axes."""
+    return _move_one_joint(args, relative=False)
+
+
+def _move_one_joint(args, relative):
     joint, degrees, speed = args.get("joint"), args.get("degrees"), args.get("speed", 5)
     if type(joint) is not int or not 1 <= joint <= 6:
         return _error("joint must be an integer from 1 to 6 (J1-J6)")
-    if not _finite_number(degrees) or degrees == 0:
-        return _error("degrees must be a finite nonzero signed number")
+    if not _finite_number(degrees) or (relative and degrees == 0):
+        return _error("degrees must be finite (nonzero for relative movement)")
     if not _finite_number(speed) or not 1 <= speed <= 100:
         return _error("speed must be a finite percentage from 1 to 100")
     # Relative moves must fail closed when any configured limit is absent
@@ -742,7 +795,7 @@ def arm_move_joint_relative(args, **kw):
             raise ValueError(f"starting position outside configured limits: {reason}")
 
         target = list(before)
-        target[joint - 1] += degrees
+        target[joint - 1] = before[joint - 1] + degrees if relative else degrees
         if not all(map(_finite_number, target)):
             return _error("target is not finite")
         ok, reason = _joints_within_limits(target)
@@ -751,10 +804,10 @@ def arm_move_joint_relative(args, **kw):
 
         with _arm_connect_lock:
             if _arm_stop_generation != stop_generation or _ARM_MAINTENANCE:
-                return _error("stop or maintenance requested; relative move cancelled before dispatch")
+                return _error("stop or maintenance requested; single-joint move cancelled before dispatch")
             if not _arm.is_connected():
-                ARM_STATE.note_disconnected("disconnected before relative move")
-                return _error("arm disconnected before relative move")
+                ARM_STATE.note_disconnected("disconnected before single-joint move")
+                return _error("arm disconnected before single-joint move")
             rejection = ARM_STATE.require_ready_for_axes(range(1, 10))
             if rejection is not None:
                 return json.dumps(rejection)
@@ -767,8 +820,8 @@ def arm_move_joint_relative(args, **kw):
         with _arm_connect_lock:
             if (_arm_stop_generation != stop_generation or _ARM_MAINTENANCE
                     or not _arm.is_connected() or ARM_STATE.get() != "READY"):
-                ARM_STATE.invalidate("relative move interrupted or controller state changed")
-                return _error("relative move interrupted; verify controller state before further motion")
+                ARM_STATE.invalidate("single-joint move interrupted or controller state changed")
+                return _error("single-joint move interrupted; verify controller state before further motion")
         # Report firmware position, not independently measured motion.
         # Allow for step quantization and firmware's decimal serialization,
         # but treat a material discrepancy as an uncertain move, not an
@@ -781,17 +834,18 @@ def arm_move_joint_relative(args, **kw):
                         "reported_degrees": after[joint - 1],
                         "reported_joints": after, "reported_ext_axes": ext_after,
                         "movement_allowed": False})
-        return _ok({"success": True, "joint": joint, "delta_degrees": degrees,
+        return _ok({"success": True, "joint": joint, "delta_degrees": target[joint - 1] - before[joint - 1],
                     "before_degrees": before[joint - 1],
                     "target_degrees": target[joint - 1],
                     "reported_degrees": after[joint - 1], "speed_percent": speed,
                     "reported_joints": after, "reported_ext_axes": ext_after,
                     "position_source": "firmware_reported (open-loop joints use step counts)"})
     except Exception as e:
-        ARM_STATE.invalidate(f"arm_move_joint_relative failed: {e}")
-        return _error(f"relative move refused or incomplete: {e}; no automatic retry")
+        ARM_STATE.invalidate(f"single-joint move failed: {e}")
+        return _error(f"single-joint move refused or incomplete: {e}; no automatic retry")
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_move_cartesian(args, **kw):
     # Loose reach sanity-check only (sum of DH link lengths from
@@ -833,6 +887,7 @@ def arm_get_ext_axes(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_move_ext_axes(args, **kw):
     j7, j8, j9 = args.get("j7"), args.get("j8"), args.get("j9")
@@ -897,6 +952,7 @@ def arm_get_status(args, **kw):
     return _ok(status)
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_initialize(args, **kw):
     """
@@ -1138,6 +1194,7 @@ def arm_initialize(args, **kw):
     })
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_home(args, **kw):
     if not _is_true(args.get("operator_confirmed", False)):
@@ -1172,6 +1229,7 @@ def arm_home(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_home_ordered(args, **kw):
     joints = args.get("joints")
@@ -1206,6 +1264,7 @@ def arm_home_ordered(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 @_arm_serial_transaction
 def arm_home_joints(args, **kw):
     joints = args.get("joints")
@@ -1281,6 +1340,7 @@ def arm_exit_maintenance(args, **kw):
             return _error(f"could not reconnect after maintenance: {e}")
 
 
+@_control_action
 def arm_gripper_open(args, **kw):
     try:
         _ensure_nano_connected()
@@ -1289,6 +1349,7 @@ def arm_gripper_open(args, **kw):
         return _error(str(e))
 
 
+@_control_action
 def arm_gripper_close(args, **kw):
     try:
         _ensure_nano_connected()
@@ -1380,5 +1441,299 @@ def arm_generate_grasp_candidates(args, **kw):
         candidates = grasp_candidates(args["center_base_mm"], args["principal_axis_base"],
                                       offset, float(args.get("approach_mm", 80)), float(args["axis_ratio"]))
         return _ok({"candidates": candidates, "warning": "Geometry only: no IK, collision or execution approval"})
+    except Exception as e:
+        return _error(str(e))
+
+
+# Higher-level tools: independent path approvals are never written by a
+# Hermes tool; endpoint/limit checks alone are not trajectory validation.
+def _read_config_digest():
+    return hashlib.sha256(Path(_DEFAULTS_PATH).read_bytes()).hexdigest()
+
+
+try:
+    _LOADED_CONFIG_SHA = _read_config_digest()
+except OSError:
+    _LOADED_CONFIG_SHA = None
+
+
+def _config_digest():
+    current = _read_config_digest()
+    if current != _LOADED_CONFIG_SHA:
+        raise ValueError("arm config changed; restart controller and reinitialize before planning")
+    return current
+
+
+def _checked_snapshot():
+    # The caller holds the serial transaction lock. Capture the stop
+    # generation before reading the position, not after.
+    with _arm_connect_lock:
+        _ensure_arm_connected()
+        rejection = ARM_STATE.require_ready_for_axes(range(1, 10))
+        if rejection is not None:
+            raise ValueError(rejection["error"])
+        generation = _arm_stop_generation
+        calibration = ARM_STATE.snapshot()["last_calibration"]
+    if (_JOINT_LIMITS is None or _EXT_AXIS_LIMITS is None or
+            len(_JOINT_LIMITS) != 6 or set(_EXT_AXIS_LIMITS) != {7, 8, 9} or
+            any(not _finite_number(v) or v <= 0 for pair in _JOINT_LIMITS for v in pair) or
+            any(not _finite_number(v) or v <= 0 for v in _EXT_AXIS_LIMITS.values())):
+        raise ValueError("valid configured limits required for J1-J9")
+    try:
+        reply = _arm.get_position()
+        joints, ext = _relative_position(reply)
+        for ok, reason in (_joints_within_limits(joints), _ext_axes_within_limits(*ext)):
+            if not ok:
+                raise ValueError(reason)
+        if not _arm.is_connected() or _arm_stop_generation != generation or ARM_STATE.get() != "READY":
+            raise ValueError("controller changed during position snapshot")
+        return {"joints": joints, "pose": list(reply["pose"][:6]), "ext_axes": ext,
+                "calibration": calibration, "stop_generation": generation,
+                "config_sha256": _config_digest()}
+    except Exception as e:
+        ARM_STATE.invalidate(f"position snapshot failed: {e}")
+        raise
+
+
+def _check_speed(args):
+    speed = args.get("speed", 5)
+    if not _finite_number(speed) or not 1 <= speed <= 100:
+        raise ValueError("speed must be a finite percentage from 1 to 100")
+    return speed
+
+
+@_control_action
+@_arm_serial_transaction
+def arm_save_position(args, **kw):
+    try:
+        name = ops.name(args.get("name"))
+        snap = _checked_snapshot()
+        path = ops.saved_path(name)
+        # _control_action covers concurrent writes to the same position file.
+        if path.exists() and args.get("overwrite") is not True:
+            return _error("position already exists; explicitly request overwrite")
+        ops.write(path, {"name": name, "saved_at": time.time(), "snapshot": snap})
+        return _ok({"success": True, "name": name, "joints": snap["joints"],
+                    "ext_axes": snap["ext_axes"], "pose": snap["pose"],
+                    "position_source": "firmware_reported", "path_validated": False})
+    except Exception as e:
+        return _error(str(e))
+
+
+def _preview_movement(args, kind):
+    speed = _check_speed(args)
+    start = _checked_snapshot()
+    control = ops.public_lease()
+    record = {"kind": kind, "start": start, "speed": speed, "acc": 10, "dec": 10,
+              "lease_owner": control["owner"], "lease_acquired_at": control["acquired_at"],
+              "target_ext_axes": start["ext_axes"]}
+    if kind == "relative_xyz":
+        if args.get("frame", "base") != "base":
+            raise ValueError("only base frame is supported; tool-frame transforms require separate verification")
+        delta = [args.get(k, 0) for k in ("x", "y", "z")]
+        if not all(map(_finite_number, delta)) or not any(delta):
+            raise ValueError("x/y/z must be finite millimetres, with at least one nonzero offset")
+        target = [a + b for a, b in zip(start["pose"][:3], delta)] + start["pose"][3:]
+        if not all(map(_finite_number, target)) or math.hypot(*target[:3]) > 900:
+            raise ValueError("Cartesian target outside loose 900 mm reach sanity bound")
+        record.update({"delta_mm": delta, "frame": "base", "target_pose": target,
+                       "trajectory": "firmware_move_j_joint_interpolated", "wrist": "A",
+                       "kinematics_validated": False})
+    elif kind == "saved_position":
+        name = ops.name(args.get("name"))
+        saved = ops.read(ops.saved_path(name))
+        if not isinstance(saved, dict):
+            raise ValueError("unknown saved position")
+        old = saved["snapshot"]
+        if old["config_sha256"] != start["config_sha256"]:
+            raise ValueError("saved position belongs to a different arm configuration")
+        if old["ext_axes"] != start["ext_axes"]:
+            raise ValueError("carriage position differs from saved pose; reposition separately before recall")
+        target = old["joints"]
+        if not isinstance(target, list) or len(target) != 6 or not all(map(_finite_number, target)):
+            raise ValueError("invalid saved joint positions")
+        ok, reason = _joints_within_limits(target)
+        if not ok:
+            raise ValueError(reason)
+        record.update({"name": name, "target_joints": target, "trajectory": "firmware_move_joints",
+                       "kinematics_validated": False})
+    elif kind == "joint_absolute":
+        joint, degrees = args.get("joint"), args.get("degrees")
+        if type(joint) is not int or not 1 <= joint <= 6 or not _finite_number(degrees):
+            raise ValueError("joint must be 1-6 and degrees must be finite")
+        target = list(start["joints"])
+        target[joint - 1] = degrees
+        ok, reason = _joints_within_limits(target)
+        if not ok:
+            raise ValueError(reason)
+        # Read-only check; direct single-joint tool remains available.
+        return {"success": True, "kind": kind, "start": start, "target_joints": target,
+                "speed": speed, "limits_checked": True, "collision_checked": False,
+                "execution_allowed": False}
+    else:
+        raise ValueError("kind must be relative_xyz, saved_position or joint_absolute")
+    plan = ops.make_plan(record)
+    return {"success": True, "plan": plan, "limits_checked": kind == "saved_position",
+            "collision_checked": False, "execution_allowed": False,
+            "approval_file": str(ops.plan_path(plan["plan_id"], "approvals")),
+            "expires_in_s": ops.PLAN_TTL_S,
+            "required_action": "independent path validation and explicit operator authorization; no motion sent"}
+
+
+@_arm_serial_transaction
+def arm_check_movement(args, **kw):
+    try:
+        return _ok(_preview_movement(args, args.get("kind")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def _execute_reviewed_plan(args, kind):
+    if args.get("operator_confirmed") is not True:
+        raise PermissionError("explicit human operator confirmation required")
+    plan = ops.load_plan(args.get("plan_id"))
+    if plan["kind"] != kind:
+        raise ValueError("plan type does not match tool")
+    control = ops.public_lease()
+    if (plan["lease_owner"], plan["lease_acquired_at"]) != (control["owner"], control["acquired_at"]):
+        raise PermissionError("control ownership changed since preview")
+    # The approved plan, not new arguments, determines physical motion.
+    if "speed" in args and args["speed"] != plan["speed"]:
+        raise ValueError("requested speed differs from approved plan")
+    if kind == "saved_position" and "name" in args and args["name"] != plan["name"]:
+        raise ValueError("requested saved position differs from approved plan")
+    if kind == "relative_xyz":
+        for key, expected in zip(("x", "y", "z"), plan["delta_mm"]):
+            if key in args and args[key] != expected:
+                raise ValueError("requested offset differs from approved plan")
+        if args.get("frame", "base") != "base":
+            raise ValueError("requested frame differs from approved plan")
+    # Exact match to prevent applying a reviewed path at a different pose,
+    # after re-homing/reset/config changes or after a stop.
+    start = _checked_snapshot()
+    if start != plan["start"]:
+        raise ValueError("starting position or controller state changed; make a new plan")
+    with _arm_connect_lock:
+        if (_arm_stop_generation != start["stop_generation"] or _ARM_MAINTENANCE
+                or not _arm.is_connected() or ARM_STATE.get() != "READY"):
+            raise ValueError("controller state changed before dispatch")
+        ops.consume_approved_plan(plan)
+        try:
+            if kind == "relative_xyz":
+                _arm.send_cartesian_targets(plan["target_pose"], plan["target_ext_axes"], speed=plan["speed"])
+            else:
+                _arm.send_joint_targets(plan["target_joints"], plan["target_ext_axes"], speed=plan["speed"])
+        except Exception as e:
+            ARM_STATE.invalidate(f"approved path dispatch failed: {e}")
+            raise
+    try:
+        reply = _arm.wait_joint_targets()
+        joints, ext = _relative_position(reply)
+        if (_arm_stop_generation != start["stop_generation"] or ARM_STATE.get() != "READY"
+                or _ARM_MAINTENANCE or not _arm.is_connected()):
+            raise ValueError("motion interrupted or controller state changed")
+        if not _joints_within_limits(joints)[0] or not _ext_axes_within_limits(*ext)[0]:
+            raise ValueError("reported position outside configured limits")
+        if any(abs(a-b) > 0.02 for a,b in zip(ext, plan["target_ext_axes"])):
+            raise ValueError("external-axis position mismatch")
+        if kind == "saved_position":
+            mismatch = any(abs(a-b) > 0.1 for a,b in zip(joints, plan["target_joints"]))
+        else:
+            actual, target = reply["pose"][:6], plan["target_pose"]
+            mismatch = (any(abs(a-b) > 1 for a,b in zip(actual[:3], target[:3]))
+                        or any(abs((a-b+180)%360-180) > 1 for a,b in zip(actual[3:], target[3:])))
+        if mismatch:
+            raise ValueError("firmware-reported endpoint differs from approved target")
+        return {"success": True, "plan_id": plan["plan_id"], "reported_joints": joints,
+                "reported_pose": reply["pose"][:6], "reported_ext_axes": ext,
+                "position_source": "firmware_reported; open-loop is step counts"}
+    except Exception as e:
+        ARM_STATE.invalidate(f"reviewed path failed: {e}")
+        raise ValueError(f"{e}; no automatic retry") from e
+
+
+@_control_action
+@_arm_serial_transaction
+def arm_move_relative_xyz(args, **kw):
+    try:
+        if args.get("execute") is True:
+            return _ok(_execute_reviewed_plan(args, "relative_xyz"))
+        return _ok(_preview_movement(args, "relative_xyz"))
+    except Exception as e:
+        return _error(str(e))
+
+
+@_control_action
+@_arm_serial_transaction
+def arm_move_to_saved_position(args, **kw):
+    try:
+        if args.get("execute") is True:
+            return _ok(_execute_reviewed_plan(args, "saved_position"))
+        return _ok(_preview_movement(args, "saved_position"))
+    except Exception as e:
+        return _error(str(e))
+
+
+def platform_check_clearance(args, **kw):
+    try:
+        threshold = args.get("clearance_m", 0.6)
+        if not _finite_number(threshold) or not 0.25 <= threshold <= 6:
+            return _error("clearance_m must be between 0.25 and 6 metres")
+        result = _bridge_call_require_ack({"cmd": "check_clearance", "clearance_m": threshold})
+        if result.get("msg") != "clearance":
+            raise ValueError("bridge does not support clearance; update and restart PL3.7.py")
+        return _ok(result)
+    except Exception as e:
+        return _ok({"state": "unknown", "movement_authorized": False, "error": str(e)})
+
+
+def robot_get_state(args, **kw):
+    # Snapshot-only arm state avoids contending for USB while moving.
+    state = {"arm": {**ARM_STATE.snapshot(), "connected": _arm.is_connected(),
+                     "position_source": "controller state, not live position"},
+             "platform": json.loads(platform_get_status({})),
+             "clearance": json.loads(platform_check_clearance({})),
+             "control": None, "saved_positions": [], "battery": {"stale": True}}
+    try:
+        state["control"] = ops.public_lease()
+        state["saved_positions"] = ops.saved_names()
+    except Exception as e:
+        state["control"] = {"error": str(e)}
+    try:
+        battery = ops.read(Path(_PROJECT_DIR or ".") / "battery_state.json")
+        if not isinstance(battery, dict) or not _finite_number(battery.get("last_reading_ts")):
+            raise ValueError("battery telemetry missing")
+        age = time.time() - battery["last_reading_ts"]
+        stale = not 0 <= age <= 30
+        state["battery"] = {"stale": stale, "reading_age_s": age,
+                            **{k: battery.get(k) if not stale else None for k in
+                               ("soc_percent", "voltage_v", "current_a", "power_w", "charge_state")}}
+    except Exception as e:
+        state["battery"] = {"stale": True, "error": str(e)}
+    return _ok(state)
+
+
+def robot_acquire_control(args, **kw):
+    try:
+        with ops.action_lock():
+            return _ok(ops.acquire(args.get("owner")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_release_control(args, **kw):
+    try:
+        with ops.action_lock():
+            token = args.get("control_token")
+            if ops.lease() is None:
+                raise ValueError("NO_CONTROL_LEASE")
+            ops.authorize(token)
+            # A previously acknowledged drive can still be running after
+            # the tool returns; stop it before relinquishing ownership.
+            if _bridge_call_require_ack({"cmd": "stop_all"}).get("msg") != "ack":
+                raise ValueError("platform stop not acknowledged; retaining lease")
+            ops.release(token)
+            return _ok({"success": True, "platform_stop_requested": True,
+                        "note": "lease released; stop acknowledgement does not prove physical standstill"})
     except Exception as e:
         return _error(str(e))

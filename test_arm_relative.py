@@ -1,7 +1,10 @@
 """Simulated-controller tests: never connect to physical hardware."""
 import json
+import os
 import threading
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from test_arm_initialize import FakeArm, tools, ARM_STATE
@@ -38,6 +41,14 @@ class RelativeFake(FakeArm):
 
 class RelativeToolTests(unittest.TestCase):
     def setUp(self):
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        runtime_patch = patch.object(tools.ops, "ROOT", Path(runtime.name))
+        runtime_patch.start()
+        self.addCleanup(runtime_patch.stop)
+        mode_patch = patch.dict(os.environ, {"ROVER_REQUIRE_CONTROL_LEASE": "0"})
+        mode_patch.start()
+        self.addCleanup(mode_patch.stop)
         self.fake = RelativeFake()
         self.patches = [
             patch.object(tools, "_arm", self.fake),

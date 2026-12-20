@@ -783,3 +783,65 @@ TOOL_SCHEMAS["arm_get_tcp_pose"] = {"name":"arm_get_tcp_pose","description":"Rea
 TOOL_SCHEMAS["arm_get_object_relative_pose"] = {"name":"arm_get_object_relative_pose","description":"Capture fresh stationary wrist RGB-D, request object pixels from configured vision service, calculate object position relative to TCP. Diagnostic only; no motion. Keep arm, platform and carriage stationary.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
 
 TOOL_SCHEMAS["arm_generate_grasp_candidates"] = {"name":"arm_generate_grasp_candidates","description":"Generate unvalidated top-down flange Cartesian poses from measured elongated-object geometry. Never execute these as approved paths.","parameters":{"type":"object","properties":{"center_base_mm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"principal_axis_base":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"axis_ratio":{"type":"number"},"approach_mm":{"type":"number","minimum":20,"maximum":200}},"required":["center_base_mm","principal_axis_base","axis_ratio"]}}
+
+
+def _operator_schema(name, description, properties, required=()):
+    TOOL_SCHEMAS[name] = {"name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties,
+                       "required": list(required), "additionalProperties": False}}
+
+
+_SPEED = {"type": "number", "minimum": 1, "maximum": 100, "default": 5,
+          "description": "Percent of maximum speed."}
+_NAME = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+_JOINT = {"type": "integer", "minimum": 1, "maximum": 6}
+_DEGREES = {"type": "number", "description": "Absolute joint angle in degrees, not radians."}
+_XYZ = {k: {"type": "number", "default": 0, "description": "Signed displacement in mm."}
+        for k in ("x", "y", "z")}
+_EXECUTE = {"execute": {"type": "boolean", "default": False,
+                        "description": "False previews only. True requires an independently approved exact plan and human confirmation."},
+            "plan_id": {"type": "string", "description": "Fresh plan ID from preview, for execution only."},
+            "operator_confirmed": {"type": "boolean", "default": False,
+                "description": "True ONLY after a human reviews the approved path and explicitly authorizes motion now."}}
+
+_operator_schema("arm_move_joint_absolute",
+    "Set one J1-J6 to an absolute angle in degrees, holding other axes; requires READY and J1-J9 calibrated. Checks configured joint limits and flags, not collision clearance. No automatic retry or homing.",
+    {"joint": _JOINT, "degrees": _DEGREES, "speed": _SPEED}, ("joint", "degrees"))
+_operator_schema("arm_save_position",
+    "Save the current firmware-reported arm and carriage position persistently. No motion; not a path approval. Names are listed by robot_get_state.",
+    {"name": _NAME, "overwrite": {"type": "boolean", "default": False}}, ("name",))
+_operator_schema("arm_move_relative_xyz",
+    "Preview a signed XYZ millimetre offset in the AR4 base frame, orientation and carriage held. By default NO motion. Execution needs exact fresh plan_id, independent local path validation and explicit human confirmation. Firmware move_j is joint-interpolated, not a straight-line path. Do not create approvals yourself.",
+    {**_XYZ, "frame": {"type": "string", "enum": ["base"], "default": "base"},
+     "speed": _SPEED, **_EXECUTE})
+_operator_schema("arm_move_to_saved_position",
+    "Preview a recall of a named joint position. Requires unchanged saved carriage and configuration. By default NO motion. Execute only a fresh independently approved plan_id with explicit human confirmation. Do not create approvals yourself.",
+    {"name": _NAME, "speed": _SPEED, **_EXECUTE})
+_operator_schema("arm_check_movement",
+    "Read-only movement check: kind joint_absolute uses joint/degrees; relative_xyz uses x/y/z in mm; saved_position uses name. Checks endpoint and current state, not collision clearance. Returns a reviewable plan for relative_xyz/saved_position. Never execute a preview as an approved path.",
+    {"kind": {"type": "string", "enum": ["joint_absolute", "relative_xyz", "saved_position"]},
+     "joint": _JOINT, "degrees": _DEGREES, **_XYZ, "name": _NAME, "speed": _SPEED,
+     "frame": {"type": "string", "enum": ["base"], "default": "base"}}, ("kind",))
+_operator_schema("platform_check_clearance",
+    "Read the existing RealSense depth-only camera zones without RGB capture. Returns blocked/clear/unknown, distances in metres and valid depth fractions. Unknown/stale is not clear. This does not authorize motion or check the robot's swept volume; wrist camera must be in its verified navigation pose.",
+    {"clearance_m": {"type": "number", "minimum": 0.25, "maximum": 6, "default": 0.6}})
+_operator_schema("robot_get_state",
+    "Read consolidated platform, arm controller state, depth clearance, battery freshness, control owner and saved arm position names. Does not open serial ports or move the robot; no live arm angle read.",
+    {})
+_operator_schema("robot_acquire_control",
+    "Acquire the shared cooperative robot action lease. Returns control_token; pass it on protected action calls. No automatic expiry, no stealing. Does not imply physical standstill.",
+    {"owner": _NAME}, ("owner",))
+_operator_schema("robot_release_control",
+    "Release your action lease only after requesting a platform wheel and auxiliary stop and receiving bridge acknowledgement. No release while another protected call is active. Stop acknowledgements are not physical standstill confirmation.",
+    {"control_token": {"type": "string"}}, ("control_token",))
+
+_CONTROL_ACTIONS = (
+    "platform_drive", "platform_drive_timed", "platform_set_precision", "platform_third_motor",
+    "platform_set_third_speed", "mission_create", "mission_start", "mission_resume",
+    "mission_start_current_task", "mission_complete_task", "mission_reset", "arm_move_joints",
+    "arm_move_joint_relative", "arm_move_cartesian", "arm_move_ext_axes", "arm_initialize",
+    "arm_home", "arm_home_ordered", "arm_home_joints", "arm_gripper_open", "arm_gripper_close",
+    "arm_move_joint_absolute", "arm_save_position", "arm_move_relative_xyz", "arm_move_to_saved_position")
+for _name in _CONTROL_ACTIONS:
+    TOOL_SCHEMAS[_name]["parameters"]["properties"]["control_token"] = {
+        "type": "string", "description": "Required when a shared action lease is active. Use your own acquired token, never another agent's."}

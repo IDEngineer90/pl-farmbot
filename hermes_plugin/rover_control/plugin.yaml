@@ -50,6 +50,15 @@ provides_tools:
   - arm_get_tcp_pose
   - arm_get_object_relative_pose
   - arm_generate_grasp_candidates
+  - arm_move_joint_absolute
+  - arm_move_relative_xyz
+  - arm_save_position
+  - arm_move_to_saved_position
+  - arm_check_movement
+  - platform_check_clearance
+  - robot_get_state
+  - robot_acquire_control
+  - robot_release_control
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")

@@ -443,6 +443,16 @@ class AR4RobotV8(ARRobot):
     def wait_joint_targets(self):
         return self._wait_for_message(["robot_pos", "error"], timeout=120)
 
+    def send_cartesian_targets(self, pose, ext_axes, speed=5, acc=10, dec=10):
+        """v8.1 move_j accepts J7-J9 explicitly in pose[6:9].
+        Host must approve the joint-interpolated path before dispatch.
+        """
+        if len(pose) != 6 or len(ext_axes) != 3:
+            raise ValueError("expected six pose values and three external-axis positions")
+        self.send_json({"cmd": "move_j", "pose": list(pose) + list(ext_axes),
+                        "spd_type": "percent", "spd": speed,
+                        "acc": acc, "dec": dec, "w": "A"})
+
     def read_line(self):
         """
         Override upstream ARRobot.read_line(): that version does a

@@ -310,3 +310,127 @@ Results distinguish requested targets from firmware-reported positions.
 With encoders disconnected, the report is based on step counts, not
 independent physical measurement. Clear the workspace and validate small
 moves on hardware; joint limits are not collision avoidance.
+
+## Deterministic operator tools (phase 2)
+
+New tools: `arm_move_joint_absolute`, `arm_move_relative_xyz`,
+`arm_save_position`, `arm_move_to_saved_position`, `arm_check_movement`,
+`platform_check_clearance`, `robot_get_state`, `robot_acquire_control`,
+`robot_release_control`.
+
+Restart **both PL3.7.py and Hermes** after updating the repository. No
+firmware change is required. Run one serial-owning rover_control
+controller process for the Teensy/Nano. Each tool's runtime data lives in
+`$ROVER_RUNTIME_DIR` (default `$ROVER_PROJECT_DIR/.robot_runtime`, Linux).
+Back up positions if desired; do not commit the control token or approvals.
+
+### Joint control and named positions
+
+```json
+{"joint":5,"degrees":45,"speed":5}
+```
+
+Use the above args with `arm_move_joint_absolute` to set just J5. The
+existing relative-joint dispatch/readback checks, J1–J9 readiness,
+limits, stop generation and configured loop mode are shared. This is
+joint-limit validation, not collision checking. Confirm the workspace
+is clear before any direct joint motion. All positions reported by
+encoder-free joints are step-count estimates.
+
+```json
+{"name":"navigation"}
+```
+
+Use with `arm_save_position` (overwrite requires explicit
+`overwrite:true`). `robot_get_state` lists saved names. Save only a
+stationary, calibrated arm; the record includes J1–J6, J7–J9, flange
+pose, loaded configuration fingerprint and timestamp. Saving a pose
+does not approve any path to it. Recall requires the same carriage
+position and configuration; it never moves the carriage unexpectedly.
+
+### Cartesian offsets and saved-position recall: preview by default
+
+Call `arm_move_relative_xyz` with `{"z":30,"frame":"base","speed":5}`
+or `arm_move_to_saved_position` with `{"name":"navigation"}`. The
+preview returns a plan ID, hash, start/target, speed and path type.
+`arm_check_movement` also provides read-only previews: use
+`kind:"relative_xyz"`, `kind:"saved_position"`, or
+`kind:"joint_absolute"` with the relevant arguments. Cartesian
+translation is in **base-frame mm**, with existing flange orientation
+held; it is a firmware move_j (joint-interpolated, NOT a guaranteed
+straight line). Tool-frame motion is deliberately unsupported until
+its transforms are verified. The 900 mm check is only a loose reach
+sanity bound; no inverse kinematics solver or collision map is included.
+
+**Do not execute a preview.** A trusted independent trajectory validator
+must review the exact plan (including IK branch, robot/carriage geometry,
+joint limits, swept path, scene obstacles and firmware motion mode).
+The validator must write an approval record at the preview's
+`approval_file` path using this contract:
+
+```json
+{"plan_sha256":"exact hash from preview","path_validated":true,"validator":"trusted validator identifier"}
+```
+
+No automatic validator is bundled, and no Hermes tool creates approval
+records. Do not generate these records merely to unblock a move. The
+approval file is a local cooperative trust boundary, not a cryptographic
+attestation against agents with arbitrary shell/filesystem access.
+Restrict filesystem permissions and validator access in a deployment.
+Without a genuine independent approval, execution is refused.
+A plan expires after five minutes, is single-use, and is rejected if
+start pose, calibrated state, control lease, configuration, stop
+generation or suggested execution arguments change. Only after an
+operator confirms the validated path remains clear, call the respective
+tool with:
+
+```json
+{"execute":true,"plan_id":"ID from the approved preview","operator_confirmed":true}
+```
+
+The execution uses the exact approved target and speed, preserves the
+external axes, verifies the firmware-reported endpoint and invalidates
+calibration on uncertain dispatch/result. No retry or automatic homing.
+
+### RealSense and consolidated state
+
+`platform_check_clearance` reads the current depth-only frames from
+PL3.7.py's existing pipeline with `clearance_m` default 0.6. It reports
+left/center/right camera sectors with nearest valid distance, valid
+pixel fraction, and clear/blocked/unknown. Missing or stale depth and
+insufficient valid pixels are unknown, not clear. A wrist-mounted
+camera must be in its verified navigation pose; the result is a
+camera-frame diagnostic, not a swept-volume clearance or navigation
+permission. Existing obstacle-stop logic stays in place.
+
+`robot_get_state` combines platform status, latest clearance, battery
+data (older than 30 s is stale and excluded from current readings),
+arm controller state, saved names and the current lease owner. It does
+not request live arm angles or reconnect serial.
+
+### Cooperative control ownership
+
+For several Hermes agents sharing the same Pi controller, set
+`ROVER_REQUIRE_CONTROL_LEASE=1` in their service environment if every
+protected action must have a lease. Default behavior is backward
+compatible: no token required while no lease exists. Once acquired,
+even old motion/home/gripper/mission-start tools require the holder's
+`control_token`. Acquire with `{"owner":"operator"}`. Do not share
+the token in a group chat. Pass it to action tools; read-only status
+and explicit stop/pause/cancel/maintenance requests remain available.
+Release with `{"control_token":"your token"}`; this refuses while
+another protected call is active and requests wheel/auxiliary-motor
+stop from the updated bridge before relinquishing the lease. A stop
+acknowledgement is not proof of physical standstill.
+
+The persistent shared lease and nonblocking Linux file lock coordinate
+cooperative calls using the **same local runtime directory**. There is
+no automatic expiration, takeover, or queued movement. If the owner
+crashes, stop and physically secure the robot, verify no controller
+transaction is active, then have an operator recover the orphaned
+control record locally; never let another bot delete it automatically.
+Independent serial writers, direct UI or HTTP/legacy scripts, and
+agents with arbitrary filesystem access are not governed by this lease;
+do not run several serial-owning Hermes processes. Use one controller
+gateway and route operator calls through it. The lease is not a hardware
+interlock or replacement for the physical E-stop.
