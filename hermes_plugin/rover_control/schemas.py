@@ -845,3 +845,50 @@ _CONTROL_ACTIONS = (
 for _name in _CONTROL_ACTIONS:
     TOOL_SCHEMAS[_name]["parameters"]["properties"]["control_token"] = {
         "type": "string", "description": "Required when a shared action lease is active. Use your own acquired token, never another agent's."}
+
+# Phase 3: task-level tools, with physical prerequisites expressed in each
+# tool description. Do not expose an arbitrary execution or shell function.
+_LABEL = {"type":"string","minLength":1,"maxLength":100}
+_STATIONARY = {"type":"boolean","default":False,"description":"True only after human confirms arm, carriage and base stationary for capture."}
+_TOKEN = {"type":"string","description":"Your cooperative control lease token when active."}
+_APPROACH = {"type":"number","minimum":20,"maximum":200,"default":80}
+_OBSERVE = {"object":_LABEL,"stationary_confirmed":_STATIONARY,"control_token":_TOKEN}
+_VEC3 = {"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}}
+_WAYPOINT = {"type":"array","minItems":6,"maxItems":6,"items":{"type":"number"}}
+_operator_schema("arm_validate_trajectory","Read-only independent conservative joint-path check of a fresh plan_id against reviewed geometry and complete fresh scene. No approval written. Cartesian IK unsupported; missing configuration blocks validation.",{"plan_id":{"type":"string"}},("plan_id",))
+_operator_schema("arm_execute_sequence","Preview 1-20 joint target waypoints, or execute a fresh locally validated single-use sequence only after independent approval and explicit human confirmation. Never retries. No Cartesian steps; keep carriage held.",
+    {"waypoints":{"type":"array","minItems":1,"maxItems":20,"items":_WAYPOINT},"speed":_SPEED,**_EXECUTE,"control_token":_TOKEN})
+_operator_schema("arm_approach_object","Capture stationary wrist RGB-D, produce pregrasp pose candidates. Preview only; no physical motion, requires hand-eye and vision adapter.",{**_OBSERVE,"approach_mm":_APPROACH},("object",))
+_operator_schema("arm_pick_object","Generate candidate approach/grasp/retreat sequence from stationary object observation. Preview only; IK, path, gripper and grasp hardware verification still required.",{**_OBSERVE,"approach_mm":_APPROACH},("object",))
+_operator_schema("arm_place_object","Generate placement/retreat preview for TCP target in AR4 base mm. Requires hand-eye/TCP calibration and current arm state; no motion.",{"target_base_mm":_VEC3,"approach_mm":_APPROACH},("target_base_mm",))
+_operator_schema("arm_verify_grasp","Capture stationary image and ask configured vision model for held/empty/unknown evidence. Advisory only, never independently verifies grip or authorizes motion.",_OBSERVE,("object",))
+_operator_schema("platform_calibrate_motion","Record a previously physically measured timed motor pulse (not self-driving). Forward/back measurement in metres, left/right degrees. Requires explicit operator confirmation; produces unverified rate estimate, not pulse-count calibration.",
+    {"direction":{"type":"string","enum":["forward","back","left","right"]},"duration_s":{"type":"number","minimum":0.1,"maximum":5},"measured":{"type":"number","exclusiveMinimum":0},"operator_confirmed":_EXECUTE["operator_confirmed"]},("direction","duration_s","measured"))
+_operator_schema("platform_move_distance","Preview signed metric displacement and calibrated time estimate, with map route if available. No motor dispatch; closed-loop localization and metric controller still required.",{"meters":{"type":"number","minimum":-10,"maximum":10}},("meters",))
+_operator_schema("platform_rotate_degrees","Preview signed turn and time estimate. Positive left, negative right. No motor dispatch; swept footprint and verified closed-loop rotation required.",{"degrees":{"type":"number","minimum":-360,"maximum":360}},("degrees",))
+_operator_schema("platform_navigate_to_location","A* route preview to memorized mapped location. Requires fresh verified map, localization and footprint. Unknown/occupied cells blocked. No execution.",{"name":_LABEL},("name",))
+_operator_schema("platform_approach_object","Route preview to standoff from last-known mapped object location, not fresh object verification. No movement.",{"object":_LABEL,"standoff_m":{"type":"number","minimum":0.25,"maximum":5,"default":1}},("object",))
+_operator_schema("platform_explore_area","Preview route to nearby conservatively free observation cell near unknown space; never drives into unknown cells or sends motor commands.",{"range_m":{"type":"number","minimum":0.25,"maximum":10,"default":2}})
+_operator_schema("robot_remember_location","Persist named location. When verified localizer unavailable, stores symbolic note only, not invented coordinates.",
+    {"name":_LABEL,"note":{"type":"string"},"use_current_pose":{"type":"boolean","default":True},"overwrite":{"type":"boolean","default":False}},("name",))
+_operator_schema("robot_remember_object","Persist last-known object location and historical report; not current vision verification.",{"object":_LABEL,"location":_LABEL,"note":{"type":"string"}},("object","location"))
+_operator_schema("robot_find_object","Find last-known object report; optional fresh stationary RGB-D observation if requested with human confirmation. No motion.",
+    {**_OBSERVE,"verify":{"type":"boolean","default":False}},("object",))
+_operator_schema("robot_get_local_map","Read summary of fresh verified local occupancy grid. Optionally save named snapshot and include grid. Unknown is not free; no motion.",
+    {"save_as":_NAME,"overwrite":{"type":"boolean","default":False},"include_grid":{"type":"boolean","default":False}})
+_operator_schema("robot_compare_environment","Compare aligned saved grid snapshot with another snapshot or fresh live grid. Reports known free/occupied changes separately from unknown transitions.",
+    {"before":_NAME,"after":_NAME},("before",))
+_SKILL_PARAMS={"type":"object","description":"Named parameters only: object/name, verify, stationary_confirmed, approach_mm. No arbitrary tool or shell commands."}
+_SKILL={"skill":{"type":"string","enum":["inspect_robot","locate_object","navigate_to_location","pick_object","plant_seedling"]},"parameters":_SKILL_PARAMS}
+_operator_schema("robot_list_skills","List registered task-level skills and read-only versus preview mode.",{})
+_operator_schema("robot_validate_skill","Check a registered skill's parameters and commissioning requirements; no physical action.",_SKILL,("skill",))
+_operator_schema("robot_execute_skill","Run deterministic read-only skill or simulate registered skill steps (default dry_run true). Physical pick/place/navigation/planting skills remain preview-only until independently commissioned.",
+    {**_SKILL,"dry_run":{"type":"boolean","default":True},"control_token":_TOKEN},("skill",))
+_operator_schema("robot_get_skill_progress","Read persistent skill run status and step results, or list recent runs if run_id omitted.",{"run_id":{"type":"string"}})
+_operator_schema("robot_cancel_skill","Request cooperative cancellation before the next read-only/simulated skill step. Does not replace hardware stop.",{"run_id":{"type":"string"}},("run_id",))
+_operator_schema("robot_test_skill","Simulate injected failure at every registered skill step to test abort logic. No hardware or model calls.",_SKILL,("skill",))
+_operator_schema("robot_learn_from_failure","Analyze recorded faults and non-simulation skill failures; persist evidence and recommendations; no automatic code changes.",{})
+_operator_schema("robot_evaluate_performance","Measure recorded simulated and read-only skill runs, timings and completion ratios; no unsupported physical performance estimates.",{})
+_operator_schema("robot_suggest_improvement","Prioritize improvements from recorded fault evidence; no automatic code or safety changes.",{})
+_operator_schema("robot_compare_models","Run an exact synthetic tool-call benchmark against 1–3 installed Ollama model tags. No tool execution or hardware calls; may take several minutes.",
+    {"models":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string"}}},("models",))

@@ -1613,6 +1613,15 @@ def _execute_reviewed_plan(args, kind):
     start = _checked_snapshot()
     if start != plan["start"]:
         raise ValueError("starting position or controller state changed; make a new plan")
+    # Do expensive geometry checks before acquiring the brief stop/dispatch
+    # lock. A concurrent stop remains available during validation.
+    approval = ops.read(ops.plan_path(plan["plan_id"], "approvals"))
+    if isinstance(approval, dict) and approval.get("validator") == "local_conservative_joint_box_v1":
+        from robot_trajectory import check_local
+        checked = check_local(plan, Path(_PROJECT_DIR or "."), ops.ROOT)
+        if (not checked.get("path_validated") or checked.get("scene_sha256") != approval.get("scene_sha256")
+                or checked.get("geometry_sha256") != approval.get("geometry_sha256")):
+            raise ValueError("local trajectory validation or scene changed")
     with _arm_connect_lock:
         if (_arm_stop_generation != start["stop_generation"] or _ARM_MAINTENANCE
                 or not _arm.is_connected() or ARM_STATE.get() != "READY"):

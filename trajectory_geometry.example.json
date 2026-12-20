@@ -1,0 +1,9 @@
+{
+  "verified": false,
+  "config_sha256": "replace with SHA256 of the calibrated ar4_v8_defaults.json",
+  "dh": [],
+  "capsules": [],
+  "allowed_contact_pairs": [],
+  "margin_mm": null,
+  "note": "Do not set verified until DH convention, signs, base/carriage frame, real link/tool/attachment envelope, contact exclusions and uncertainty margin have been independently measured and validated. No generic AR4 dimensions are assumed."
+}

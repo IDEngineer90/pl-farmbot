@@ -434,3 +434,13 @@ agents with arbitrary filesystem access are not governed by this lease;
 do not run several serial-owning Hermes processes. Use one controller
 gateway and route operator calls through it. The lease is not a hardware
 interlock or replacement for the physical E-stop.
+
+## Task-level tools (phase 3)
+
+See [TASK_TOOLS.md](../../TASK_TOOLS.md) for all 27 registered task tools,
+independent conservative joint-path validator, verified map/pose data
+contracts, persistent memory, read-only/simulation skill state machine
+and synthetic Ollama tool-call benchmark. Physical metric motion, live
+localization, automatic Cartesian IK/grasp trajectories and autonomous
+physical skills still require commissioning; these tools do not bypass
+those prerequisites.

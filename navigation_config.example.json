@@ -1,0 +1,6 @@
+{
+  "verified": false,
+  "footprint_radius_m": null,
+  "max_pose_error_m": null,
+  "note": "Independently measure swept footprint including parked arm/attachments and validate map/localizer accuracy. No actuator execution is enabled by this file."
+}
