@@ -86,6 +86,11 @@ provides_tools:
   - robot_evaluate_performance
   - robot_suggest_improvement
   - robot_compare_models
+  - robot_memory_store
+  - robot_memory_search
+  - robot_memory_recognize_place
+  - robot_memory_sync
+  - robot_memory_stats
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")
@@ -115,3 +120,4 @@ python_dependencies:
 #     the firmware bridge itself caps duration at BRIDGE_MAX_PULSE_S (5s) -
 #     platform_drive_timed is the tool for a longer continuous move (up to
 #     TIMED_DRIVE_MAX_S=18s), via its own local renewal controller.
+

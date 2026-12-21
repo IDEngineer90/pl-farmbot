@@ -13,6 +13,7 @@ import urllib.request
 
 from . import tools as core
 from . import operator_store as ops
+from . import semantic_tools
 from .arm_state import ARM_STATE
 import robot_navigation as nav
 import robot_trajectory as traj
@@ -296,6 +297,9 @@ def robot_remember_location(args):
         if path.exists() and args.get("overwrite") is not True:
             raise ValueError("location already exists; explicit overwrite required")
         ops.write(path,record)
+    if semantic_tools.memory.enabled():
+        record["semantic_memory"] = semantic_tools.queue_report("location", name, name, note,
+            args.get("image_path"), record["timestamp"])
     return record
 
 
@@ -312,6 +316,9 @@ def robot_remember_object(args):
         if previous:
             ops.write(ops.ROOT/"memory"/"history"/(uuid.uuid4().hex+".json"),previous)
         ops.write(path,record)
+    if semantic_tools.memory.enabled():
+        record["semantic_memory"] = semantic_tools.queue_report("object", obj, location, record["note"],
+            args.get("image_path"), record["timestamp"])
     return record
 
 
@@ -319,6 +326,8 @@ def robot_remember_object(args):
 def robot_find_object(args):
     obj=label(args.get("object")); memory=ops.read(mem_path("objects",obj))
     result={"object":obj,"last_known":memory,"verified_current":False}
+    if semantic_tools.memory.enabled() and (memory is None or args.get("semantic_search") is True):
+        result["semantic_candidates"] = semantic_tools.find_candidates(obj)
     if args.get("verify") is True:
         # RGB capture must not overlap other cooperative motor actions.
         with ops.action_lock():
@@ -768,3 +777,4 @@ def robot_compare_models(args):
             "timestamp":time.time(),"note":"Synthetic exact tool-argument benchmark, not actual robot reliability or general reasoning."}
     ops.write(ops.ROOT/"benchmarks"/(record["benchmark_id"]+".json"),record)
     return record
+
