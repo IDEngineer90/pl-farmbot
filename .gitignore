@@ -57,3 +57,9 @@ navigation_config.json
 autonomy_envelope.json
 localization_config.json
 *.db
+
+# Local native mapping build and measured return-energy model
+/build/
+exploration_energy.json
+*.db-wal
+*.db-shm

@@ -907,9 +907,26 @@ _operator_schema("arm_move_cartesian_line","Preview sampled flange line, fixed c
 _operator_schema("robot_auto_approve","Check local operator grant, commissioned inputs, envelope and lease. Does not grant authority or dispatch. Routes rechecked continuously during a run.",
     {"plan_id":_F4_ID,"control_token":_TOKEN},("plan_id","control_token"))
 _operator_schema("robot_plan_task","Preview a tree with node=sequence/fallback and children, retry with child and max_attempts 1-3, condition with check or skill with skill and parameters. Physical goto_pose requires goal {x_m,y_m,yaw_deg}.",
-    {"goal":{"type":"string","minLength":1,"maxLength":500},"tree":{"type":"object"}},("goal","tree"))
+    {"goal":{"type":"string","minLength":1,"maxLength":500},"tree":{"type":"object"},"exploration_id":_F4_ID},("goal","tree"))
 _operator_schema("robot_execute_task","Dry run simulates leaves and conditions. Live requires operator confirmation. Base motion additionally requires independent task review, lease and enabled local controller.",
     {"task_plan_id":_F4_ID,"dry_run":{"type":"boolean","default":True},
      "operator_confirmed":_EXECUTE["operator_confirmed"],"control_token":_TOKEN},("task_plan_id",))
 _operator_schema("robot_get_task_progress","Read task status, evidence and navigation progress. Omit run_id to list recent runs.",{"run_id":_F4_ID})
 _operator_schema("robot_cancel_task","Request cancellation, sending a stop for active physical runs. Stop acknowledgment cannot verify standstill.",{"run_id":_F4_ID},("run_id",))
+
+from .survey_schemas import TOOLS as SURVEY_TOOLS
+TOOL_SCHEMAS.update(SURVEY_TOOLS)
+_operator_schema("robot_mapping_status","Read native RTAB-Map position, distance, tracking age and depth sweep diagnostics. No motion.",{},())
+
+for _name, _operation in (
+    ("robot_mapping_start", "Start a new native map in a new database"),
+    ("robot_mapping_load", "Start localization on a working copy of a closed map"),
+    ("robot_relocalize", "Acquire a fresh localization from a closed map after stopping the prior session"),
+):
+    _operator_schema(_name, _operation + ". Requires stationary base, operator-confirmed parked camera and matching map ID. Does not drive.",
+        {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
+        ("name","park_confirmed"))
+_operator_schema("robot_mapping_stop","Request clean shutdown of the named native session while stationary. Wait for closure before copying.",
+                 {"native_session":_F4_ID,"control_token":_TOKEN},("native_session",))
+_operator_schema("robot_mapping_save","Copy a closed native database to a fresh archive name. Never overwrites.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("name","archive"))

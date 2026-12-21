@@ -26,6 +26,8 @@ import tkinter as tk
 import time
 import serial
 # GNSS opens serial at import time. Explicit bench opt-in only.
+if os.getenv("ROVER_RTAB_RGBD")=="1" and os.getenv("ROVER_GNSS_VO")=="1":
+    raise RuntimeError("conflicting localization sources")
 from phase4_bridge import MotionWindow
 import localization_producer
 import planting_sequence
@@ -184,12 +186,16 @@ last_heartbeat = 0.0
 # calls stop() while already holding the lock.
 maintenance_mode = False
 _serial_lock = threading.RLock()
+_native_rgbd = os.getenv("ROVER_RTAB_RGBD") == "1"
 
 def send(cmd: str):
     """Send ONLY if changed (prevents Arduino accel reset)."""
     global last_cmd
     with _serial_lock:
         if maintenance_mode:
+            return
+        if _native_rgbd and cmd in ("F", "B", "L", "R"):
+            stop("native_mapping_requires_reviewed_phase4")
             return
         if _motion.owner:
             stop("manual_override")
@@ -422,7 +428,7 @@ def start_camera(serial_num, enable_color=False, enable_infrared=False):
 # IR stream (and emitter disabled) below, and whether realsense_thread()
 # grabs/offers that IR frame later. Re-reading the env var in both places
 # could observe two different values if something changed it mid-startup.
-_mapping_feed_enabled = os.getenv("ROVER_RTAB_FEED") == "1"
+_mapping_feed_enabled = os.getenv("ROVER_RTAB_FEED") == "1" or _native_rgbd
 
 pL, scL = start_camera(left_serial, enable_color=False, enable_infrared=_mapping_feed_enabled)
 pipelines[left_serial] = pL
@@ -470,12 +476,14 @@ def _restore_left_depth_only():
     if _mapping_feed_enabled:
         depth_cfg.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
     profile = pipelines[left_serial].start(depth_cfg)
+    sensor = profile.get_device().first_depth_sensor()
+    depth_scales[left_serial] = sensor.get_depth_scale()
     if _mapping_feed_enabled:
-        profile.get_device().first_depth_sensor().set_option(rs.option.emitter_enabled, 0)
+        sensor.set_option(rs.option.emitter_enabled, 0)
 
 if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock")):
     try:
-        _sensor_worker = localization_producer.start(gnss_rtk,scL,rs)
+        _sensor_worker = localization_producer.start(gnss_rtk,scL,rs, left_serial if _native_rgbd else None)
     except Exception as exc:
         print("Optional localization unavailable:",exc)
 
@@ -486,16 +494,17 @@ def realsense_thread():
         try:
             with camera_reconfig_lock:
                 fL = pipelines[left_serial].wait_for_frames()
-            dL = fL.get_depth_frame()
-            arrL = np.asanyarray(dL.get_data()) if dL else None
-            if dL and _sensor_worker:
-                # Only synchronized while LEFT's own IR stream is actually
-                # enabled (_mapping_feed_enabled) - get_infrared_frame(1)
-                # on a pipeline without that stream returns an empty/
-                # invalid frame, not None, so gate on the flag rather than
-                # on the frame object itself.
-                irL = fL.get_infrared_frame(1) if _mapping_feed_enabled else None
-                _sensor_worker.offer(dL, irL)
+                # Tag the offer under the restart lock so a pre-capture frame
+                # cannot be attributed to the post-capture session.
+                acquired = time.time()
+                dL = fL.get_depth_frame()
+                arrL = np.asanyarray(dL.get_data()).copy() if dL else None
+                if dL and _sensor_worker:
+                    try:
+                        irL = fL.get_infrared_frame(1) if _mapping_feed_enabled else None
+                        _sensor_worker.offer(dL, irL, acquired)
+                    except Exception as exc:
+                        print("Mapping offer failed:", exc)
 
             arrR = None
             if right_serial is not None:
@@ -506,12 +515,36 @@ def realsense_thread():
             with frame_lock:
                 latest_left = arrL
                 latest_right = arrR
-                latest_frame_ts = time.time()
+                latest_frame_ts = acquired
 
         except Exception:
             time.sleep(0.01)
 
 threading.Thread(target=realsense_thread, daemon=True).start()
+
+
+def _watch_native_clearance():
+    # No RTAB-Map computation on the emergency path. The existing hardware
+    # watchdog and PL's independent depth-sector veto remain active.
+    from mapping.frame_feed import native_clear
+    while RUNNING:
+        time.sleep(0.03)
+        with _serial_lock:
+            ticket = _motion.active_native
+        if not ticket:
+            continue
+        try:
+            clear = native_clear(ticket, _sensor_worker.feed, localization_producer.runtime())
+        except Exception:
+            clear = False
+        with _serial_lock:
+            if not clear and _motion.active_native is ticket:
+                _obstacle_tripped_event.set()
+                stop("native_depth_or_tracking_lost")
+
+
+if _native_rgbd:
+    threading.Thread(target=_watch_native_clearance, daemon=True).start()
 
 # ================= BATTERY MONITORING =================
 # battery_monitor.py's own polling loop, run on its own daemon thread
@@ -1190,19 +1223,24 @@ def _handle_control_command(doc):
 
     if cmd == "phase4_step":
         clearance = _handle_control_command({"cmd":"check_clearance"})
+        from mapping.frame_feed import native_clear
         with _serial_lock:
             return _motion.step(doc.get("ticket"), lambda: (
                 _timed_drive_is_safe() and clearance.get("state")=="clear"
                 and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
                 and not (_active_timed_drive and _active_timed_drive.is_alive())
                 and not _drive_pulse.deadline>time.monotonic()
-                and (_motion.owner or last_cmd=="S")))
+                and (_motion.owner or last_cmd=="S")),
+                native_guard=(lambda ticket: _sensor_worker is not None and
+                    native_clear(ticket, _sensor_worker.feed, localization_producer.runtime()))
+                    if _native_rgbd else None)
 
     if cmd == "get_status":
         return {
             "msg": "status",
             "motion_epoch": _motion.epoch,
             "phase4_live": os.getenv("ROVER_PHASE4_LIVE")=="1",
+            "native_rgbd": _native_rgbd,
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
             "precision": precision_state["on"],
@@ -1245,6 +1283,8 @@ def _handle_control_command(doc):
     if maintenance_mode and cmd in ("drive", "drive_timed", "stop", "stop_all", "third_motor", "set_precision"):
         return {"msg": "error", "data": "platform is in maintenance mode (firmware upload in progress) - call exit_maintenance first"}
 
+    if _native_rgbd and cmd in ("drive", "drive_timed"):
+        return {"msg":"error","data":"native mapping requires reviewed Phase 4 motion"}
     if cmd == "drive":
         direction = doc.get("dir")
         code = {"forward": "F", "back": "B", "left": "L", "right": "R"}.get(direction)

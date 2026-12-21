@@ -1,0 +1,21 @@
+{
+  "verified": false,
+  "source": "rtabmap",
+  "adapter": "native",
+  "map_id": "warehouse",
+  "camera_serial": "",
+  "frame": "map",
+  "base_frame": "base_link",
+  "position_error_m": null,
+  "R_body_camera": [],
+  "t_body_camera_m": [],
+  "sweep": {
+    "verified": false,
+    "front_m": null,
+    "rear_m": null,
+    "half_width_m": null,
+    "height_m": null,
+    "margin_m": null,
+    "floor_tolerance_m": null
+  }
+}

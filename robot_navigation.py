@@ -26,6 +26,9 @@ def checked_map(data, now=None, fresh=True):
     timestamp=data.get("timestamp")
     if not number(timestamp) or not 0<=now-timestamp or (fresh and now-timestamp>5):
         raise ValueError("stale or future occupancy map")
+    if data.get("native_session") and fresh:
+        if not number(data.get("grid_timestamp")) or not 0<=now-data["grid_timestamp"]<=1.5:
+            raise ValueError("stale native grid")
     resolution=data.get("resolution_m")
     origin=data.get("origin_m")
     if not number(resolution) or not 0.01<=resolution<=1 or not isinstance(origin,list) or len(origin)!=2 or not all(map(number,origin)):
@@ -44,8 +47,13 @@ def checked_pose(pose, map_data, cfg, now=None):
         raise ValueError("reviewed footprint/localization configuration required")
     if not isinstance(pose,dict) or pose.get("verified") is not True or pose.get("map_id")!=map_data["map_id"]:
         raise ValueError("verified localization in current map required")
+    if pose.get("native_session") or map_data.get("native_session"):
+        if (pose.get("tracking_ok") is not True or
+            not all(pose.get(k) is not None and pose[k]==map_data.get(k)
+                    for k in ("native_session","camera_session","sequence","timestamp","grid_timestamp"))):
+            raise ValueError("native map and pose are from different observations")
     stamp=pose.get("timestamp")
-    if not number(stamp) or not 0<=now-stamp<=2:
+    if not number(stamp) or not 0<=now-stamp<=(.5 if pose.get("native_session") else 2):
         raise ValueError("localization stale or missing")
     if not all(number(pose.get(k)) for k in ("x_m","y_m","yaw_deg","position_error_m")):
         raise ValueError("invalid localization pose")

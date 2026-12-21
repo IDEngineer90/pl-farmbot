@@ -10,6 +10,9 @@ from . import tools as core, advanced_tools as adv, operator_store as ops
 from .advanced_tools import handler, unpack
 from .arm_state import ARM_STATE
 from arm_ik import ArmModel
+import exploration
+from mapping import clearance, frontiers
+from . import survey_schemas
 import robot_navigation as nav
 import robot_trajectory as traj
 from autonomy_envelope import check_config, checked_grid, check_goal, inside_route, require
@@ -32,7 +35,7 @@ def localize():
         )
         and loc["position_error_m"] >= 0
         and loc.get("map_id")
-        and 0 <= time.time() - loc["timestamp"] <= 2,
+        and 0 <= time.time() - loc["timestamp"] <= (0.5 if loc.get("native_session") else 2),
         "verified recent pose unavailable",
     )
     return loc
@@ -163,10 +166,11 @@ def bridge(cmd, **kw):
     return core._bridge_call_require_ack({"cmd": cmd, **kw})
 
 
-def propose(goal, tree):
+def propose(goal, tree, exploration_id=None):
     require(isinstance(goal, str) and 1 <= len(goal) <= 500, "task goal required")
     count = validate(tree)
     gaps, previews, places = [], [], {}
+    native_session = None
     epoch = None
     for leaf in leaves(tree):
         skill, p = leaf["skill"], leaf.get("parameters", {})
@@ -182,6 +186,7 @@ def propose(goal, tree):
                     places[p["name"]] = xy
                 else:
                     xy = [p["goal"]["x_m"], p["goal"]["y_m"]]
+                native_session = pose.get("native_session")
                 previews.append(nav.route(data, pose, cfg, xy))
             except Exception as e:
                 gaps.append(str(e))
@@ -194,6 +199,12 @@ def propose(goal, tree):
     plan = ops.make_plan(
         dict(
             kind="phase4_task",
+            native_session=native_session,
+            survey=(
+                exploration.binding(ops, exploration_id, tree)
+                if exploration_id is not None
+                else None
+            ),
             goal=goal,
             tree=tree,
             lease=ops.public_lease(),
@@ -218,7 +229,7 @@ def propose(goal, tree):
 
 @handler
 def robot_plan_task(args):
-    return propose(args["goal"], args["tree"])
+    return propose(args["goal"], args["tree"], args.get("exploration_id"))
 
 
 def task_plan(pid):
@@ -263,6 +274,14 @@ def guard(plan, token):
         "arm stopped or unavailable",
     )
     st = bridge("get_status")
+    if cfg.get("adapter") == "native" or plan.get("native_session") or st.get("native_rgbd"):
+        require(
+            cfg.get("adapter") == "native"
+            and st.get("native_rgbd") is True
+            and plan.get("native_session"),
+            "native mapping session required",
+        )
+        clearance.guard_config(cfg, env, read_project("navigation_config"))
     require(
         plan["epoch"]
         and st.get("motion_epoch") == plan["epoch"]
@@ -287,6 +306,7 @@ def approval(plan, token):
     )
     data, pose, cfg = adv.navigation_context()
     safe = checked_grid(env, data, pose, cfg, time.time())
+    require(pose.get("native_session") == plan.get("native_session"), "mapping session changed")
     require(bridge("get_status").get("last_cmd") == "S", "issue platform_stop before preview")
     snapshot = core._checked_snapshot()
     for key, expected in (("joints", "park_joints"), ("ext_axes", "park_ext_axes")):
@@ -324,6 +344,7 @@ def robot_auto_approve(args):
     # Diagnostic preflight. New observations must be checked again on dispatch.
     with ops.action_lock(), core._arm_transaction_lock:
         plan = task_plan(args["plan_id"])
+        exploration.check_leg(ops, plan)
         approval(plan, args.get("control_token"))
         return dict(
             approved=True,
@@ -380,6 +401,7 @@ class Run:
         require(self.mono() < self.deadline, "run deadline exceeded")
         if self.physical and not self.dry:
             guard(self.plan, self.token)
+            exploration.check_leg(ops, self.plan, self.key)
         elif not self.dry:
             ops.authorize(self.token)
 
@@ -389,10 +411,18 @@ class Run:
         require(ops.digest(cfg) == self.plan["navigation"], "navigation configuration changed")
         self.safe = checked_grid(self.env, data, pose, cfg, time.time())
         self.data, self.pose = data, pose
+        require(
+            pose.get("native_session") == self.plan.get("native_session"), "mapping session changed"
+        )
         xy = (pose["x_m"], pose["y_m"])
+        if self.plan.get("native_session"):
+            odom = pose["odom_xy_m"]
+            require(len(odom) == 2 and all(map(nav.number, odom)), "invalid continuous odometry")
+            xy = tuple(odom)
         if self.previous is not None:
             self.travel += math.dist(self.previous, xy)
         self.previous = xy
+        exploration.check_budget(ops, adv.PROJECT, self)
         require(self.travel < self.env["max_distance_m"], "distance budget reached")
         require(self.slip.update(self.mono(), self.velocity, xy) != TRIP, "slip or stall")
 
@@ -428,11 +458,27 @@ class Run:
         )
 
     def ticket(self, code):
+        if self.plan.get("native_session") and code != "S":
+            arm = core._checked_snapshot()
+            for field, parked in (("joints", "park_joints"), ("ext_axes", "park_ext_axes")):
+                require(
+                    len(arm[field]) == len(self.env[parked])
+                    and all(abs(v - w) <= 0.1 for v, w in zip(arm[field], self.env[parked])),
+                    "camera mount outside commissioned park",
+                )
+            require(
+                self.unix() - self.pose["timestamp"] <= self.env["max_pose_age_s"],
+                "pose expired during park check",
+            )
+            clearance.require_sweep(
+                ops.read(ops.ROOT / "depth_sweep.json", {}), self.pose, code, time.time()
+            )
         token = secrets.token_hex(16)
         ops.write(
             ops.ROOT / "motion_ticket.json",
             dict(
                 ticket=token,
+                native_session=self.plan.get("native_session"),
                 code=code,
                 epoch=self.plan["epoch"],
                 issued=self.mono(),
@@ -614,7 +660,8 @@ class Run:
                     mark_interrupted(old["run_id"])
                 ops.write(active, {"run_id": self.key, "physical": self.physical})
                 try:
-                    self.run()
+                    with exploration.leg(ops, self, adv.PROJECT):
+                        self.run()
                 finally:
                     active.unlink(missing_ok=True)
         except Exception as exc:
@@ -696,3 +743,154 @@ def robot_cancel_task(args):
     if active.get("run_id") == key and active.get("physical"):
         require(bridge("stop").get("msg") == "ack", "stop unconfirmed")
     return {"run_id": key, "cancel_requested": True}
+
+
+@handler
+def robot_mapping_status(args):
+    info = ops.read(ops.ROOT / "mapping_status.json", {})
+    now = time.time()
+    stamp = info.get("timestamp")
+    info["execution_allowed"] = False
+    if not nav.number(stamp) or not 0 <= now - stamp <= 0.5:
+        return dict(
+            tracking=False,
+            native_session=info.get("native_session"),
+            verified=False,
+            localization_valid=False,
+            execution_allowed=False,
+            reason=info.get("reason", "missing or stale mapping status"),
+        )
+    info.setdefault("tracking", False)
+    info.setdefault("localization_valid", False)
+    info["age_s"] = now - stamp
+    sweep = ops.read(ops.ROOT / "depth_sweep.json", {})
+    if (
+        sweep.get("native_session") == info.get("native_session")
+        and sweep.get("camera_session") == info.get("camera_session")
+        and nav.number(sweep.get("timestamp"))
+        and 0 <= now - sweep["timestamp"] <= 0.25
+    ):
+        info["sweep"] = sweep.get("states")
+    return info
+
+
+def survey_handler(name):
+    @handler
+    def invoke(args):
+        survey_schemas.validate(args, survey_schemas.TOOLS[name]["parameters"])
+
+        def access(cmd):
+            if cmd == "check_clearance":
+                return core._bridge_call({"cmd": cmd})
+            require(cmd == "stop", "unsupported survey command")
+            return bridge("stop")
+
+        return exploration.call(name, args, ops, adv.PROJECT, frontiers.rank, access)
+
+    return invoke
+
+
+for _tool in survey_schemas.TOOLS:
+    globals()[_tool] = survey_handler(_tool)
+
+
+def _mapping_process(args, mode):
+    import os
+    import subprocess
+    import sys
+    from mapping import live
+
+    name = ops.name(args["name"])
+    cfg = read_project("localization_config")
+    live.validate(cfg)
+    require(
+        name == cfg["map_id"] and args.get("park_confirmed") is True,
+        "confirm parked camera and use the configured map ID",
+    )
+    status = bridge("get_status")
+    require(
+        status.get("native_rgbd") is True
+        and status.get("last_cmd") == "S"
+        and status.get("mode") == "MANUAL"
+        and status.get("maintenance_mode") is False,
+        "stationary PL in native RGB-D mode required",
+    )
+    require(not (live.runtime_dir() / "capture.enabled").exists(), "capture already enabled")
+    folder = ops.ROOT.resolve() / "rtabmap"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    db = folder / (name + ".db")
+    require(
+        not db.is_symlink()
+        and ((mode == "new" and not db.exists()) or (mode == "localize" and db.is_file())),
+        "database missing or would overwrite",
+    )
+    project = adv.PROJECT.resolve()
+    require((project / "build/mapping/pl_rgbd_worker").is_file(), "build pl_rgbd_worker first")
+    env = dict(
+        os.environ, ROVER_PROJECT_DIR=str(project), ROVER_RUNTIME_DIR=str(ops.ROOT.resolve())
+    )
+    with (folder / "native.log").open("ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "mapping.live", mode, str(db), "--park-confirmed"],
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    threading.Thread(target=proc.wait, daemon=True).start()
+    return dict(
+        requested=mode,
+        name=name,
+        tracking_confirmed=False,
+        execution_allowed=False,
+        next_tool="robot_mapping_status",
+    )
+
+
+@core._control_action
+@handler
+def robot_mapping_start(args):
+    return _mapping_process(args, "new")
+
+
+@core._control_action
+@handler
+def robot_mapping_load(args):
+    return _mapping_process(args, "localize")
+
+
+robot_relocalize = robot_mapping_load
+
+
+@core._control_action
+@handler
+def robot_mapping_stop(args):
+    from mapping.frame_feed import runtime_dir
+
+    key = args["native_session"]
+    ops.plan_path(key, "checks")  # validate the session ID before composing a path
+    require(
+        ops.read(ops.ROOT / "mapping_status.json", {}).get("native_session") == key
+        and (runtime_dir() / "capture.enabled").read_text().strip() == key,
+        "inactive mapping session",
+    )
+    (runtime_dir() / ("stop." + key)).touch()
+    return dict(stop_requested=True, native_session=key, closed=False)
+
+
+@core._control_action
+@handler
+def robot_mapping_save(args):
+    import fcntl
+    from mapping.live import copy_db
+
+    folder = ops.ROOT / "rtabmap"
+    src = folder / (ops.name(args["name"]) + ".db")
+    dst = folder / (ops.name(args["archive"]) + ".db")
+    require(not src.is_symlink() and not dst.is_symlink(), "refusing database symlink")
+    with (ops.ROOT / "native.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        copy_db(src, dst)
+    return dict(archive=args["archive"], saved=True)

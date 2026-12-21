@@ -77,9 +77,9 @@ class SensorWorker:
         if self.feed:
             self.feed.invalidate()
 
-    def offer(self, depth, infrared=None):
+    def offer(self, depth, infrared=None, stamp=None):
         if self.feed:
-            self.feed.offer(depth, infrared)
+            self.feed.offer(depth, infrared, stamp)
         if self.fusion:
             try:
                 self.frames.put_nowait((depth, time.time(), self.epoch))
@@ -150,12 +150,14 @@ class SensorWorker:
                 )
 
 
-def start(gnss, scale, rs):
+def start(gnss, scale, rs, rgbd_serial=None):
     feed = None
-    if os.getenv("ROVER_RTAB_FEED") == "1":
+    if os.getenv("ROVER_RTAB_FEED") == "1" or rgbd_serial:
         from mapping.frame_feed import FrameFeed, runtime_dir
 
-        feed = FrameFeed(runtime_dir(), rs)
+        if rgbd_serial and os.getenv("ROVER_GNSS_VO") == "1":
+            raise ValueError("use only one localization source")
+        feed = FrameFeed(runtime_dir(), rs, rgbd_serial)
     cfg = read_config() if os.getenv("ROVER_GNSS_VO") == "1" else {}
     if cfg and cfg.get("source") != "gnss_vo":
         raise ValueError("conflicting localization sources")
@@ -212,7 +214,7 @@ def run_rtabmap():
     from tf2_ros import Buffer, TransformListener
 
     cfg = read_config()
-    if cfg["source"] != "rtabmap":
+    if cfg["source"] != "rtabmap" or cfg.get("adapter")=="native":
         raise ValueError("configure RTAB-Map as sole localizer first")
     rclpy.init()
     node = rclpy.create_node("farmbot_rtabmap")
