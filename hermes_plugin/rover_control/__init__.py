@@ -4,12 +4,12 @@
 
 from .schemas import TOOL_SCHEMAS
 from . import tools as tool_impl
-from . import advanced_tools
+from . import advanced_tools, autonomy_tools
 
 
 def register(ctx):
     for name, schema in TOOL_SCHEMAS.items():
-        handler = getattr(tool_impl, name, None) or getattr(advanced_tools, name)
+        handler = getattr(tool_impl, name, None) or getattr(advanced_tools, name, None) or getattr(autonomy_tools, name)
         ctx.register_tool(
             name=name,
             toolset="rover_control",

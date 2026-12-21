@@ -1,0 +1,16 @@
+{
+  "verified": false,
+  "map_id": "",
+  "source": "",
+  "origin": [null, null, null],
+  "heading_offset_deg": null,
+  "baseline_m": null,
+  "antenna_xy_m": [null, null],
+  "heading_quality": null,
+  "R_body_camera": [],
+  "t_body_camera_m": [],
+  "frame": "map",
+  "base_frame": "base_link",
+  "topic": "/rtabmap/grid_map",
+  "position_error_m": null
+}

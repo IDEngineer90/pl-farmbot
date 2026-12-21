@@ -1,13 +1,23 @@
 name: rover_control
-version: 0.1.0
+version: 0.4.0
 description: >
   Controls the farm rover's two subsystems - the mobile platform
   (PL3.7.py, via a local loopback bridge) and the AR4 arm + gripper
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - robot_localize
+  - robot_get_world_state
+  - platform_goto_pose
+  - arm_solve_ik
+  - arm_move_cartesian_line
+  - robot_auto_approve
+  - robot_plan_task
+  - robot_execute_task
+  - robot_get_task_progress
+  - robot_cancel_task
   - platform_get_status
-  - platform_get_gps   # STUBBED - hardcoded data, see tools.py's comment block
+  - platform_get_gps
   - platform_drive
   - platform_drive_timed   # one call for one continuous move up to TIMED_DRIVE_MAX_S, see tools.py
   - platform_stop

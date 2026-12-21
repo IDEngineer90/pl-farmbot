@@ -1,0 +1,1 @@
+"""FarmBot standalone mapping pilot."""

@@ -1,0 +1,67 @@
+"""PL-side short directional commands. All methods run under PL's serial lock."""
+
+import json
+import os
+import secrets
+import threading
+import time
+from localization_producer import runtime
+
+
+class MotionWindow:
+    def __init__(self, lock, halt, write):
+        self.lock, self.halt, self.write = lock, halt, write
+        self.deadline = 0.0
+        self.timer = self.owner = None
+        self.invalidate()
+
+    def invalidate(self):
+        self.epoch = secrets.token_hex(16)
+        self.owner = None
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def expire(self, ticket):
+        with self.lock:
+            if self.timer and self.ticket == ticket:
+                self.halt("phase4_watchdog")
+
+    def step(self, ticket, safe):
+        if os.getenv("ROVER_PHASE4_LIVE") != "1":
+            raise PermissionError("live navigation disabled on PL")
+        # Only the local task executor creates the short-lived, single-use
+        # ticket. The HTTP caller cannot supply motor commands or duration.
+        path = runtime() / "motion_ticket.json"
+        doc = json.loads(path.read_text())
+        if not secrets.compare_digest(doc["ticket"], ticket):
+            raise ValueError("invalid motion ticket")
+        path.unlink()
+        code = doc["code"]
+        if (
+            (self.owner and time.monotonic() >= self.deadline)
+            or self.epoch != doc["epoch"]
+            or self.owner not in (None, doc["run_id"])
+            or code not in ("L", "R", "F", "S")
+            or not 0 <= time.monotonic() - doc["issued"] <= 0.15
+            or not safe()
+        ):
+            self.halt("phase4_interlock")
+            raise ValueError("expired or unsafe navigation request")
+        if self.timer:
+            self.timer.cancel()
+        self.ticket = ticket
+        self.owner = doc["run_id"]
+        self.deadline = time.monotonic() + 0.30
+        self.timer = threading.Timer(0.30, self.expire, args=(ticket,))
+        self.timer.daemon = True
+        self.timer.start()
+        try:
+            self.write(code)
+        except Exception:
+            self.halt("phase4_write_error")
+            raise
+        if code == "S":
+            self.timer.cancel()
+            self.timer = self.owner = None
+        return {"msg": "ack"}
