@@ -78,8 +78,11 @@ class AutonomyTests(unittest.TestCase):
         ops.write(self.root / (name + ".json"), doc)
 
     def halt(self, reason="stop"):
-        self.trace.append("STOP")
-        self.motion.invalidate()
+        # Match PL3.7.stop(), which serializes stops and phase4_step writes
+        # under the same reentrant serial lock, including watchdog callbacks.
+        with self.motion.lock:
+            self.motion.invalidate()
+            self.trace.append("STOP")
 
     def write(self, code):
         self.trace.append(code)
@@ -180,6 +183,17 @@ class AutonomyTests(unittest.TestCase):
         json.loads(live.robot_cancel_task({"run_id": key}))
         self.assertIn(self.wait(key)["state"], ("cancelled", "stopped"))
         self.assertNotIn("F", self.trace[self.trace.index("STOP") :])
+
+    def test_delayed_ticket_after_stop(self):
+        self.save(
+            "motion_ticket",
+            dict(ticket="late", epoch=self.motion.epoch, code="F", run_id="one",
+                 issued=time.monotonic()),
+        )
+        self.bridge({"cmd": "stop"})
+        with self.assertRaisesRegex(ValueError, "expired or unsafe"):
+            self.bridge({"cmd": "phase4_step", "ticket": "late"})
+        self.assertNotIn("F", self.trace)
 
     def test_obstacle_stops(self):
         self.allow = False

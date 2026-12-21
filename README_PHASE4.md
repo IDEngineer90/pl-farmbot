@@ -62,13 +62,19 @@ GNSS supplies position and heading only. Outdoor driving also requires a separat
 
 ### Indoor RTAB-Map
 
+**Working Pi desktop setup** — Follow the [standalone D435 guide](mapping/README.md) for the reported Raspberry Pi 5 setup using IR and depth at 640 × 480, 30 Hz, without an IMU or ROS. Run `bash mapping/check_d435_rtabmap.sh --power` to check the Pi during mapping. Close all camera owners before running the full check or using `--launch`. The GUI owns the D435 directly and cannot run alongside PL3.7.py on the same camera. Its database alone does not supply live navigation data.
+
+#### ROS 2 integration with PL owning the camera
+
 Use source rtabmap. No GNSS initialization is required. The ROS 2 adapter consumes a live RTAB-Map OccupancyGrid and the matching timestamped transform from the configured map frame to base_link. Supply measured position_error_m, frame, base_frame and topic. Use an axis-aligned rolling grid at most 256 by 256, a synchronized clock, and a unique map_id. Only occupancy value 0 is free. Missing TF, stale data and misaligned frames stop verification. Map and pose timestamps must match. A measured fixed error bound is a commissioning input, not online SLAM covariance. Stop on tracking loss or relocalization and invalidate the map after a coordinate discontinuity.
 
 1. Use ROVER_RTAB_FEED=1 in PL to share the existing wrist depth stream. Set ROVER_MAPPING_RUNTIME to the same private directory for PL and the mapping processes. Create a capture.enabled marker containing a unique session token there only after confirming the arm is parked. Remove it to end capture.
 2. In a ROS 2 environment with rclpy, sensor_msgs, nav_msgs and tf2_ros, run `python3 -m mapping.ros_cloud`. Configure RTAB-Map ICP odometry and mapping to use the /farmbot/cloud PointCloud2 topic. Publish the measured base_link to farmbot_camera_mount transform. This scan frame already uses forward, left, up axes. No second RealSense process is needed.
 3. Run `python3 localization_producer.py` on the Pi with ROS 2 sourced. It reads the configured grid and TF into local_map.json and localization.json. This requires a running ROS 2 RTAB-Map installation publishing those topics. Check update rates against the configured maximum pose age before considering live motion.
 
-The optional standalone pilot from feature/rtabmap-navigation is also preserved in mapping/. With the RTAB-Map C++ development package and OpenCV installed, use `cmake -S mapping -B build/mapping`, `cmake --build build/mapping`, then `build/mapping/pl_rtabmap_worker "$ROVER_MAPPING_RUNTIME" /path/to/new.db`. Its status.json is camera-relative diagnostic output only. It cannot authorize navigation. The ROS and native paths require validation on the target installation.
+#### Optional depth-only worker with PL owning the camera
+
+Use step 1 above for the PL feed. With the RTAB-Map C++ development package and OpenCV installed, use `cmake -S mapping -B build/mapping`, `cmake --build build/mapping`, then `build/mapping/pl_rtabmap_worker "$ROVER_MAPPING_RUNTIME" /path/to/new.db`. Its status.json is camera-relative diagnostic output only. It cannot authorize navigation. The ROS and native paths require validation on the target installation.
 
 ## Commissioning and authorization
 
