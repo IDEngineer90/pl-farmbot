@@ -77,9 +77,9 @@ class SensorWorker:
         if self.feed:
             self.feed.invalidate()
 
-    def offer(self, depth):
+    def offer(self, depth, infrared=None):
         if self.feed:
-            self.feed.offer(depth)
+            self.feed.offer(depth, infrared)
         if self.fusion:
             try:
                 self.frames.put_nowait((depth, time.time(), self.epoch))

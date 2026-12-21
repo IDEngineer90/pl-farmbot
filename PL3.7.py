@@ -374,15 +374,30 @@ print("Camera assignment:", "LEFT =", left_serial, "| RIGHT =", right_serial)
 pipelines = {}     # serial -> pipeline
 depth_scales = {}  # serial -> scale
 
-def start_camera(serial_num, enable_color=False):
+def start_camera(serial_num, enable_color=False, enable_infrared=False):
     pipe = rs.pipeline()
     cfg = rs.config()
     cfg.enable_device(serial_num)
     cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
     if enable_color:
         cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+    if enable_infrared:
+        # Same 640x480@30 profile as depth so both land in one
+        # wait_for_frames() call, synchronized - no second pipeline.
+        cfg.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
     profile = pipe.start(cfg)
-    scale = profile.get_device().first_depth_sensor().get_depth_scale()
+    depth_sensor = profile.get_device().first_depth_sensor()
+    scale = depth_sensor.get_depth_scale()
+    if enable_infrared:
+        # Mapping/RTAB-Map's IR-feature tracking would otherwise see the
+        # projected dot pattern as spurious texture - see mapping/README.md's
+        # "IR emitter enabled: Off to avoid tracking projected dots". Only
+        # touched when the mapping feed is actually in use (ROVER_RTAB_FEED=1);
+        # ordinary obstacle-detection-only runs keep the emitter on,
+        # unchanged. Depth quality under emitter-off has NOT been bench
+        # validated against obstacle detection on this robot - see
+        # mapping/README.md's commissioning note.
+        depth_sensor.set_option(rs.option.emitter_enabled, 0)
     return pipe, scale
 
 # LEFT also doubles as the eye-in-hand camera (this robot has exactly one
@@ -403,7 +418,13 @@ def start_camera(serial_num, enable_color=False):
 # briefly stops this pipeline, restarts it with color added, grabs one
 # frame, then restores it to depth-only - see camera_reconfig_lock below
 # for how that's kept safe against realsense_thread()'s own reads.
-pL, scL = start_camera(left_serial, enable_color=False)
+# Read once, up front - decides both whether LEFT opens with a synchronized
+# IR stream (and emitter disabled) below, and whether realsense_thread()
+# grabs/offers that IR frame later. Re-reading the env var in both places
+# could observe two different values if something changed it mid-startup.
+_mapping_feed_enabled = os.getenv("ROVER_RTAB_FEED") == "1"
+
+pL, scL = start_camera(left_serial, enable_color=False, enable_infrared=_mapping_feed_enabled)
 pipelines[left_serial] = pL
 depth_scales[left_serial] = scL
 align_left = rs.align(rs.stream.color)
@@ -434,7 +455,25 @@ MAX_FRAME_AGE_S = 1.0
 # object would raise, or worse, leave it in an inconsistent state).
 camera_reconfig_lock = threading.Lock()
 
-if os.getenv("ROVER_RTAB_FEED")=="1" or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock")):
+def _restore_left_depth_only():
+    """Rebuild LEFT's normal (non-color) config - must match
+    start_camera()'s own enable_infrared/emitter-disable logic exactly.
+    Used by get_latest_eye_in_hand_frame() to restore LEFT after its
+    temporary depth+color reconfigure. A second, separately-hardcoded
+    depth-only config here (as this used to be) silently and
+    permanently drops the mapping feed's IR stream the first time any
+    eye-in-hand color capture ever happens, since nothing would ever
+    re-enable it afterward."""
+    depth_cfg = rs.config()
+    depth_cfg.enable_device(left_serial)
+    depth_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+    if _mapping_feed_enabled:
+        depth_cfg.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
+    profile = pipelines[left_serial].start(depth_cfg)
+    if _mapping_feed_enabled:
+        profile.get_device().first_depth_sensor().set_option(rs.option.emitter_enabled, 0)
+
+if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock")):
     try:
         _sensor_worker = localization_producer.start(gnss_rtk,scL,rs)
     except Exception as exc:
@@ -450,7 +489,13 @@ def realsense_thread():
             dL = fL.get_depth_frame()
             arrL = np.asanyarray(dL.get_data()) if dL else None
             if dL and _sensor_worker:
-                _sensor_worker.offer(dL)
+                # Only synchronized while LEFT's own IR stream is actually
+                # enabled (_mapping_feed_enabled) - get_infrared_frame(1)
+                # on a pipeline without that stream returns an empty/
+                # invalid frame, not None, so gate on the flag rather than
+                # on the frame object itself.
+                irL = fL.get_infrared_frame(1) if _mapping_feed_enabled else None
+                _sensor_worker.offer(dL, irL)
 
             arrR = None
             if right_serial is not None:
@@ -620,10 +665,7 @@ def get_latest_eye_in_hand_frame():
             finally:
                 pipelines[left_serial].stop()
         finally:
-            depth_cfg = rs.config()
-            depth_cfg.enable_device(left_serial)
-            depth_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-            pipelines[left_serial].start(depth_cfg)
+            _restore_left_depth_only()
 
 # ================= Vision helpers =================
 def clamp(x, lo, hi):
