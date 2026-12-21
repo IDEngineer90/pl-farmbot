@@ -96,6 +96,12 @@ provides_tools:
   - robot_evaluate_performance
   - robot_suggest_improvement
   - robot_compare_models
+  - robot_mapping_status
+  - robot_mapping_start
+  - robot_mapping_stop
+  - robot_mapping_save
+  - robot_mapping_load      # honest supported:false stub - see mapping_tools.py
+  - robot_relocalize        # honest supported:false stub - see mapping_tools.py
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")

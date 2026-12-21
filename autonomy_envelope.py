@@ -73,6 +73,24 @@ def check_config(env, now):
         require(len(xy) == 2 and all(map(nav.number, xy)), "invalid geofence")
 
 
+def arm_parked(snapshot, env, tol=0.1):
+    """True if `snapshot` (core._checked_snapshot()'s joints/ext_axes) matches
+    the commissioned park_joints/park_ext_axes within `tol` degrees/units -
+    the one definition of "parked" shared by approval()'s pre-dispatch check
+    and anything else (e.g. mapping_tools.py) that needs to know the arm/
+    carriage hasn't moved off its calibrated mapping-camera reference pose."""
+    for key, expected in (("joints", "park_joints"), ("ext_axes", "park_ext_axes")):
+        snap, want = snapshot.get(key), env.get(expected)
+        if (
+            not isinstance(snap, (list, tuple))
+            or not isinstance(want, (list, tuple))
+            or len(snap) != len(want)
+            or not all(nav.number(a) and nav.number(b) and abs(a - b) <= tol for a, b in zip(snap, want))
+        ):
+            return False
+    return True
+
+
 def checked_grid(env, data, pose, cfg, now):
     check_config(env, now)
     grid = nav.checked_map(data, now)

@@ -913,3 +913,15 @@ _operator_schema("robot_execute_task","Dry run simulates leaves and conditions. 
      "operator_confirmed":_EXECUTE["operator_confirmed"],"control_token":_TOKEN},("task_plan_id",))
 _operator_schema("robot_get_task_progress","Read task status, evidence and navigation progress. Omit run_id to list recent runs.",{"run_id":_F4_ID})
 _operator_schema("robot_cancel_task","Request cancellation, sending a stop for active physical runs. Stop acknowledgment cannot verify standstill.",{"run_id":_F4_ID},("run_id",))
+
+# Mapping lifecycle (mapping/worker.cpp subprocess). Read-only camera use;
+# no motion. robot_mapping_load/robot_relocalize are honest "not
+# supported yet" stubs - the worker has no load/localization mode.
+_operator_schema("robot_mapping_status","Read the mapping worker's live status (tracking/waiting/lost/stopped), subprocess liveness and staleness. Diagnostic only; cannot authorize navigation.",{})
+_operator_schema("robot_mapping_start","Launch the standalone depth-only mapping worker against a NEW database path. Requires the arm/carriage at its commissioned park pose and explicit operator confirmation. Refuses if a worker is already running or the database already exists.",
+    {"db_path":{"type":"string","minLength":1},"operator_confirmed":{"type":"boolean","default":False,
+        "description":"True ONLY after a human confirms the arm is parked and starting a new mapping session now is intended."}},("db_path","operator_confirmed"))
+_operator_schema("robot_mapping_stop","Stop the mapping worker cleanly (removes the capture marker, waits for it to exit, force-kills only past a timeout). Safe to call even if nothing is running.",{})
+_operator_schema("robot_mapping_save","Stop the mapping worker and confirm its database was actually written (database_saved in the final status). The worker only persists on a clean exit; there is no separate mid-session save.",{})
+_operator_schema("robot_mapping_load","Reports supported:false - mapping/worker.cpp cannot yet load an existing database or run in localization-only mode. Call anyway to get the explanation, not an error.",{})
+_operator_schema("robot_relocalize","Reports supported:false - depends on robot_mapping_load's missing localization mode, not implemented in the worker yet.",{})

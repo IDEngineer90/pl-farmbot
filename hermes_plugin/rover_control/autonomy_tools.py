@@ -12,7 +12,7 @@ from .arm_state import ARM_STATE
 from arm_ik import ArmModel
 import robot_navigation as nav
 import robot_trajectory as traj
-from autonomy_envelope import check_config, checked_grid, check_goal, inside_route, require
+from autonomy_envelope import arm_parked, check_config, checked_grid, check_goal, inside_route, require
 from goto_controller import GotoController, ARRIVED
 import task_tree as bt
 from slip_stall import SlipStallDetector, TRIP
@@ -289,12 +289,7 @@ def approval(plan, token):
     safe = checked_grid(env, data, pose, cfg, time.time())
     require(bridge("get_status").get("last_cmd") == "S", "issue platform_stop before preview")
     snapshot = core._checked_snapshot()
-    for key, expected in (("joints", "park_joints"), ("ext_axes", "park_ext_axes")):
-        require(
-            len(snapshot[key]) == len(env[expected])
-            and all(abs(a - b) <= 0.1 for a, b in zip(snapshot[key], env[expected])),
-            "arm/carriage outside commissioned park",
-        )
+    require(arm_parked(snapshot, env), "arm/carriage outside commissioned park")
     require(
         all(status(l["skill"])["commissioned"] for l in leaves(plan["tree"])),
         "uncommissioned physical skill",
