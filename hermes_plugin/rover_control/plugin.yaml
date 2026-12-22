@@ -18,6 +18,8 @@ provides_tools:
   - robot_mapping_changes
   - robot_mapping_load
   - robot_relocalize
+  - robot_navigation_readiness
+  - robot_plan_continuous_exploration
   - robot_start_exploration
   - robot_get_exploration_status
   - robot_pause_exploration

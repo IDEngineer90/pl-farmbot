@@ -134,3 +134,7 @@ The bridge discards the candidate if tracking fails, the camera changes, the wor
 ### Reading a change report
 
 The worker builds two occupancy grids from one optimized pose graph on a private database copy. The report gives counts, square metres and up to ten sample cell centers in map metres for newly observed area, free space that became occupied and obstacles that became free. Unobserved cells cannot establish removal. The report compares observations at grid resolution. Viewpoint, sensor noise and alignment errors can all produce apparent changes. This report cannot identify objects or authorize movement.
+
+## Multi-view autonomous exploration
+
+See [continuous exploration](../CONTINUOUS_EXPLORATION.md) for the separately approved multi-view mission. The original survey tools above retain per-leg approval.

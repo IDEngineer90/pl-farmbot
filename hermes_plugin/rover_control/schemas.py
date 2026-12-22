@@ -914,6 +914,11 @@ _operator_schema("robot_execute_task","Dry run simulates leaves and conditions. 
 _operator_schema("robot_get_task_progress","Read task status, evidence and navigation progress. Omit run_id to list recent runs.",{"run_id":_F4_ID})
 _operator_schema("robot_cancel_task","Request cancellation, sending a stop for active physical runs. Stop acknowledgment cannot verify standstill.",{"run_id":_F4_ID},("run_id",))
 
+_operator_schema("robot_navigation_readiness","Diagnose native indoor mapping, motion limits, battery, lease and swept depth. Never commands hardware.",{})
+_operator_schema("robot_plan_continuous_exploration","Preview one bounded multi-view navigation mission. Auto prefers frontiers then unvisited free viewpoints. No motion. Local AUTHORIZE SURVEY review and robot_execute_task required.",{
+    "mode":{"type":"string","enum":["auto","frontier","patrol"],"default":"auto"},
+    "range_m":{"type":"number","minimum":0.5,"maximum":5,"default":1.5},
+    "max_viewpoints":{"type":"integer","minimum":1,"maximum":20,"default":3}})
 from .survey_schemas import TOOLS as SURVEY_TOOLS
 TOOL_SCHEMAS.update(SURVEY_TOOLS)
 _operator_schema("robot_mapping_status","Read native RTAB-Map position, distance, tracking age and depth sweep diagnostics. No motion.",{},())
