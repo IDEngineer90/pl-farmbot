@@ -1,13 +1,23 @@
 name: rover_control
-version: 0.1.0
+version: 0.4.0
 description: >
   Controls the farm rover's two subsystems - the mobile platform
   (PL3.7.py, via a local loopback bridge) and the AR4 arm + gripper
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - robot_localize
+  - robot_get_world_state
+  - platform_goto_pose
+  - arm_solve_ik
+  - arm_move_cartesian_line
+  - robot_auto_approve
+  - robot_plan_task
+  - robot_execute_task
+  - robot_get_task_progress
+  - robot_cancel_task
   - platform_get_status
-  - platform_get_gps   # STUBBED - hardcoded data, see tools.py's comment block
+  - platform_get_gps
   - platform_drive
   - platform_drive_timed   # one call for one continuous move up to TIMED_DRIVE_MAX_S, see tools.py
   - platform_stop
@@ -86,6 +96,25 @@ provides_tools:
   - robot_evaluate_performance
   - robot_suggest_improvement
   - robot_compare_models
+  - robot_mapping_status
+  - robot_mapping_start
+  - robot_mapping_stop
+  - robot_mapping_save
+  - robot_mapping_load      # honest supported:false stub - see mapping_tools.py
+  - robot_relocalize        # honest supported:false stub - see mapping_tools.py
+  - memory_store_observation
+  - memory_search
+  - memory_search_image
+  - memory_find_object
+  - memory_get_history
+  - memory_store_experience
+  - memory_search_failures
+  - memory_find_solution
+  - memory_store_mapped_observation
+  - memory_nearby
+  - memory_import_discovery
+  - memory_sync
+  - memory_status
   - robot_memory_store
   - robot_memory_search
   - robot_memory_recognize_place
@@ -120,4 +149,3 @@ python_dependencies:
 #     the firmware bridge itself caps duration at BRIDGE_MAX_PULSE_S (5s) -
 #     platform_drive_timed is the tool for a longer continuous move (up to
 #     TIMED_DRIVE_MAX_S=18s), via its own local renewal controller.
-

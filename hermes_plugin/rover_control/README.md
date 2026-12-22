@@ -445,13 +445,11 @@ localization, automatic Cartesian IK/grasp trajectories and autonomous
 physical skills still require commissioning; these tools do not bypass
 those prerequisites.
 
-
-
 ## Optional EmbeddingGemma 2 shared memory
 
 See [SEMANTIC_MEMORY.md](../../SEMANTIC_MEMORY.md) for MSI installation, Pi
 outbox synchronization and usage. Configure `ROBOT_MEMORY_URL` and
 `ROBOT_MEMORY_TOKEN` in the environment of Hermes **and** the Pi
 synchronizer. The original symbolic memory remains available without the
-MSI service; no model is loaded on Pi, and no camera or actuator is opened
+MSI service. The Pi loads no embedding model. No camera or actuator is opened
 by memory tooling.

@@ -190,8 +190,6 @@ calibration recording, simulated path execution, skill abort/cancel,
 and mocked model-call scoring tests. Existing controller tests use fake
 serial. No actual hardware, camera, remote model or localization tested.
 
-
-
 ## Optional shared semantic memory (phase 4)
 
 See [SEMANTIC_MEMORY.md](SEMANTIC_MEMORY.md). When configured, remembered

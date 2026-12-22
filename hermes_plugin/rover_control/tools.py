@@ -273,30 +273,10 @@ def platform_get_status(args, **kw):
 
 
 def platform_get_gps(args, **kw):
-    # STUBBED - the real RTK unit is damaged/disconnected (PL3.7.py's
-    # gnss_rtk import is replaced by _GNSSDisabled, see that file). This
-    # intentionally does NOT call the bridge - there is no real data
-    # behind it yet to call out for.
-    #
-    # TO SWITCH TO LIVE DATA once the unit is repaired:
-    #   1. Restore the real `import gnss_rtk` in PL3.7.py and remove the
-    #      _GNSSDisabled stub.
-    #   2. Add a "get_gps" case to PL3.7.py's _handle_control_command()
-    #      that returns real gnss_rtk.lat/lon/fix_quality/sats and
-    #      gnss_rtk.get_heading(lat, lon).
-    #   3. Replace this function's body with:
-    #        return _ok(_bridge_call({"cmd": "get_gps"}))
-    #      (same pattern as every other platform_* tool here) and delete
-    #      this whole comment block.
-    return _ok({
-        "mock": True,
-        "note": "Hardcoded placeholder - real GPS/RTK unit is currently disconnected.",
-        "lat": 0.0,
-        "lon": 0.0,
-        "fix_quality": 0,
-        "satellites": 0,
-        "heading_deg": None,
-    })
+    try:
+        return _ok(_bridge_call_require_ack({"cmd":"get_gps"}))
+    except Exception as exc:
+        return _error(str(exc))
 
 
 @_control_action

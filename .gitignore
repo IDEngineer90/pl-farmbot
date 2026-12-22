@@ -52,3 +52,15 @@ AR4_teensy41_sketch_v6.5.ino
 # Independently measured local geometry/footprint configuration
 trajectory_geometry.json
 navigation_config.json
+
+# Local commissioning and mapping data
+autonomy_envelope.json
+localization_config.json
+*.db
+
+# Private embedding index, image blobs, temporary queues and model environment
+*.sqlite3
+*.sqlite3-*
+/.venv-memory/
+/RobotMemory/
+/.robot_memory_outbox/

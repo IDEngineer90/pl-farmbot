@@ -25,11 +25,9 @@ import cv2
 import tkinter as tk
 import time
 import serial
-# import gnss_rtk  # GPS/RTK hardware damaged - disabled for now.
-#   gnss_rtk.py opens the RTK serial port at import time, so with the unit
-#   unplugged this import raised and the whole app (incl. manual steering)
-#   never started. Re-enable this line and delete the _GNSSDisabled stub
-#   below once the RTK unit is repaired.
+# GNSS opens serial at import time. Explicit bench opt-in only.
+from phase4_bridge import MotionWindow
+import localization_producer
 import planting_sequence
 import serial_ports
 from mission_tracker import MissionTracker
@@ -69,6 +67,12 @@ class _GNSSDisabled:
 
 
 gnss_rtk = _GNSSDisabled()
+_sensor_worker = None
+if os.getenv("ROVER_GNSS_VO") == "1":
+    try:
+        import gnss_rtk
+    except Exception as exc:
+        print("GNSS unavailable:", exc)
 
 # ================= CONFIG =================
 ARDUINO_BAUD = int(os.environ.get("ARDUINO_BAUD", "115200"))
@@ -187,6 +191,11 @@ def send(cmd: str):
     with _serial_lock:
         if maintenance_mode:
             return
+        if _motion.owner:
+            stop("manual_override")
+            if cmd != "X":
+                return
+        _motion.invalidate()
         if cmd != last_cmd:
             arduino.write((cmd + "\n").encode())
             last_cmd = cmd
@@ -202,11 +211,23 @@ def stop(reason="unspecified"):
     with _serial_lock:
         if maintenance_mode:
             return
+        _motion.invalidate()
         if last_cmd != "S":
             arduino.write(b"S\n")
             last_cmd = "S"
             print(f"{time.time():.3f} >> S  (reason={reason})")
             _log_motion_event("stop", reason=reason)
+
+def _write_navigation(code):
+    global last_cmd
+    if code != last_cmd:
+        arduino.write((code + "\n").encode())
+        last_cmd = code
+        _log_motion_event("send", cmd=code)
+
+
+_motion = MotionWindow(_serial_lock, lambda reason: stop(reason), _write_navigation)
+
 
 # Arduino's own comms watchdog trips at WATCHDOG_TIMEOUT_MS=1000ms - a gap
 # this much beyond the intended ~0.2s cadence means autonomous_loop()'s
@@ -279,6 +300,10 @@ def start_ar4_homing():
     AR4 axes - press this at least once per Teensy power-up/USB
     reconnect before running the seedling program (which no longer
     homes itself - see run_ar4_homing()'s docstring)."""
+    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+        stop("local_arm_request")
+        print("Disable phase 4 live mode before using legacy arm programs")
+        return
     threading.Thread(target=planting_sequence.run_ar4_homing, daemon=True).start()
 
 
@@ -286,12 +311,20 @@ def start_dig_sequence():
     """Kick off planting_sequence.run_ar4_dig_sequence() in the
     background so it doesn't block the Tk UI thread while the AR4
     homes/moves."""
+    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+        stop("local_arm_request")
+        print("Disable phase 4 live mode before using legacy arm programs")
+        return
     threading.Thread(target=planting_sequence.run_ar4_dig_sequence, args=(send,), daemon=True).start()
 
 
 def start_ar4_seedling_program():
     """Kick off planting_sequence.run_ar4_seedling_program() in the
     background so it doesn't block the Tk UI thread."""
+    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+        stop("local_arm_request")
+        print("Disable phase 4 live mode before using legacy arm programs")
+        return
     threading.Thread(target=planting_sequence.run_ar4_seedling_program,
                       args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
 
@@ -300,6 +333,10 @@ def start_ar4_seedling_program_hardcoded():
     """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
     the background - same 10 moves as 1.ar4, hardcoded instead of loaded
     from the file (see that function's docstring for why)."""
+    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+        stop("local_arm_request")
+        print("Disable phase 4 live mode before using legacy arm programs")
+        return
     threading.Thread(target=planting_sequence.run_ar4_seedling_program_hardcoded,
                       args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
 
@@ -337,15 +374,30 @@ print("Camera assignment:", "LEFT =", left_serial, "| RIGHT =", right_serial)
 pipelines = {}     # serial -> pipeline
 depth_scales = {}  # serial -> scale
 
-def start_camera(serial_num, enable_color=False):
+def start_camera(serial_num, enable_color=False, enable_infrared=False):
     pipe = rs.pipeline()
     cfg = rs.config()
     cfg.enable_device(serial_num)
     cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
     if enable_color:
         cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+    if enable_infrared:
+        # Same 640x480@30 profile as depth so both land in one
+        # wait_for_frames() call, synchronized - no second pipeline.
+        cfg.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
     profile = pipe.start(cfg)
-    scale = profile.get_device().first_depth_sensor().get_depth_scale()
+    depth_sensor = profile.get_device().first_depth_sensor()
+    scale = depth_sensor.get_depth_scale()
+    if enable_infrared:
+        # Mapping/RTAB-Map's IR-feature tracking would otherwise see the
+        # projected dot pattern as spurious texture - see mapping/README.md's
+        # "IR emitter enabled: Off to avoid tracking projected dots". Only
+        # touched when the mapping feed is actually in use (ROVER_RTAB_FEED=1);
+        # ordinary obstacle-detection-only runs keep the emitter on,
+        # unchanged. Depth quality under emitter-off has NOT been bench
+        # validated against obstacle detection on this robot - see
+        # mapping/README.md's commissioning note.
+        depth_sensor.set_option(rs.option.emitter_enabled, 0)
     return pipe, scale
 
 # LEFT also doubles as the eye-in-hand camera (this robot has exactly one
@@ -366,7 +418,13 @@ def start_camera(serial_num, enable_color=False):
 # briefly stops this pipeline, restarts it with color added, grabs one
 # frame, then restores it to depth-only - see camera_reconfig_lock below
 # for how that's kept safe against realsense_thread()'s own reads.
-pL, scL = start_camera(left_serial, enable_color=False)
+# Read once, up front - decides both whether LEFT opens with a synchronized
+# IR stream (and emitter disabled) below, and whether realsense_thread()
+# grabs/offers that IR frame later. Re-reading the env var in both places
+# could observe two different values if something changed it mid-startup.
+_mapping_feed_enabled = os.getenv("ROVER_RTAB_FEED") == "1"
+
+pL, scL = start_camera(left_serial, enable_color=False, enable_infrared=_mapping_feed_enabled)
 pipelines[left_serial] = pL
 depth_scales[left_serial] = scL
 align_left = rs.align(rs.stream.color)
@@ -397,6 +455,31 @@ MAX_FRAME_AGE_S = 1.0
 # object would raise, or worse, leave it in an inconsistent state).
 camera_reconfig_lock = threading.Lock()
 
+def _restore_left_depth_only():
+    """Rebuild LEFT's normal (non-color) config - must match
+    start_camera()'s own enable_infrared/emitter-disable logic exactly.
+    Used by get_latest_eye_in_hand_frame() to restore LEFT after its
+    temporary depth+color reconfigure. A second, separately-hardcoded
+    depth-only config here (as this used to be) silently and
+    permanently drops the mapping feed's IR stream the first time any
+    eye-in-hand color capture ever happens, since nothing would ever
+    re-enable it afterward."""
+    depth_cfg = rs.config()
+    depth_cfg.enable_device(left_serial)
+    depth_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+    if _mapping_feed_enabled:
+        depth_cfg.enable_stream(rs.stream.infrared, 1, 640, 480, rs.format.y8, 30)
+    profile = pipelines[left_serial].start(depth_cfg)
+    if _mapping_feed_enabled:
+        profile.get_device().first_depth_sensor().set_option(rs.option.emitter_enabled, 0)
+
+if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock")):
+    try:
+        _sensor_worker = localization_producer.start(gnss_rtk,scL,rs)
+    except Exception as exc:
+        print("Optional localization unavailable:",exc)
+
+
 def realsense_thread():
     global latest_left, latest_right, latest_frame_ts, RUNNING
     while RUNNING:
@@ -405,6 +488,14 @@ def realsense_thread():
                 fL = pipelines[left_serial].wait_for_frames()
             dL = fL.get_depth_frame()
             arrL = np.asanyarray(dL.get_data()) if dL else None
+            if dL and _sensor_worker:
+                # Only synchronized while LEFT's own IR stream is actually
+                # enabled (_mapping_feed_enabled) - get_infrared_frame(1)
+                # on a pipeline without that stream returns an empty/
+                # invalid frame, not None, so gate on the flag rather than
+                # on the frame object itself.
+                irL = fL.get_infrared_frame(1) if _mapping_feed_enabled else None
+                _sensor_worker.offer(dL, irL)
 
             arrR = None
             if right_serial is not None:
@@ -506,6 +597,8 @@ def _poll_arduino_watchdog():
                 latency_s = time.monotonic() - t0
                 tripped = parse_watchdog_status(line)
                 _log_motion_event("watchdog_poll", latency_s=round(latency_s, 3), got_reply=bool(line), valid_reply=tripped is not None, protocol=ARDUINO_WATCHDOG_PROTOCOL)
+                if _motion.owner and tripped is not False:
+                    stop("phase4_watchdog_invalid")
                 if tripped is True:
                     log_fault("arduino_watchdog", "comms watchdog stopped the base Arduino's motors")
                     _log_motion_event("watchdog_tripped")
@@ -542,6 +635,13 @@ def get_latest_eye_in_hand_frame():
     Returns (None, None, None, frame_id) if no color frame came back."""
     global _eye_in_hand_frame_id
     with camera_reconfig_lock:
+        with _serial_lock:
+            if _motion.owner:
+                stop("camera_reconfiguration")
+                raise RuntimeError("navigation interrupted, retry capture when stationary")
+            _motion.invalidate()
+            if _sensor_worker:
+                _sensor_worker.invalidate()
         pipelines[left_serial].stop()
         try:
             cfg = rs.config()
@@ -565,10 +665,7 @@ def get_latest_eye_in_hand_frame():
             finally:
                 pipelines[left_serial].stop()
         finally:
-            depth_cfg = rs.config()
-            depth_cfg.enable_device(left_serial)
-            depth_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-            pipelines[left_serial].start(depth_cfg)
+            _restore_left_depth_only()
 
 # ================= Vision helpers =================
 def clamp(x, lo, hi):
@@ -1078,9 +1175,35 @@ def _handle_control_command(doc):
     if cmd == "hello":
         return {"msg": "hello", "board": "PL3.7_bridge"}
 
+    if cmd == "get_gps":
+        if not hasattr(gnss_rtk,"state_lock"):
+            return {"msg":"error", "data":"GNSS unavailable or disabled"}
+        with gnss_rtk.state_lock:
+            now = time.time()
+            return {"msg":"gps", "mock":False, "verified":False,
+                    "lat":gnss_rtk.lat, "lon":gnss_rtk.lon,
+                    "heading_deg":gnss_rtk.current_heading,
+                    "fix_quality":gnss_rtk.fix_quality, "satellites":gnss_rtk.sats,
+                    "heading_quality":gnss_rtk.hpr_quality,
+                    "fix_age_s":now-gnss_rtk.last_gga_ts,
+                    "heading_age_s":now-gnss_rtk.last_hpr_ts}
+
+    if cmd == "phase4_step":
+        clearance = _handle_control_command({"cmd":"check_clearance"})
+        with _serial_lock:
+            return _motion.step(doc.get("ticket"), lambda: (
+                _timed_drive_is_safe() and clearance.get("state")=="clear"
+                and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
+                and not (_active_timed_drive and _active_timed_drive.is_alive())
+                and not _drive_pulse.deadline>time.monotonic()
+                and (_motion.owner or last_cmd=="S")))
+
     if cmd == "get_status":
         return {
             "msg": "status",
+            "motion_epoch": _motion.epoch,
+            "phase4_live": os.getenv("ROVER_PHASE4_LIVE")=="1",
+            "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
@@ -1169,6 +1292,11 @@ def _handle_control_command(doc):
         _cancel_active_timed_drive()
         _drive_pulse.cancel()
         stop(reason="explicit_stop_command")
+        # Acknowledging a previous trip never resumes a run. Only a new
+        # epoch and an independently reviewed task may start again.
+        if os.getenv("ROVER_PHASE4_LIVE")=="1" and _obstacle_tripped_event.is_set():
+            if _handle_control_command({"cmd":"check_clearance"}).get("state")=="clear":
+                _obstacle_tripped_event.clear()
         if cmd == "stop_all":
             send("X")  # auxiliary motor; wheel stop alone does not stop it
         return {"msg": "ack"}

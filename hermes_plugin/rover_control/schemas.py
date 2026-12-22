@@ -20,13 +20,8 @@ TOOL_SCHEMAS = {
     "platform_get_gps": {
         "name": "platform_get_gps",
         "description": (
-            "Read the platform's GPS/RTK position and heading. STUBBED: "
-            "the real RTK unit is currently damaged and disconnected (see "
-            "gnss_rtk.py's _GNSSDisabled stub in PL3.7.py) - this returns "
-            "fixed placeholder data, not a live reading, until the "
-            "hardware is repaired and this tool is switched over to real "
-            "data. The response always carries \"mock\": true so this is "
-            "never mistaken for a live fix."
+            "Read the latest UM982 measurements and ages when configured. Raw "
+            "GPS diagnostics do not authorize movement. Use robot_localize for fused pose."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -893,6 +888,43 @@ _operator_schema("robot_suggest_improvement","Prioritize improvements from recor
 _operator_schema("robot_compare_models","Run an exact synthetic tool-call benchmark against 1–3 installed Ollama model tags. No tool execution or hardware calls; may take several minutes.",
     {"models":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string"}}},("models",))
 
+# Phase 4. The local validator owns grants. No general tool-call leaves.
+_F4_VECTOR = {"type":"array", "minItems":3,"maxItems":3,"items":{"type":"number"}}
+_F4_ID = {"type":"string","pattern":"^[a-f0-9]{32}$"}
+_F4_POSE = {"type":"object","additionalProperties":False,"required":["x_m","y_m","yaw_deg"],
+            "properties":{key:{"type":"number"} for key in ("x_m","y_m","yaw_deg")}}
+_operator_schema("robot_localize","Read verified pose with timestamp and uncertainty, or report why unavailable.",{})
+_operator_schema("robot_get_world_state","Read arm, battery, platform, clearance, task, map and localization state.",{})
+_operator_schema("platform_goto_pose","Preview a bounded map goal. Execute only by reviewed plan_id with explicit operator confirmation, local grant and control lease. Returns a run_id for progress and cancellation.",
+    {"goal":_F4_POSE,"max_speed_mps":{"type":"number","minimum":.01,"maximum":.5},
+     "tolerance_m":{"type":"number","minimum":.02,"maximum":.5},**_EXECUTE,"control_token":_TOKEN})
+_operator_schema("arm_solve_ik","Read-only flange IK in AR4 base mm, degrees Rx Ry Rz. Solutions do not authorize motion.",
+    {"target_base_mm":_F4_VECTOR,"rpy_deg":_F4_VECTOR,
+     "seed_joints":{"type":"array","minItems":6,"maxItems":6,"items":{"type":"number"}},
+     "tolerance_mm":{"type":"number","minimum":.01,"maximum":5}},("target_base_mm","rpy_deg"))
+_operator_schema("arm_move_cartesian_line","Preview sampled flange line, fixed carriage. Execute by plan_id only after independent joint sequence review, explicit human confirmation and fresh scene checks.",
+    {"target_base_mm":_F4_VECTOR,"rpy_deg":_F4_VECTOR,"speed":_SPEED,**_EXECUTE,"control_token":_TOKEN})
+_operator_schema("robot_auto_approve","Check local operator grant, commissioned inputs, envelope and lease. Does not grant authority or dispatch. Routes rechecked continuously during a run.",
+    {"plan_id":_F4_ID,"control_token":_TOKEN},("plan_id","control_token"))
+_operator_schema("robot_plan_task","Preview a tree with node=sequence/fallback and children, retry with child and max_attempts 1-3, condition with check or skill with skill and parameters. Physical goto_pose requires goal {x_m,y_m,yaw_deg}.",
+    {"goal":{"type":"string","minLength":1,"maxLength":500},"tree":{"type":"object"}},("goal","tree"))
+_operator_schema("robot_execute_task","Dry run simulates leaves and conditions. Live requires operator confirmation. Base motion additionally requires independent task review, lease and enabled local controller.",
+    {"task_plan_id":_F4_ID,"dry_run":{"type":"boolean","default":True},
+     "operator_confirmed":_EXECUTE["operator_confirmed"],"control_token":_TOKEN},("task_plan_id",))
+_operator_schema("robot_get_task_progress","Read task status, evidence and navigation progress. Omit run_id to list recent runs.",{"run_id":_F4_ID})
+_operator_schema("robot_cancel_task","Request cancellation, sending a stop for active physical runs. Stop acknowledgment cannot verify standstill.",{"run_id":_F4_ID},("run_id",))
+
+# Mapping lifecycle (mapping/worker.cpp subprocess). Read-only camera use;
+# no motion. robot_mapping_load/robot_relocalize are honest "not
+# supported yet" stubs - the worker has no load/localization mode.
+_operator_schema("robot_mapping_status","Read the mapping worker's live status (tracking/waiting/lost/stopped), subprocess liveness and staleness. Diagnostic only; cannot authorize navigation.",{})
+_operator_schema("robot_mapping_start","Launch the standalone depth-only mapping worker against a NEW database path. Requires the arm/carriage at its commissioned park pose and explicit operator confirmation. Refuses if a worker is already running or the database already exists.",
+    {"db_path":{"type":"string","minLength":1},"operator_confirmed":{"type":"boolean","default":False,
+        "description":"True ONLY after a human confirms the arm is parked and starting a new mapping session now is intended."}},("db_path","operator_confirmed"))
+_operator_schema("robot_mapping_stop","Stop the mapping worker cleanly (removes the capture marker, waits for it to exit, force-kills only past a timeout). Safe to call even if nothing is running.",{})
+_operator_schema("robot_mapping_save","Stop the mapping worker and confirm its database was actually written (database_saved in the final status). The worker only persists on a clean exit; there is no separate mid-session save.",{})
+_operator_schema("robot_mapping_load","Reports supported:false - mapping/worker.cpp cannot yet load an existing database or run in localization-only mode. Call anyway to get the explanation, not an error.",{})
+_operator_schema("robot_relocalize","Reports supported:false - depends on robot_mapping_load's missing localization mode, not implemented in the worker yet.",{})
 
 
 # Phase 4: optional MSI semantic memory, advisory only.

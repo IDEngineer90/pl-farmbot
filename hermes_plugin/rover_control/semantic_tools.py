@@ -78,3 +78,8 @@ def robot_memory_stats(args, **kw):
         return core._ok(result)
     except Exception as exc:
         return core._error(str(exc))
+
+
+def memory_context():
+    from . import advanced_tools as adv
+    return ops.ROOT,adv.PROJECT,core._resolve_allowed_image_path

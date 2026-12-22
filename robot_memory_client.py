@@ -98,14 +98,14 @@ class Client:
         return answer
 
     def store(self, record):
-        response = self.request("/v1/store", record)
+        response = self.request("/v2/store" if "details" in record else "/v1/store", record)
         if response.get("event_id") != record["event_id"] or response.get("status") not in (
                 "stored", "duplicate", "replayed"):
             raise ValueError("memory service did not acknowledge the exact event")
         return response
 
     def search(self, **query):
-        return self.request("/v1/search", query)
+        return self.request("/v2/search" if "map_id" in query or "solutions_only" in query else "/v1/search", query)
 
     def stats(self):
         return self.request("/v1/stats")
@@ -190,7 +190,7 @@ class Outbox:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-dir", default=os.environ.get("ROVER_RUNTIME_DIR") or
+    parser.add_argument("--runtime-dir", default=os.environ.get("ROBOT_MEMORY_OUTBOX") or os.environ.get("ROVER_RUNTIME_DIR") or
                         str(Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / ".robot_runtime"))
     parser.add_argument("--watch", action="store_true", help="retry queued meaningful events every 15 seconds")
     args = parser.parse_args()

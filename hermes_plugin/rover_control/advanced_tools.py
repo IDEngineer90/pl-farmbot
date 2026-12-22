@@ -95,8 +95,10 @@ def arm_validate_trajectory(args):
             "next_action":"Independent local validator CLI may approve a passing path; operator must authorize execution."}
 
 
-def _new_sequence(args):
+def _new_sequence(args, *, source=None, expected_start=None):
     start=core._checked_snapshot()
+    if expected_start is not None and start!=expected_start:
+        raise ValueError("arm changed while solving trajectory")
     values=args.get("waypoints")
     if not isinstance(values,list) or not 1<=len(values)<=20:
         raise ValueError("waypoints must contain 1-20 lists of six absolute joint angles")
@@ -105,7 +107,7 @@ def _new_sequence(args):
         ok,reason=core._joints_within_limits(target)
         if not ok: raise ValueError(reason)
     ctrl=ops.public_lease()
-    plan=ops.make_plan({"kind":"joint_sequence","start":start,"waypoints":values,
+    plan=ops.make_plan({"kind":"joint_sequence","source":source,"start":start,"waypoints":values,
           "speed":core._check_speed(args),"acc":10,"dec":10,"trajectory":"firmware_move_joints",
           "target_ext_axes":start["ext_axes"],"lease_owner":ctrl["owner"],
           "lease_acquired_at":ctrl["acquired_at"]})
@@ -777,4 +779,3 @@ def robot_compare_models(args):
             "timestamp":time.time(),"note":"Synthetic exact tool-argument benchmark, not actual robot reliability or general reasoning."}
     ops.write(ops.ROOT/"benchmarks"/(record["benchmark_id"]+".json"),record)
     return record
-

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(pl_rtabmap_worker LANGUAGES CXX)
+find_package(RTABMap REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core)
+add_executable(pl_rtabmap_worker worker.cpp)
+target_compile_features(pl_rtabmap_worker PRIVATE cxx_std_17)
+target_include_directories(pl_rtabmap_worker PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(pl_rtabmap_worker PRIVATE rtabmap::core ${OpenCV_LIBS})

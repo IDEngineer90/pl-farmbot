@@ -1,0 +1,20 @@
+{
+  "verified": false,
+  "allow_live_dispatch": false,
+  "reviewed_by": "",
+  "expires_utc": "",
+  "map_id": "",
+  "source": "",
+  "geofence_m": {"min": [null, null], "max": [null, null]},
+  "max_speed_mps": 0.2,
+  "max_duration_s": 60,
+  "max_distance_m": 10,
+  "min_soc_percent": 20,
+  "max_pose_age_s": 0.35,
+  "precision": null,
+  "drive_speed_mps": null,
+  "turn_rate_radps": null,
+  "stopping_margin_m": null,
+  "park_joints": [],
+  "park_ext_axes": []
+}

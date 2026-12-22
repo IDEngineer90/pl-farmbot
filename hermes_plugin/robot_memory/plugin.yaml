@@ -1,0 +1,21 @@
+name: robot_memory
+version: 1.0.0
+description: Shared MSI advisory memory for a Hermes host without robot hardware.
+provides_tools:
+  - memory_store_observation
+  - memory_search
+  - memory_search_image
+  - memory_find_object
+  - memory_get_history
+  - memory_store_experience
+  - memory_search_failures
+  - memory_find_solution
+  - memory_sync
+  - memory_status
+  - memory_store_mapped_observation
+  - memory_nearby
+  - memory_import_discovery
+requires_env:
+  - ROBOT_MEMORY_PROJECT
+  - ROBOT_MEMORY_URL
+  - ROBOT_MEMORY_TOKEN

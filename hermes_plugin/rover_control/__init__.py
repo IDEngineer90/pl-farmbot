@@ -4,16 +4,30 @@
 
 from .schemas import TOOL_SCHEMAS
 from . import tools as tool_impl
-from . import advanced_tools, semantic_tools
+from . import semantic_tools
+from robot_memory_tools import TOOLS as MEMORY_TOOLS, handler as memory_handler
+
+from . import advanced_tools, autonomy_tools, mapping_tools
+
+TOOL_SCHEMAS.update(MEMORY_TOOLS)
 
 
 def register(ctx):
     for name, schema in TOOL_SCHEMAS.items():
-        handler = getattr(tool_impl, name, None) or getattr(advanced_tools, name, None) or getattr(semantic_tools, name)
+        handler = (
+            memory_handler(name, semantic_tools.memory_context)
+            if name in MEMORY_TOOLS
+            else (
+                getattr(semantic_tools, name, None)
+                or getattr(tool_impl, name, None)
+                or getattr(advanced_tools, name, None)
+                or getattr(autonomy_tools, name, None)
+                or getattr(mapping_tools, name)
+            )
+        )
         ctx.register_tool(
             name=name,
             toolset="rover_control",
             schema=schema,
             handler=handler,
         )
-
