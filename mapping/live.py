@@ -1,7 +1,7 @@
 """Supervise native RTAB-Map and publish Phase 4 snapshots. No motor interface."""
 
 import argparse
-import fcntl
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import secrets
 import signal
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -17,7 +16,8 @@ import time
 import numpy as np
 from localization_producer import publish, runtime, read_config, rtab_snapshot
 from robot_navigation import number
-from . import clearance, rgbd
+from . import clearance, rgbd, sessions
+from .sessions import copy_db
 from .frame_feed import runtime_dir
 
 
@@ -179,28 +179,7 @@ def validate(cfg):
     return [str(x) for x in np.column_stack((r, t)).ravel()]
 
 
-def copy_db(source, target):
-    if not source.is_file() or target.exists():
-        raise ValueError("require existing source and new destination")
-    from contextlib import closing
-
-    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
-        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if (
-            not {"Node", "Data", "Admin"} <= tables
-            or not src.execute("SELECT 1 FROM Node LIMIT 1").fetchone()
-        ):
-            raise ValueError("expected populated RTAB-Map database")
-        target.touch(mode=0o600, exist_ok=False)
-        try:
-            with closing(sqlite3.connect(target)) as dst:
-                src.backup(dst)
-        except Exception:
-            target.unlink(missing_ok=True)
-            raise
-
-
-def monitor(proc, directory, root, cfg, token, mode):
+def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
     tracker = Tracker(cfg, token, mode)
     last_scan = last_track = None
     scan_version = None
@@ -209,9 +188,9 @@ def monitor(proc, directory, root, cfg, token, mode):
     session = None
     while proc.poll() is None:
         if not active.exists() or active.read_text().strip() != token:
-            return
-        if (directory / ("stop." + token)).exists():
-            return
+            return False
+        if stopping() or (directory / ("stop." + token)).exists():
+            return bool(tracker.last and 0 <= time.time() - tracker.last[2] <= 0.5)
         time.sleep(0.02)
         now = time.time()
         scan = directory / "rgbd.bin"
@@ -257,67 +236,115 @@ def monitor(proc, directory, root, cfg, token, mode):
     raise RuntimeError(f"worker exited with status {proc.returncode}")
 
 
-def run(worker, db, mode):
+def run(worker, db, mode, stopping=lambda: False, token=None):
     cfg = read_config()
     matrix = validate(cfg)
     if db.stem != cfg["map_id"] or db.is_symlink():
         raise ValueError("database basename must match the configured map_id")
+    if mode == "extend" and cfg.get("verified") is not False:
+        raise ValueError("set localization verified=false before extending a map")
     root = runtime()
     directory = runtime_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root.mkdir(parents=True, exist_ok=True)
     marker = directory / "capture.enabled"
-    token = secrets.token_hex(16)
-    with (root / "native.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if mode == "localize":
-            clone = Path(tmp) / "localization.db"
-            copy_db(db, clone)
-            db = clone
-        elif mode != "new" or db.exists():
-            raise ValueError("new map needs an unused database path")
-        with marker.open("x") as f:
-            f.write(token)
-        proc = None
+    if token is None:
+        token = secrets.token_hex(16)
+    if not re.fullmatch("[0-9a-f]{32}", token):
+        raise ValueError("invalid native session ID")
+    receipt = {}
+    with sessions.exclusive(root):
+        if marker.exists():
+            raise ValueError("capture already active")
+        invalidate(root, "preparing database", token)
         reason = "stopped by operator"
         try:
-            invalidate(root, "waiting for tracking", token)
-            proc = subprocess.Popen(
-                [worker, directory, db, mode, token, cfg["camera_serial"], *matrix]
-            )
-            monitor(proc, directory, root, cfg, token, mode)
-        except Exception as exc:
-            reason = str(exc)
+            with ExitStack() as stack:
+                if mode == "localize":
+                    clone = (
+                        Path(stack.enter_context(tempfile.TemporaryDirectory())) / "localization.db"
+                    )
+                    copy_db(db, clone)
+                    db = clone
+                elif mode == "extend":
+                    db, receipt = stack.enter_context(sessions.extension(db))
+                elif mode == "new":
+                    sessions.closed(db, fresh=True)
+                else:
+                    raise ValueError("unknown mapping mode")
+                if stopping() or read_config() != cfg:
+                    raise ValueError("cancelled or changed configuration")
+                with marker.open("x") as f:
+                    f.write(token)
+                proc = None
+                try:
+                    invalidate(root, "waiting for tracking", token)
+                    proc = subprocess.Popen(
+                        [worker, directory, db, mode, token, cfg["camera_serial"], *matrix],
+                        start_new_session=True,
+                    )
+                    clean = monitor(proc, directory, root, cfg, token, mode, stopping)
+                finally:
+                    try:
+                        if marker.exists() and marker.read_text().strip() == token:
+                            marker.unlink()
+                        (directory / ("stop." + token)).unlink(missing_ok=True)
+                        invalidate(root, "closing database", token)
+                    finally:
+                        if proc is not None:
+                            if proc.poll() is None:
+                                proc.terminate()
+                            code = proc.wait()
+                if code:
+                    raise RuntimeError(f"worker failed on close ({code})")
+                if mode == "extend" and (not clean or read_config() != cfg):
+                    raise ValueError("extension discarded without fresh tracking and clean stop")
+        except BaseException as exc:
+            reason = str(exc) or "interrupted"
             raise
         finally:
-            if marker.exists() and marker.read_text().strip() == token:
-                marker.unlink()
-            try:
-                invalidate(root, reason, token)
-                (directory / ("stop." + token)).unlink(missing_ok=True)
-            finally:
-                if proc is not None:
-                    if proc.poll() is None:
-                        proc.terminate()
-                    proc.wait()
+            invalidate(root, reason, token)
+            publish(
+                root / "mapping_status.json",
+                dict(
+                    receipt,
+                    mode=mode,
+                    name=cfg["map_id"],
+                    verified=False,
+                    tracking=False,
+                    native_session=token,
+                    reason=reason,
+                    closed=True,
+                    timestamp=time.time(),
+                    execution_allowed=False,
+                ),
+            )
+    return receipt
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["new", "localize"])
+    p.add_argument("mode", choices=["new", "localize", "extend"])
     p.add_argument("database", type=Path)
     p.add_argument("--worker", type=Path, default=Path("build/mapping/pl_rgbd_worker"))
     p.add_argument("--park-confirmed", action="store_true", required=True)
+    p.add_argument("--native-session")
     args = p.parse_args()
 
-    def stop(*_):
-        raise KeyboardInterrupt()
+    stopped = False
 
+    def stop(signum, _frame):
+        nonlocal stopped
+        if signum == signal.SIGTERM:
+            raise SystemExit("terminated")
+        stopped = True
+
+    signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    try:
-        run(args.worker.resolve(), args.database, args.mode)
-    except KeyboardInterrupt:
-        pass
+    result = run(
+        args.worker.resolve(), args.database, args.mode, lambda: stopped, args.native_session
+    )
+    if result:
+        print(json.dumps(result))
 
 
 if __name__ == "__main__":

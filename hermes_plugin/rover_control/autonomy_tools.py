@@ -751,6 +751,8 @@ def robot_mapping_status(args):
     now = time.time()
     stamp = info.get("timestamp")
     info["execution_allowed"] = False
+    if info.get("closed") is True:
+        return dict(info, tracking=False, verified=False, localization_valid=False)
     if not nav.number(stamp) or not 0 <= now - stamp <= 0.5:
         return dict(
             tracking=False,
@@ -803,6 +805,8 @@ def _mapping_process(args, mode):
     name = ops.name(args["name"])
     cfg = read_project("localization_config")
     live.validate(cfg)
+    if mode == "extend":
+        require(cfg.get("verified") is False, "set localization verified=false for extension")
     require(
         name == cfg["map_id"] and args.get("park_confirmed") is True,
         "confirm parked camera and use the configured map ID",
@@ -818,20 +822,26 @@ def _mapping_process(args, mode):
     require(not (live.runtime_dir() / "capture.enabled").exists(), "capture already enabled")
     folder = ops.ROOT.resolve() / "rtabmap"
     folder.mkdir(exist_ok=True, mode=0o700)
-    db = folder / (name + ".db")
-    require(
-        not db.is_symlink()
-        and ((mode == "new" and not db.exists()) or (mode == "localize" and db.is_file())),
-        "database missing or would overwrite",
-    )
+    db = live.sessions.database(folder, name)
+    live.sessions.closed(db, fresh=mode == "new")
     project = adv.PROJECT.resolve()
     require((project / "build/mapping/pl_rgbd_worker").is_file(), "build pl_rgbd_worker first")
     env = dict(
         os.environ, ROVER_PROJECT_DIR=str(project), ROVER_RUNTIME_DIR=str(ops.ROOT.resolve())
     )
+    session_id = secrets.token_hex(16)
     with (folder / "native.log").open("ab") as log:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "mapping.live", mode, str(db), "--park-confirmed"],
+            [
+                sys.executable,
+                "-m",
+                "mapping.live",
+                mode,
+                str(db),
+                "--park-confirmed",
+                "--native-session",
+                session_id,
+            ],
             cwd=project,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -842,6 +852,7 @@ def _mapping_process(args, mode):
     threading.Thread(target=proc.wait, daemon=True).start()
     return dict(
         requested=mode,
+        native_session=session_id,
         name=name,
         tracking_confirmed=False,
         execution_allowed=False,
@@ -866,6 +877,12 @@ robot_relocalize = robot_mapping_load
 
 @core._control_action
 @handler
+def robot_mapping_extend(args):
+    return _mapping_process(args, "extend")
+
+
+@core._control_action
+@handler
 def robot_mapping_stop(args):
     from mapping.frame_feed import runtime_dir
 
@@ -883,14 +900,58 @@ def robot_mapping_stop(args):
 @core._control_action
 @handler
 def robot_mapping_save(args):
-    import fcntl
-    from mapping.live import copy_db
+    from mapping import sessions
 
-    folder = ops.ROOT / "rtabmap"
-    src = folder / (ops.name(args["name"]) + ".db")
-    dst = folder / (ops.name(args["archive"]) + ".db")
-    require(not src.is_symlink() and not dst.is_symlink(), "refusing database symlink")
-    with (ops.ROOT / "native.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        copy_db(src, dst)
+    with sessions.exclusive(ops.ROOT):
+        sessions.copy_db(_map_file(args["name"]), _map_file(args["archive"]))
     return dict(archive=args["archive"], saved=True)
+
+
+robot_mapping_backup = robot_mapping_save
+
+
+def _map_file(name):
+    from mapping import sessions
+
+    return sessions.database(ops.ROOT / "rtabmap", name)
+
+
+@core._control_action
+@handler
+def robot_mapping_restore(args):
+    from mapping import sessions
+
+    with sessions.exclusive(ops.ROOT):
+        sessions.copy_db(_map_file(args["archive"]), _map_file(args["name"]))
+    return dict(name=args["name"], restored=True, verified=False)
+
+
+@core._control_action
+@handler
+def robot_mapping_merge(args):
+    from mapping import sessions
+
+    with sessions.exclusive(ops.ROOT):
+        return sessions.merge(
+            _map_file(args["name"]), _map_file(args["incoming"]), _map_file(args["output"])
+        )
+
+
+@handler
+def robot_mapping_sessions(args):
+    from mapping import sessions
+
+    with sessions.exclusive(ops.ROOT):
+        return sessions.overview(_map_file(args["name"]))
+
+
+@handler
+def robot_mapping_changes(args):
+    from mapping import sessions
+
+    with sessions.exclusive(ops.ROOT):
+        return sessions.changes(
+            _map_file(args["name"]),
+            adv.PROJECT / "build/mapping/pl_rgbd_worker",
+            args.get("session_id"),
+        )

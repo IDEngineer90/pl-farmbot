@@ -10,6 +10,12 @@ provides_tools:
   - robot_mapping_start
   - robot_mapping_stop
   - robot_mapping_save
+  - robot_mapping_extend
+  - robot_mapping_merge
+  - robot_mapping_backup
+  - robot_mapping_restore
+  - robot_mapping_sessions
+  - robot_mapping_changes
   - robot_mapping_load
   - robot_relocalize
   - robot_start_exploration

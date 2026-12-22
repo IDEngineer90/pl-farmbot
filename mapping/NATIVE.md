@@ -101,3 +101,36 @@ Survey files live under .robot_runtime/explorations. Coverage counts known cells
 ## Before any physical trial
 
 Record CPU load, frame intervals, stale-frame trips, stationary drift, translation and yaw errors, loop corrections, restart accuracy and stop latency. Test IR-off-emitter depth against the previous obstacle feed, low and overhead objects, blind turns, floor gaps, missing IR, worker failure, camera changes and lost localization with drives isolated. Verify correct parked geometry, lease, watchdog, geofence and emergency stop independently. Keep live movement disabled until all hardware checks and the separate [Phase 4 commissioning procedure](../README_PHASE4.md#commissioning-and-authorization) pass.
+
+## Continue a saved map on another day
+
+All six tools run on the Pi. They use the same runtime rtabmap folder as robot_mapping_start. Give Hermes a filename without .db. Close the desktop GUI and other writers first. The native lock coordinates the bridge and Hermes only. Keep backups on separate storage as well. A backup on the same SD card cannot protect against card failure.
+
+| Hermes tool | Example arguments | Result |
+|---|---|---|
+| robot_mapping_sessions | `{"name":"warehouse"}` | Read the closed database's session IDs, node counts, sensor timestamps and inter-session links. |
+| robot_mapping_backup | `{"name":"warehouse","archive":"warehouse_day1"}` | Make a checked SQLite copy. This is an alias for robot_mapping_save. |
+| robot_mapping_extend | `{"name":"warehouse","park_confirmed":true}` | Start a new live session against a private copy. Automatically keep a separate backup. |
+| robot_mapping_changes | `{"name":"warehouse"}` | Compare the latest session with all prior sessions. Optional integer session_id selects an earlier comparison. |
+| robot_mapping_merge | `{"name":"warehouse","incoming":"section_b","output":"warehouse_ab"}` | Reprocess a separate, overlapping scan into a new database. Both sources stay intact. |
+| robot_mapping_restore | `{"archive":"warehouse_day1","name":"warehouse_recovered"}` | Recover a backup under an unused name. Choose the recovered map ID explicitly before loading it. |
+
+Supply control_token for mutating tools when a control lease is held. Backup, restore and session listing use Python and SQLite. Extension and occupancy comparisons require the rebuilt pl_rgbd_worker. Merge requires rtabmap-reprocess with append mode (-a) on the Pi's PATH. Check with `command -v rtabmap-reprocess`. Merge and comparison are synchronous offline jobs that can take minutes. Allow space for the original, backup, working copies, new data and SQLite journals. Archives remain until the operator removes them.
+
+### First extension test
+
+1. Use a disposable copy of an existing survey. Keep drives isolated, PL in MANUAL at stop with native RGB-D enabled, ROVER_PHASE4_LIVE unset and localization_config.json verified set to false. Set map_id to the copy's basename. Use the original calibrated camera pose and a distinctive view from the previous session. Confirm the arm and carriage remain parked.
+2. Call robot_mapping_sessions and record the initial IDs. Call robot_mapping_extend. Save its native_session token. The launch response alone does not confirm tracking. Wait for robot_mapping_status with the same token and tracking true. The worker waits for a global visual match to an original node. If the first match times out, inspect native.log and try a more distinctive viewpoint. No tool here commands motion.
+3. After collecting observations, call robot_mapping_stop with that native_session. Wait for robot_mapping_status with the matching token, closed true and committed true. Retain the archive name. Verify one more session appears in robot_mapping_sessions. For a direct terminal test use the command below and press Ctrl+C once for a clean stop. Allow the worker to finish closing the database.
+
+```bash
+.venv/bin/python -m mapping.live extend "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed
+```
+
+4. Run robot_mapping_changes and inspect the result in the desktop viewer with capture stopped. Check known landmarks, scale and origin, especially in similar aisles. Verify relocalization and review saved goals and object coordinates again after graph optimization. Keep verification off until commissioning is repeated.
+
+The bridge discards the candidate if tracking fails, the camera changes, the worker exits unsuccessfully or a clean stop with recent tracking is missing. Before atomic replacement it checks SQLite integrity, original node identities, raw poses and timestamps, the number of added sessions, session connectivity and a global loop closure back to the original. It also checks that the source file has not changed. The same graph checks apply to a merge. Graph links alone cannot rule out false matches. If the process is killed before a final report, inspect the database and archive before retrying. Never manually remove SQLite journals to bypass the closed-file check.
+
+### Reading a change report
+
+The worker builds two occupancy grids from one optimized pose graph on a private database copy. The report gives counts, square metres and up to ten sample cell centers in map metres for newly observed area, free space that became occupied and obstacles that became free. Unobserved cells cannot establish removal. The report compares observations at grid resolution. Viewpoint, sensor noise and alignment errors can all produce apparent changes. This report cannot identify objects or authorize movement.

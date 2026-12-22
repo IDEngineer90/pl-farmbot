@@ -920,6 +920,7 @@ _operator_schema("robot_mapping_status","Read native RTAB-Map position, distance
 
 for _name, _operation in (
     ("robot_mapping_start", "Start a new native map in a new database"),
+    ("robot_mapping_extend", "Back up and extend a closed map with verified=false. Requires a global visual match and clean stop to commit"),
     ("robot_mapping_load", "Start localization on a working copy of a closed map"),
     ("robot_relocalize", "Acquire a fresh localization from a closed map after stopping the prior session"),
 ):
@@ -930,3 +931,14 @@ _operator_schema("robot_mapping_stop","Request clean shutdown of the named nativ
                  {"native_session":_F4_ID,"control_token":_TOKEN},("native_session",))
 _operator_schema("robot_mapping_save","Copy a closed native database to a fresh archive name. Never overwrites.",
                  {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("name","archive"))
+
+_operator_schema("robot_mapping_backup","Back up closed map name to an unused archive name.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("name","archive"))
+_operator_schema("robot_mapping_restore","Restore archive to a fresh name. Existing maps are preserved.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("archive","name"))
+_operator_schema("robot_mapping_merge","Append the overlapping incoming map to a copy of name. Output must be a new name. Offline and potentially slow.",
+                 {"name":_NAME,"incoming":_NAME,"output":_NAME,"control_token":_TOKEN},("name","incoming","output"))
+_operator_schema("robot_mapping_sessions","List persisted session IDs, node counts, timestamps and connections in a closed map.",
+                 {"name":_NAME},("name",))
+_operator_schema("robot_mapping_changes","Compare a session (default latest) with earlier sessions in the same closed map. Estimates only.",
+                 {"name":_NAME,"session_id":{"type":"integer","minimum":0}},("name",))

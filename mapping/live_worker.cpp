@@ -15,7 +15,9 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <set>
 #include <thread>
 
 namespace fs=std::filesystem;
@@ -44,8 +46,7 @@ class Grid {
     float x=0,y=0;
 public:
     explicit Grid(const ParametersMap &params):maker(params),assembled(&cache,params){}
-    void refresh(Rtabmap &map) {
-        const auto &poses=map.getLocalOptimizedPoses();
+    void refresh(Rtabmap &map,const std::map<int,Transform> &poses) {
         if (!map.getMemory() || poses.empty()) throw std::runtime_error("empty map graph");
         for (const auto &item:poses) {
             const int id=item.first;
@@ -78,6 +79,17 @@ public:
             throw std::runtime_error("missing signed occupancy grid");
     }
 
+    void save(const fs::path &path) const {
+        if (image.total()>16000000) throw std::runtime_error("comparison grid too large");
+        std::ofstream out(path,std::ios::binary);
+        out << std::setprecision(17) << "PLGRID1 " << image.cols << ' ' << image.rows << ' '
+            << assembled.getCellSize() << ' ' << x << ' ' << y << '\n';
+        for (int row=0;row<image.rows;++row)
+            out.write(reinterpret_cast<const char*>(image.ptr(row)),image.cols);
+        out.close();
+        if (!out) throw std::runtime_error("cannot write comparison grid");
+    }
+
     void publish(const fs::path &dir,const Pair &f,const Transform &base,
                  const Transform &odom,double gridStamp, double fixStamp) const {
         const double res=assembled.getCellSize();
@@ -99,12 +111,57 @@ public:
     }
 };
 
+// Reconstruct both surveys in the same optimized graph, with no live feed.
+// The supervisor runs this in a private directory on a disposable database.
+static void changes(const std::string &db,int selected) {
+    ParametersMap params;
+    params["Mem/IncrementalMemory"]="false";
+    params["Mem/InitWMWithAllNodes"]="true";
+    params["Optimizer/Strategy"]="0";
+    params["Grid/3D"]="false";
+    params["Grid/Sensor"]="1";
+    params["Grid/CellSize"]="0.05";
+    params["Grid/RangeMax"]="4";
+    Rtabmap map;
+    map.init(params,db);
+    std::map<int,Transform> poses,previous,current;
+    std::multimap<int,Link> edges;
+    map.getGraph(poses,edges,true,true);
+    if (!map.getMemory()) throw std::runtime_error("no database memory");
+    bool found=false;
+    for (const auto &item:poses) {
+        if (item.first<=0) continue;
+        const int session=map.getMemory()->getMapId(item.first,true);
+        if (session<0) throw std::runtime_error("unknown node session");
+        if (session==selected) {
+            found=true;
+            current.insert(item);
+        } else if (!found) {
+            previous.insert(item);
+        }
+    }
+    if (previous.empty() || current.empty())
+        throw std::runtime_error("missing linked sessions in optimized graph");
+    for (bool latest:{false,true}) {
+        Grid grid(params);
+        grid.refresh(map,latest?current:previous);
+        grid.save(latest?"current.grid":"previous.grid");
+    }
+    map.close(false);
+}
+
 int main(int argc,char **argv) {
     try {
+        if (argc==4 && std::string(argv[1])=="--changes") {
+            cv::setNumThreads(1);
+            changes(argv[2],std::stoi(argv[3]));
+            return 0;
+        }
         if (argc!=18) throw std::runtime_error("expected directory, database, mode, token, serial and 3x4 extrinsics");
         const fs::path dir=argv[1], db=argv[2];
         const bool loc=std::string(argv[3])=="localize";
-        if ((!loc && std::string(argv[3])!="new") || loc!=fs::exists(db))
+        const bool extend=std::string(argv[3])=="extend";
+        if ((!loc && !extend && std::string(argv[3])!="new") || (loc||extend)!=fs::exists(db))
             throw std::runtime_error("invalid database or mode");
         const std::string token=argv[4], serial=argv[5];
         float t[12];
@@ -115,7 +172,12 @@ int main(int argc,char **argv) {
         cv::setNumThreads(1);
         ParametersMap params;
         params["Mem/IncrementalMemory"]=loc?"false":"true";
-        params["Mem/InitWMWithAllNodes"]=loc?"true":"false";
+        params["Mem/InitWMWithAllNodes"]=(loc||extend)?"true":"false";
+        params["Rtabmap/StartNewMapOnLoopClosure"]=extend?"true":"false";
+        if (extend) {
+            params["Mem/ReduceGraph"]="false";
+            params["Mem/RehearsalSimilarity"]="1.0";
+        }
         params["RGBD/CreateOccupancyGrid"]="true";
         params["Grid/Sensor"]="1";
         params["Grid/3D"]="false";
@@ -129,6 +191,12 @@ int main(int argc,char **argv) {
         std::unique_ptr<Odometry> odom(Odometry::create(params));
         Rtabmap map;
         map.init(params,db.string());
+        std::set<int> original;
+        if (extend) {
+            if (!map.getMemory()) throw std::runtime_error("missing map memory");
+            original=map.getMemory()->getAllSignatureIds();
+            if (original.empty()) throw std::runtime_error("empty reference map");
+        }
         Grid grid(params);
         Pair f;
         std::uint64_t last=0;
@@ -161,10 +229,14 @@ int main(int argc,char **argv) {
                 attempt=f.stamp;
                 if (map.process(data,raw)) {
                     auto &stats=map.getStatistics();
+                    // Do not publish a pose until a global match to a pre-existing
+                    // node anchors this new session in the original map.
+                    if (extend && !fixStamp && !original.count(stats.loopClosureId()))
+                        continue;
                     if (!loc || stats.loopClosureId()>0 || stats.proximityDetectionId()>0)
                         fixStamp=f.stamp;
                     if (fixStamp>0) {
-                        grid.refresh(map);
+                        grid.refresh(map,map.getLocalOptimizedPoses());
                         gridStamp=f.stamp;
                     }
                 }
