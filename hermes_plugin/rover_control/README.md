@@ -453,3 +453,7 @@ outbox synchronization and usage. Configure `ROBOT_MEMORY_URL` and
 synchronizer. The original symbolic memory remains available without the
 MSI service. The Pi loads no embedding model. No camera or actuator is opened
 by memory tooling.
+
+## Wrist camera surveys
+
+See [AR4 stationary scanning](../../ARM_SCANNING.md) for taught views, preview, operator review, interruption recovery and selective MSI memory export. Physical scanning is disabled by default.

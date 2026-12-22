@@ -6,6 +6,19 @@ description: >
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - arm_scan_teach_position
+  - arm_scan_create_pattern
+  - arm_scan_preview
+  - robot_scan_surroundings
+  - arm_return_to_navigation_pose
+  - arm_scan_execute
+  - arm_scan_stop
+  - arm_scan_status
+  - arm_scan_release
+  - robot_scan_coverage
+  - robot_scan_changes
+  - robot_scan_for_object
+  - robot_scan_to_memory
   - robot_localize
   - robot_get_world_state
   - platform_goto_pose
