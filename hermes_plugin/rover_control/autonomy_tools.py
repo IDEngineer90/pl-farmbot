@@ -11,6 +11,7 @@ from .advanced_tools import handler, unpack
 from .arm_state import ARM_STATE
 from arm_ik import ArmModel
 import exploration
+import navigation_mission as mission
 from mapping import clearance, frontiers
 from . import survey_schemas
 import robot_navigation as nav
@@ -20,7 +21,7 @@ from goto_controller import GotoController, ARRIVED
 import task_tree as bt
 from slip_stall import SlipStallDetector, TRIP
 
-NAV = {"goto_pose", "navigate_to_location"}
+NAV = {"goto_pose", "navigate_to_location", "autonomous_navigation"}
 READ = {"inspect_robot", "locate_object"}
 
 
@@ -99,7 +100,7 @@ def arm_move_cartesian_line(args):
 
 def status(skill):
     return {
-        "registered": skill in adv.SKILLS or skill == "goto_pose",
+        "registered": skill in adv.SKILLS or skill in NAV,
         "physical": skill not in READ,
         "commissioned": skill in NAV | READ,
     }
@@ -131,7 +132,9 @@ def validate(tree):
     bounded(tree)
     for leaf in leaves(tree):
         skill, p = leaf["skill"], leaf.get("parameters", {})
-        if skill == "goto_pose":
+        if skill == "autonomous_navigation":
+            require(leaf is tree and p == {}, "navigation mission must be a standalone task")
+        elif skill == "goto_pose":
             require(set(p) <= {"goal", "tolerance_m", "max_speed_mps"}, "unexpected goto parameter")
             check_goal(p)
         else:
@@ -169,6 +172,7 @@ def bridge(cmd, **kw):
 def propose(goal, tree, exploration_id=None):
     require(isinstance(goal, str) and 1 <= len(goal) <= 500, "task goal required")
     count = validate(tree)
+    require(tree.get("skill") != "autonomous_navigation", "use robot_plan_continuous_exploration")
     gaps, previews, places = [], [], {}
     native_session = None
     epoch = None
@@ -236,6 +240,10 @@ def task_plan(pid):
     plan = ops.load_plan(pid)
     require(plan["kind"] == "phase4_task", "wrong plan kind")
     validate(plan["tree"])
+    require(
+        (plan["tree"].get("skill") == "autonomous_navigation") == bool(plan.get("mission")),
+        "missing or inconsistent navigation mission",
+    )
     return plan
 
 
@@ -292,6 +300,14 @@ def guard(plan, token):
         and st.get("obstacle_tripped") is False,
         "platform stopped, disabled or mode changed",
     )
+    if plan.get("mission"):
+        require(
+            env.get("allow_continuous_navigation") is True
+            and cfg["source"] == "rtabmap"
+            and plan.get("native_session")
+            and not (ops.ROOT / "arm_scan_hold.json").exists(),
+            "continuous native navigation disabled or scan hold active",
+        )
     battery(env)
     return env
 
@@ -306,6 +322,27 @@ def approval(plan, token):
     )
     data, pose, cfg = adv.navigation_context()
     safe = checked_grid(env, data, pose, cfg, time.time())
+    if plan.get("mission"):
+        require(grant.get("continuous_navigation") is True, "dedicated survey grant required")
+        mission.tracking(data, pose, time.time())
+        policy = plan["mission"]
+        require(
+            policy["camera_session"] == pose["camera_session"]
+            and policy["mapping_mode"] == pose["mode"]
+            and math.dist(exploration.xyz(pose), exploration.xyz(policy["origin"])) <= 0.1,
+            "mission start changed",
+        )
+        here = exploration.xyz(pose)
+        first = exploration.xyz(plan["first_view"]["goal"])
+        _, outward = mission.route(data, safe, here, first)
+        require(outward <= policy["range_m"] + 1e-7, "first viewpoint beyond leg limit")
+        mission.budget(
+            ops,
+            adv.PROJECT,
+            policy,
+            0,
+            outward + exploration.distance(data, safe, first, exploration.xyz(policy["origin"])),
+        )
     require(pose.get("native_session") == plan.get("native_session"), "mapping session changed")
     require(bridge("get_status").get("last_cmd") == "S", "issue platform_stop before preview")
     snapshot = core._checked_snapshot()
@@ -326,7 +363,9 @@ def approval(plan, token):
     )
     for l in targets:
         p = l["parameters"]
-        if l["skill"] == "navigate_to_location":
+        if l["skill"] == "autonomous_navigation":
+            xy = exploration.xyz(plan["first_view"]["goal"])
+        elif l["skill"] == "navigate_to_location":
             xy = plan["places"][p["name"]]
         else:
             goal, speed, _ = check_goal(p)
@@ -337,6 +376,145 @@ def approval(plan, token):
             xy = [goal["x_m"], goal["y_m"]]
         require(nav.free(safe, nav.cell(data, xy)), "target outside allowed region")
     return env
+
+
+@handler
+def robot_navigation_readiness(args):
+    require(not args, "no arguments expected")
+    issues = []
+    env = read_project("autonomy_envelope")
+    report = dict(execution_allowed=False, blockers=issues, lease=ops.public_lease(), sweep={})
+    if not report["lease"]["active"]:
+        issues.append("no active control lease")
+    if env.get("allow_continuous_navigation") is not True:
+        issues.append("continuous navigation disabled")
+    if (ops.ROOT / "arm_scan_hold.json").exists():
+        issues.append("arm scan hold active")
+    try:
+        st = bridge("get_status")
+        report["platform"] = {
+            k: st.get(k)
+            for k in (
+                "mode",
+                "last_cmd",
+                "native_rgbd",
+                "phase4_live",
+                "maintenance_mode",
+                "obstacle_tripped",
+            )
+        }
+        if (
+            st.get("mode") != "MANUAL"
+            or st.get("last_cmd") != "S"
+            or st.get("maintenance_mode") is not False
+            or st.get("obstacle_tripped") is not False
+        ):
+            issues.append("platform not in stopped, unobstructed MANUAL state")
+        if st.get("phase4_live") is not True or st.get("native_rgbd") is not True:
+            issues.append("native RGB-D or live Phase 4 disabled on PL")
+    except Exception as exc:
+        issues.append("platform unavailable: " + str(exc))
+    try:
+        check_config(env, time.time())
+        loc = read_project("localization_config")
+        require(
+            loc.get("verified") is True
+            and loc.get("adapter") == "native"
+            and loc.get("source") == env["source"] == "rtabmap"
+            and loc.get("map_id") == env["map_id"],
+            "verified native localization required",
+        )
+        clearance.guard_config(loc, env, read_project("navigation_config"))
+    except Exception as exc:
+        issues.append("configuration: " + str(exc))
+    # Expose raw per-direction observations for commissioning even while
+    # the map is unverified. These are never used to grant motor authority.
+    report["mapping"] = unpack(robot_mapping_status({}))
+    try:
+        data, pose, cfg = adv.navigation_context()
+        mission.tracking(data, pose, time.time())
+        report["position"] = dict(
+            mission.start_pose(pose),
+            map_id=data["map_id"],
+            position_error_m=pose["position_error_m"],
+        )
+        sweep = ops.read(ops.ROOT / "depth_sweep.json", {})
+        for code in "FLR":
+            try:
+                clearance.require_sweep(sweep, pose, code, time.time())
+                report["sweep"][code] = "clear"
+            except ValueError:
+                report["sweep"][code] = "blocked, unseen or stale"
+        if "clear" not in report["sweep"].values():
+            issues.append("no direction has fresh verified sweep coverage")
+        if report["sweep"]["L"] != "clear" or report["sweep"]["R"] != "clear":
+            report["turn_warning"] = "Unobserved or blocked turns will stop this mission."
+        checked_grid(env, data, pose, cfg, time.time())
+    except Exception as exc:
+        issues.append("map or pose: " + str(exc))
+    energy = exploration.estimate(ops, adv.PROJECT, 0, env.get("min_soc_percent", 20))
+    if not energy.get("above_reserve"):
+        issues.append(energy.get("reason", "battery below reserve"))
+    report["energy"] = energy
+    report["arm_state"] = ARM_STATE.get()
+    if report["arm_state"] != "READY":
+        issues.append("arm not ready")
+    report["note"] = (
+        "Diagnostic only. Physical park, actual route, clearance per direction and grant rechecked on dispatch."
+    )
+    return report
+
+
+@handler
+def robot_plan_continuous_exploration(args):
+    from .schemas import TOOL_SCHEMAS
+
+    survey_schemas.validate(args, TOOL_SCHEMAS["robot_plan_continuous_exploration"]["parameters"])
+    env = read_project("autonomy_envelope")
+    data, pose, cfg = adv.navigation_context()
+    mission.tracking(data, pose, time.time())
+    safe = checked_grid(env, data, pose, cfg, time.time())
+    policy = mission.policy(args, pose, env, ops.digest(read_project("exploration_energy")))
+    first = mission.select(policy, data, pose, cfg, safe, [exploration.xyz(pose)], 0.0, env)
+    require(first is not None, "no reachable unvisited viewpoint within range and return budget")
+    energy = mission.budget(ops, adv.PROJECT, policy, 0, first["path_m"] + first["return_m"])
+    st = bridge("get_status")
+    require(
+        st.get("last_cmd") == "S" and st.get("native_rgbd") is True, "stopped native PL required"
+    )
+    tree = dict(node="skill", skill="autonomous_navigation", parameters={})
+    sig = signature()
+    require(
+        ops.digest(cfg) == sig["navigation"] and ops.digest(env) == sig["envelope"],
+        "configuration changed during preview",
+    )
+    nav.checked_pose(pose, data, cfg)
+    plan = ops.make_plan(
+        dict(
+            kind="phase4_task",
+            goal="Bounded autonomous indoor navigation",
+            tree=tree,
+            mission=policy,
+            first_view=first,
+            lease=ops.public_lease(),
+            epoch=st["motion_epoch"],
+            arm_epoch=core._arm_stop_generation,
+            places={},
+            preview_maps=[data["map_id"]],
+            native_session=pose["native_session"],
+            survey=None,
+            **sig
+        )
+    )
+    return dict(
+        task_plan_id=plan["plan_id"],
+        plan_sha256=plan["plan_sha256"],
+        policy=policy,
+        first_view=first,
+        energy=energy,
+        execution_allowed=False,
+        review="One bounded run with dynamic viewpoint selection. Requires dedicated local survey approval.",
+    )
 
 
 @handler
@@ -370,6 +548,7 @@ class Run:
         self.cancel_path = run_file(self.key, "task_cancels")
         self.tree = bt.TaskTreeExecutor(self, plan["tree"], dry_run=dry)
         self.controller = None
+        self.mission = mission.Mission(plan) if plan.get("mission") else None
         self.travel = 0.0
         self.previous = None
         self.arrival = None
@@ -393,6 +572,8 @@ class Run:
             last_result=self.detail,
             navigation=self.controller.status() if self.controller else None
         )
+        if self.mission:
+            data["mission"] = self.mission.status()
         ops.write(self.path, data)
         return data
 
@@ -422,6 +603,9 @@ class Run:
         if self.previous is not None:
             self.travel += math.dist(self.previous, xy)
         self.previous = xy
+        if self.mission:
+            self.cfg = cfg
+            self.mission.observe(self, ops, adv.PROJECT)
         exploration.check_budget(ops, adv.PROJECT, self)
         require(self.travel < self.env["max_distance_m"], "distance budget reached")
         require(self.slip.update(self.mono(), self.velocity, xy) != TRIP, "slip or stall")
@@ -439,8 +623,12 @@ class Run:
         return bridge("check_clearance").get("state") != "clear"
 
     def plan_route(self, start, goal, data):
-        path = nav.astar(self.safe, nav.cell(data, start), nav.cell(data, goal))
-        points = [nav.world(data, c) for c in path] + [goal]
+        if self.mission:
+            path, _ = mission.route(data, self.safe, list(start), list(goal))
+            points = path[1:]
+        else:
+            path = nav.astar(self.safe, nav.cell(data, start), nav.cell(data, goal))
+            points = [nav.world(data, c) for c in path] + [goal]
         require(
             inside_route(
                 self.safe, data, [start] + points, self.env["max_distance_m"] - self.travel
@@ -473,6 +661,12 @@ class Run:
             clearance.require_sweep(
                 ops.read(ops.ROOT / "depth_sweep.json", {}), self.pose, code, time.time()
             )
+        if self.mission and code != "S":
+            self.mission.issued_at = self.unix()
+            require(
+                self.mono() < self.deadline and not self.cancel_path.exists(),
+                "mission expired or cancelled before dispatch",
+            )
         token = secrets.token_hex(16)
         ops.write(
             ops.ROOT / "motion_ticket.json",
@@ -499,6 +693,8 @@ class Run:
         # The Mega supports discrete forward/turn codes. Never infer that a
         # requested continuous velocity is a measured speed.
         code = ("L" if w > 0 else "R") if v == 0 else "F"
+        if self.mission and not self.mission.fresh_command(self.pose):
+            return
         self.velocity = self.env["drive_speed_mps"] if code == "F" else 0.0
         if code == "F":
             self.turn = None
@@ -567,7 +763,13 @@ class Run:
         if not self.controller:
             self.slip = SlipStallDetector(min_expect_m=0.01)
             self.sense()
-            if skill == "navigate_to_location":
+            if self.mission:
+                p = dict(
+                    goal=self.mission.target["goal"],
+                    max_speed_mps=self.env["drive_speed_mps"],
+                    tolerance_m=0.08,
+                )
+            elif skill == "navigate_to_location":
                 x, y = self.plan["places"][p["name"]]
                 p = {
                     "goal": dict(x_m=x, y_m=y, yaw_deg=self.pose["yaw_deg"]),
@@ -609,8 +811,14 @@ class Run:
             <= self.controller.yaw_tol_deg,
             "post-stop pose outside tolerance",
         )
+        if self.mission:
+            require(bridge("get_status").get("last_cmd") == "S", "stop not acknowledged")
+            if not self.mission.arrived(self, ops, adv.PROJECT):
+                return bt.RUNNING
         self.arrival = None
         self.controller = None
+        if self.mission and self.mission.target is not None:
+            return bt.RUNNING
         return bt.SUCCESS
 
     def run(self):

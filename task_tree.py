@@ -30,6 +30,7 @@ _SKILLS = {
     "locate_object",
     "navigate_to_location",
     "goto_pose",
+    "autonomous_navigation",
     "pick_object",
     "plant_seedling",
 }

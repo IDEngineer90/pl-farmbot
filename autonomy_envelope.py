@@ -151,14 +151,29 @@ def review(plan_id, expected):
             "changed configuration or lease",
         )
         print(json.dumps(plan, indent=2))
+        phrase = "AUTHORIZE"
+        if plan.get("mission"):
+            require(
+                env.get("allow_continuous_navigation") is True,
+                "continuous navigation not commissioned",
+            )
+            print(
+                "One bounded mission. The Pi may select subsequent viewpoints inside "
+                "the reviewed geofence without further prompts. Stops on any failed check."
+            )
+            phrase = "AUTHORIZE SURVEY"
         if (
-            input("Authorize this exact tree and bounded replanning once? Type AUTHORIZE: ")
-            != "AUTHORIZE"
+            input(f"Authorize this exact tree and bounded replanning once? Type {phrase}: ")
+            != phrase
         ):
             raise SystemExit("No grant issued")
         ops.write(
             ops.plan_path(plan_id, "task_grants"),
-            {"plan_sha256": expected, "reviewed_at": time.time()},
+            {
+                "plan_sha256": expected,
+                "reviewed_at": time.time(),
+                "continuous_navigation": bool(plan.get("mission")),
+            },
         )
 
 
