@@ -185,11 +185,32 @@ last_heartbeat = 0.0
 maintenance_mode = False
 _serial_lock = threading.RLock()
 
+def _scan_hold():
+    # Both the plugin and bridge must see the same persistent marker.
+    # Missing is the only unlocked state. Unreadable files fail closed.
+    try:
+        value = (localization_producer.runtime() / "arm_scan_hold.json").read_text()
+        scan_id = json.loads(value)["scan_id"]
+        return scan_id if isinstance(scan_id, str) and scan_id else "invalid"
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return "invalid"
+
+
+def _scan_status():
+    with _serial_lock:
+        return {"scan_hold": _scan_hold(), "camera_serial": left_serial,
+                "drive_pending": bool(_motion.owner or
+                    (_active_timed_drive and _active_timed_drive.is_alive()) or
+                    _drive_pulse.deadline > time.monotonic())}
+
+
 def send(cmd: str):
     """Send ONLY if changed (prevents Arduino accel reset)."""
     global last_cmd
     with _serial_lock:
-        if maintenance_mode:
+        if maintenance_mode or (cmd not in ("S", "X") and _scan_hold()):
             return
         if _motion.owner:
             stop("manual_override")
@@ -220,6 +241,9 @@ def stop(reason="unspecified"):
 
 def _write_navigation(code):
     global last_cmd
+    if _scan_hold():
+        stop("arm_scan_hold")
+        return
     if code != last_cmd:
         arduino.write((code + "\n").encode())
         last_cmd = code
@@ -300,7 +324,7 @@ def start_ar4_homing():
     AR4 axes - press this at least once per Teensy power-up/USB
     reconnect before running the seedling program (which no longer
     homes itself - see run_ar4_homing()'s docstring)."""
-    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -311,7 +335,7 @@ def start_dig_sequence():
     """Kick off planting_sequence.run_ar4_dig_sequence() in the
     background so it doesn't block the Tk UI thread while the AR4
     homes/moves."""
-    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -321,7 +345,7 @@ def start_dig_sequence():
 def start_ar4_seedling_program():
     """Kick off planting_sequence.run_ar4_seedling_program() in the
     background so it doesn't block the Tk UI thread."""
-    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -333,7 +357,7 @@ def start_ar4_seedling_program_hardcoded():
     """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
     the background - same 10 moves as 1.ar4, hardcoded instead of loaded
     from the file (see that function's docstring for why)."""
-    if os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -488,7 +512,7 @@ def realsense_thread():
                 fL = pipelines[left_serial].wait_for_frames()
             dL = fL.get_depth_frame()
             arrL = np.asanyarray(dL.get_data()) if dL else None
-            if dL and _sensor_worker:
+            if dL and _sensor_worker and not _scan_hold():
                 # Only synchronized while LEFT's own IR stream is actually
                 # enabled (_mapping_feed_enabled) - get_infrared_frame(1)
                 # on a pipeline without that stream returns an empty/
@@ -880,6 +904,8 @@ mode_label.pack(pady=5)
 
 def toggle_mode():
     global MODE
+    if _scan_hold():
+        return
     MODE = "AUTO" if MODE == "MANUAL" else "MANUAL"
     mode_label.config(text=f"Mode: {MODE}")
     _cancel_active_timed_drive()
@@ -1037,7 +1063,7 @@ def _cancel_active_timed_drive():
             _active_timed_drive.cancel()
 
 def _timed_drive_is_safe():
-    return RUNNING and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
+    return RUNNING and not _scan_hold() and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
 
 # Cross-process signal to battery_monitor.py (a separate OS process - see
 # that file's header for why it isn't imported here) that a mission has
@@ -1162,7 +1188,7 @@ def _evict_old_captures():
         entry = _captures.pop(cid, None)
         if not entry:
             continue
-        for path in (entry.get("color_path"), entry.get("depth_path")):
+        for path in (entry.get("color_path"), entry.get("depth_path"), entry.get("raw_path")):
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
@@ -1201,6 +1227,7 @@ def _handle_control_command(doc):
     if cmd == "get_status":
         return {
             "msg": "status",
+            **_scan_status(),
             "motion_epoch": _motion.epoch,
             "phase4_live": os.getenv("ROVER_PHASE4_LIVE")=="1",
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
@@ -1224,11 +1251,14 @@ def _handle_control_command(doc):
         threshold = doc.get("clearance_m", BASE_SAFE_DISTANCE)
         if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not STOP_DISTANCE <= threshold <= 6:
             return {"msg": "error", "data": "clearance_m outside supported bounds"}
-        return describe_clearance(left, right, depth_scales.get(left_serial),
+        return dict(describe_clearance(left, right, depth_scales.get(left_serial),
                                   depth_scales.get(right_serial), frame_ts=timestamp,
                                   now=time.time(), max_age_s=MAX_FRAME_AGE_S,
                                   expect_right=right_serial is not None, band_half=BAND_BASE,
-                                  clearance_m=threshold)
+                                  clearance_m=threshold), frame_timestamp=timestamp)
+
+    if cmd in ("drive", "drive_timed", "third_motor", "set_third_speed", "set_precision", "enter_maintenance") and _scan_hold():
+        return {"msg": "error", "data": "arm scan hold active"}
 
     if cmd == "enter_maintenance":
         return enter_maintenance()
@@ -1326,6 +1356,9 @@ def _handle_control_command(doc):
         return {"msg": "ack"}
 
     if cmd == "capture_image":
+        scan_id = doc.get("scan_id")
+        if scan_id is not None and (not scan_id or scan_id != _scan_hold()):
+            return {"msg": "error", "data": "missing matching arm scan hold"}
         _evict_old_captures()
 
         color_image, depth_frame, intrinsics, frame_id = get_latest_eye_in_hand_frame()
@@ -1337,13 +1370,26 @@ def _handle_control_command(doc):
         color_path = os.path.join(CAPTURES_DIR, f"color_{ts_ms}.jpg")
         depth_vis_path = os.path.join(CAPTURES_DIR, f"depth_{ts_ms}.png")
 
-        cv2.imwrite(color_path, color_image)
+        if not cv2.imwrite(color_path, color_image):
+            return {"msg": "error", "data": "cannot save camera image"}
 
         depth_u16 = np.asanyarray(depth_frame.get_data())
         depth_vis = cv2.applyColorMap(cv2.convertScaleAbs(depth_u16, alpha=0.03), cv2.COLORMAP_JET)
         cv2.imwrite(depth_vis_path, depth_vis)
 
+        extra = {}
+        if scan_id is not None:
+            raw = os.path.join(CAPTURES_DIR, f"raw_{ts_ms}.png")
+            if not cv2.imwrite(raw, depth_u16):
+                return {"msg": "error", "data": "cannot save raw depth"}
+            extra = dict(raw_path=raw, camera_serial=left_serial, captured_at=ts_ms/1000,
+                         depth_scale_m=depth_frame.get_units(),
+                         intrinsics=dict(fx=intrinsics.fx, fy=intrinsics.fy,
+                                         ppx=intrinsics.ppx, ppy=intrinsics.ppy,
+                                         model=str(intrinsics.model), coeffs=list(intrinsics.coeffs)))
+
         _captures[capture_id] = {
+            **extra,
             "depth_frame": depth_frame,
             "intrinsics": intrinsics,
             "frame_id": frame_id,
@@ -1354,6 +1400,7 @@ def _handle_control_command(doc):
 
         return {
             "msg": "capture",
+            **extra,
             "capture_id": capture_id,
             "color_image_path": color_path,
             "depth_image_path": depth_vis_path,

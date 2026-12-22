@@ -106,6 +106,8 @@ def robot_mapping_start(args):
             "and reconfigures the shared camera's IR/depth streams"
         )
     with ops.action_lock():
+        if (ops.ROOT / "arm_scan_hold.json").exists():
+            raise ValueError("release the arm scan hold before mapping")
         with _lock:
             if _alive():
                 raise ValueError("mapping worker already running; stop it first")

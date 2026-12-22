@@ -47,7 +47,7 @@ def validate(plan, geometry, scene, defaults_bytes, now=None):
     """Return a conservative pass/fail; never send hardware commands."""
     live_clock = now is None
     now = time.time() if live_clock else now
-    if plan["kind"] not in ("saved_position", "joint_sequence"):
+    if plan["kind"] not in ("saved_position", "joint_sequence", "arm_scan"):
         return {"path_validated": False, "reason": "CARTESIAN_IK_NOT_VALIDATED",
                 "validator": VALIDATOR}
     digest = hashlib.sha256(defaults_bytes).hexdigest()
@@ -98,7 +98,7 @@ def validate(plan, geometry, scene, defaults_bytes, now=None):
     if any(not math.isfinite(a) or not math.isfinite(b) or a>=b for a,b in limits):
         raise ValueError("invalid calibrated limits")
     start = vector(plan["start"]["joints"],6)
-    targets = plan["waypoints"] if plan["kind"]=="joint_sequence" else [plan["target_joints"]]
+    targets = plan["waypoints"] if plan["kind"] in ("joint_sequence", "arm_scan") else [plan["target_joints"]]
     if not 1 <= len(targets) <= 20:
         raise ValueError("expected 1-20 waypoints")
     # An upper bound on any distance from any preceding joint axis to any
