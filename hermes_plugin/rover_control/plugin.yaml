@@ -8,6 +8,7 @@ description: >
 provides_tools:
   - robot_mapping_status
   - robot_mapping_start
+  - robot_mapping_create
   - robot_mapping_stop
   - robot_mapping_save
   - robot_mapping_extend

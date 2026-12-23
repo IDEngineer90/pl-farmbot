@@ -20,6 +20,31 @@ from . import clearance, rgbd, sessions
 from .sessions import copy_db
 from .frame_feed import runtime_dir
 
+DEFAULT_MODE = "localize"
+WRITE_MODES = ("new", "extend")
+
+
+def check_request(cfg, db, mode, mapping_confirmed):
+    """Shared admission for Hermes and direct supervisor starts. Never infer a write."""
+    if mode not in (DEFAULT_MODE, *WRITE_MODES):
+        raise ValueError("unknown native mode")
+    if db.name != cfg["map_id"] + ".db" or db.is_symlink():
+        raise ValueError("database must match configured map_id and use .db")
+    if mode in WRITE_MODES and mapping_confirmed is not True:
+        raise ValueError("explicit mapping confirmation required for creation or extension")
+    if mode == DEFAULT_MODE and mapping_confirmed is not False:
+        raise ValueError("localization does not accept mapping confirmation")
+    if mode == "extend" and cfg.get("verified") is not False:
+        raise ValueError("set localization verified=false before extending a map")
+    if mode == DEFAULT_MODE and not db.exists():
+        raise ValueError(
+            "saved map missing, check map_id and restore a backup or explicitly create a first map"
+        )
+    sessions.closed(db, fresh=mode == "new")
+    if mode != "new":
+        with sessions.reader(db):
+            pass
+
 
 def parse(packet):
     header, body = packet.split(b"\n", 1)
@@ -134,8 +159,9 @@ class Tracker:
         return data, loc
 
 
-def invalidate(root, reason, token):
+def invalidate(root, reason, token, mode=None):
     bad = dict(
+        mode=mode,
         verified=False,
         tracking_ok=False,
         native_session=token,
@@ -236,13 +262,11 @@ def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
     raise RuntimeError(f"worker exited with status {proc.returncode}")
 
 
-def run(worker, db, mode, stopping=lambda: False, token=None):
+def run(
+    worker, db, mode=DEFAULT_MODE, stopping=lambda: False, token=None, *, mapping_confirmed=False
+):
     cfg = read_config()
     matrix = validate(cfg)
-    if db.stem != cfg["map_id"] or db.is_symlink():
-        raise ValueError("database basename must match the configured map_id")
-    if mode == "extend" and cfg.get("verified") is not False:
-        raise ValueError("set localization verified=false before extending a map")
     root = runtime()
     directory = runtime_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -255,11 +279,12 @@ def run(worker, db, mode, stopping=lambda: False, token=None):
     with sessions.exclusive(root):
         if marker.exists():
             raise ValueError("capture already active")
-        invalidate(root, "preparing database", token)
+        invalidate(root, "preparing database", token, mode)
         reason = "stopped by operator"
         try:
+            check_request(cfg, db, mode, mapping_confirmed)
             with ExitStack() as stack:
-                if mode == "localize":
+                if mode == DEFAULT_MODE:
                     clone = (
                         Path(stack.enter_context(tempfile.TemporaryDirectory())) / "localization.db"
                     )
@@ -268,16 +293,14 @@ def run(worker, db, mode, stopping=lambda: False, token=None):
                 elif mode == "extend":
                     db, receipt = stack.enter_context(sessions.extension(db))
                 elif mode == "new":
-                    sessions.closed(db, fresh=True)
-                else:
-                    raise ValueError("unknown mapping mode")
+                    db, receipt = stack.enter_context(sessions.creation(db))
                 if stopping() or read_config() != cfg:
                     raise ValueError("cancelled or changed configuration")
                 with marker.open("x") as f:
                     f.write(token)
                 proc = None
                 try:
-                    invalidate(root, "waiting for tracking", token)
+                    invalidate(root, "waiting for tracking", token, mode)
                     proc = subprocess.Popen(
                         [worker, directory, db, mode, token, cfg["camera_serial"], *matrix],
                         start_new_session=True,
@@ -288,7 +311,7 @@ def run(worker, db, mode, stopping=lambda: False, token=None):
                         if marker.exists() and marker.read_text().strip() == token:
                             marker.unlink()
                         (directory / ("stop." + token)).unlink(missing_ok=True)
-                        invalidate(root, "closing database", token)
+                        invalidate(root, "closing database", token, mode)
                     finally:
                         if proc is not None:
                             if proc.poll() is None:
@@ -296,13 +319,13 @@ def run(worker, db, mode, stopping=lambda: False, token=None):
                             code = proc.wait()
                 if code:
                     raise RuntimeError(f"worker failed on close ({code})")
-                if mode == "extend" and (not clean or read_config() != cfg):
-                    raise ValueError("extension discarded without fresh tracking and clean stop")
+                if mode in WRITE_MODES and (not clean or read_config() != cfg):
+                    raise ValueError("mapping discarded without fresh tracking and clean stop")
         except BaseException as exc:
             reason = str(exc) or "interrupted"
             raise
         finally:
-            invalidate(root, reason, token)
+            invalidate(root, reason, token, mode)
             publish(
                 root / "mapping_status.json",
                 dict(
@@ -321,15 +344,43 @@ def run(worker, db, mode, stopping=lambda: False, token=None):
     return receipt
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["new", "localize", "extend"])
-    p.add_argument("database", type=Path)
+def arguments(argv=None):
+    p = argparse.ArgumentParser(description="Localize on the configured saved map by default.")
+    p.add_argument(
+        "session",
+        nargs="*",
+        metavar="MODE_OR_DATABASE",
+        help="[localize] [PATH.db] or (new|extend) PATH.db --confirm-mapping",
+    )
+    p.add_argument(
+        "--confirm-mapping",
+        action="store_true",
+        help="Authorize this one explicit new or extend request",
+    )
     p.add_argument("--worker", type=Path, default=Path("build/mapping/pl_rgbd_worker"))
     p.add_argument("--park-confirmed", action="store_true", required=True)
     p.add_argument("--native-session")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    parts = args.session
+    args.mode = DEFAULT_MODE
+    if parts and parts[0] in (DEFAULT_MODE, *WRITE_MODES):
+        args.mode = parts.pop(0)
+    if len(parts) > 1 or (parts and not parts[0].endswith(".db")):
+        p.error("expected [localize|new|extend] [PATH.db]")
+    if args.mode in WRITE_MODES and (not args.confirm_mapping or not parts):
+        p.error("new and extend require PATH.db and --confirm-mapping")
+    if args.mode == DEFAULT_MODE and args.confirm_mapping:
+        p.error("specify new or extend to authorize mapping")
+    args.database = (
+        Path(parts[0])
+        if parts
+        else sessions.database(runtime() / "rtabmap", read_config()["map_id"])
+    )
+    return args
 
+
+def main():
+    args = arguments()
     stopped = False
 
     def stop(signum, _frame):
@@ -341,7 +392,12 @@ def main():
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     result = run(
-        args.worker.resolve(), args.database, args.mode, lambda: stopped, args.native_session
+        args.worker.resolve(),
+        args.database,
+        args.mode,
+        lambda: stopped,
+        args.native_session,
+        mapping_confirmed=args.confirm_mapping,
     )
     if result:
         print(json.dumps(result))

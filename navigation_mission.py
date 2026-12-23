@@ -169,6 +169,12 @@ class Mission:
             reason=self.reason,
             max_viewpoints=self.policy["max_viewpoints"],
             mode=self.policy["mode"],
+            mapping_mode=self.policy["mapping_mode"],
+            # A frontier can be an occlusion. It never grants a map edit.
+            review_unmapped_area=(
+                self.policy["mapping_mode"] == "localize"
+                and any(v["kind"] == "frontier" for v in self.visits)
+            ),
         )
 
     def observe(self, job, ops, project):

@@ -17,9 +17,13 @@ The tests use temporary files, a simulated platform, invented sensor measurement
 ## Check the robot without driving
 
 1. Install the Pi project and rover_control plugin from the same revision. Set identical project and runtime paths for PL, the mapper, the local operator console and Hermes. Follow the [native guide](mapping/NATIVE.md) and [Phase 4 commissioning procedure](README_PHASE4.md#commissioning-and-authorization). Keep live dispatch disabled during diagnostics.
-2. With a stationary base and physically verified parked arm and carriage, start native mapping for a new frame or load a reviewed saved map. A new map establishes a local origin. A saved database requires a visual match for localization. Check `robot_mapping_status` and `robot_localize` against known landmarks before relying on the pose. Extending an existing map remains an offline commissioning operation.
+2. With a stationary base and physically verified parked arm and carriage, use `robot_mapping_start({"park_confirmed":true})` for normal localization. The saved database requires a visual match. Only an explicit first survey or extension records a map. Check `robot_mapping_status` and `robot_localize` against known landmarks before relying on the pose. Extending an existing map remains an offline commissioning operation.
 3. Ask Hermes to call `robot_navigation_readiness({})`. It checks configuration, controller state, lease, map, pose, battery and direction-specific depth evidence. The nested mapping report can show raw sweep states while commissioning. `F`, `L` and `R` refer to forward, left and right. Unknown, missing or stale evidence cannot clear a motion. A parked forward camera may leave the sides and rear unseen, so a real turn may remain impossible. Resolve sensor coverage physically and revalidate it. Keep the depth veto in place.
 4. Review the local footprint and geofence including stopping clearance, camera transform, arm park, measured travel speed, turning rate and conservative energy costs. Use a private local exploration_energy.json with measured values. Check the physical emergency stop independently. The D435 supplies both tracking and visual odometry, so their comparison cannot rule out common errors. The arm reports step counts on an open-loop installation.
+
+## When the map may need more coverage
+
+In localization, a mission can visit an observation point near unknown space. Its progress then includes `mission.review_unmapped_area=true`. This is a suggestion to inspect the area. Occlusion and limited camera coverage can also create unknown cells. The Pi stays in localization. A frontier, low tracking quality or obstacle never starts a recording session. If a real extension is necessary, follow [the independent survey procedure](mapping/NATIVE.md#continue-a-saved-map-on-another-day) after stopping and closing the current session.
 
 ## Mission preview and supervision
 

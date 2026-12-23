@@ -955,14 +955,45 @@ def robot_cancel_task(args):
 
 @handler
 def robot_mapping_status(args):
+    from mapping import live
+
     info = ops.read(ops.ROOT / "mapping_status.json", {})
+    info["default_mode"] = live.DEFAULT_MODE
+    info["mapping_active"] = False
     now = time.time()
     stamp = info.get("timestamp")
     info["execution_allowed"] = False
-    if info.get("closed") is True:
-        return dict(info, tracking=False, verified=False, localization_valid=False)
+    if info.get("closed") is True or not info.get("native_session"):
+        info.update(tracking=False, verified=False, localization_valid=False)
+        cfg = read_project("localization_config")
+        name = cfg.get("map_id")
+        info["configured_map"] = name
+        try:
+            db = live.sessions.database(ops.ROOT / "rtabmap", name)
+            if not db.exists() and not db.is_symlink():
+                live.sessions.closed(db, fresh=True)
+                info.update(
+                    map_state="missing",
+                    next_action="Check the map ID and backups. Use robot_mapping_create only for a first survey.",
+                )
+            else:
+                live.check_request(cfg, db, live.DEFAULT_MODE, False)
+                info.update(
+                    map_state="available",
+                    next_action="Use robot_mapping_start to localize after confirming park.",
+                )
+        except Exception as exc:
+            info.update(
+                map_state="unavailable",
+                next_action="Inspect configuration or database before starting: " + str(exc),
+            )
+        return info
     if not nav.number(stamp) or not 0 <= now - stamp <= 0.5:
         return dict(
+            default_mode=live.DEFAULT_MODE,
+            mode=info.get("mode"),
+            mapping_active=None,
+            next_action="Check the current session and camera. After closure, retry localization. Never switch to mapping on tracking loss.",
             tracking=False,
             native_session=info.get("native_session"),
             verified=False,
@@ -970,6 +1001,7 @@ def robot_mapping_status(args):
             execution_allowed=False,
             reason=info.get("reason", "missing or stale mapping status"),
         )
+    info["mapping_active"] = info.get("mode") in live.WRITE_MODES and info.get("tracking") is True
     info.setdefault("tracking", False)
     info.setdefault("localization_valid", False)
     info["age_s"] = now - stamp
@@ -1004,17 +1036,24 @@ for _tool in survey_schemas.TOOLS:
     globals()[_tool] = survey_handler(_tool)
 
 
-def _mapping_process(args, mode):
+def _mapping_process(args, mode="localize"):
     import os
     import subprocess
     import sys
     from mapping import live
 
-    name = ops.name(args["name"])
+    writing = mode in live.WRITE_MODES
+    allowed = {"name", "park_confirmed", "control_token"}
+    if writing:
+        allowed.add("mapping_confirmed")
+        require(
+            "name" in args and args.get("mapping_confirmed") is True,
+            "map name and explicit mapping_confirmed=true required",
+        )
+    require(set(args) <= allowed, "unexpected mapping arguments")
     cfg = read_project("localization_config")
     live.validate(cfg)
-    if mode == "extend":
-        require(cfg.get("verified") is False, "set localization verified=false for extension")
+    name = ops.name(args.get("name", cfg["map_id"]))
     require(
         name == cfg["map_id"] and args.get("park_confirmed") is True,
         "confirm parked camera and use the configured map ID",
@@ -1028,10 +1067,12 @@ def _mapping_process(args, mode):
         "stationary PL in native RGB-D mode required",
     )
     require(not (live.runtime_dir() / "capture.enabled").exists(), "capture already enabled")
+    require(not (ops.ROOT / "arm_scan_hold.json").exists(), "arm scan hold active")
     folder = ops.ROOT.resolve() / "rtabmap"
     folder.mkdir(exist_ok=True, mode=0o700)
     db = live.sessions.database(folder, name)
-    live.sessions.closed(db, fresh=mode == "new")
+    with live.sessions.exclusive(ops.ROOT):
+        live.check_request(cfg, db, mode, args.get("mapping_confirmed", False))
     project = adv.PROJECT.resolve()
     require((project / "build/mapping/pl_rgbd_worker").is_file(), "build pl_rgbd_worker first")
     env = dict(
@@ -1047,6 +1088,7 @@ def _mapping_process(args, mode):
                 mode,
                 str(db),
                 "--park-confirmed",
+                *(["--confirm-mapping"] if writing else []),
                 "--native-session",
                 session_id,
             ],
@@ -1060,6 +1102,8 @@ def _mapping_process(args, mode):
     threading.Thread(target=proc.wait, daemon=True).start()
     return dict(
         requested=mode,
+        default_mode=live.DEFAULT_MODE,
+        mapping_requested=writing,
         native_session=session_id,
         name=name,
         tracking_confirmed=False,
@@ -1071,16 +1115,17 @@ def _mapping_process(args, mode):
 @core._control_action
 @handler
 def robot_mapping_start(args):
-    return _mapping_process(args, "new")
+    return _mapping_process(args)
 
 
 @core._control_action
 @handler
-def robot_mapping_load(args):
-    return _mapping_process(args, "localize")
+def robot_mapping_create(args):
+    return _mapping_process(args, "new")
 
 
-robot_relocalize = robot_mapping_load
+robot_mapping_load = robot_mapping_start
+robot_relocalize = robot_mapping_start
 
 
 @core._control_action

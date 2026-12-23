@@ -168,6 +168,23 @@ def validate_append(original, result, expected):
 
 
 @contextmanager
+def creation(target):
+    """Only publish a first map after tracking and a clean worker close."""
+    closed(target, fresh=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        work = Path(temp) / "candidate.db"
+        receipt = dict(committed=False)
+        yield work, receipt
+        connected(work)
+        with reader(work) as db:
+            if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise ValueError("invalid first map")
+        closed(target, fresh=True)
+        install(work, target)
+        receipt["committed"] = True
+
+
+@contextmanager
 def extension(source):
     version = closed(source)
     connected(source)

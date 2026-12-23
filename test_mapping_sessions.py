@@ -150,7 +150,7 @@ class Sessions(unittest.TestCase):
         ), patch.object(
             live, "monitor", side_effect=lambda *_: stop()
         ):
-            return live.run("worker", self.db, "extend")
+            return live.run("worker", self.db, "extend", mapping_confirmed=True)
 
     def test_extension_success_and_closed_receipt(self):
         result = self.supervise(lambda: True)
@@ -179,7 +179,7 @@ class Sessions(unittest.TestCase):
             self.assertFalse((self.root / "capture.enabled").exists())
 
     def test_extension_gates_and_dispatch(self):
-        args = dict(name="warehouse", park_confirmed=True)
+        args = dict(name="warehouse", park_confirmed=True, mapping_confirmed=True)
         worker = self.root / "build/mapping/pl_rgbd_worker"
         worker.parent.mkdir(parents=True)
         worker.touch()
@@ -198,7 +198,10 @@ class Sessions(unittest.TestCase):
             status["last_cmd"] = "F"
             self.assertIn("error", self.call("extend", **args))
             status["last_cmd"] = "S"
-            self.assertIn("error", self.call("extend", name="warehouse", park_confirmed="yes"))
+            self.assertIn(
+                "error",
+                self.call("extend", name="warehouse", park_confirmed="yes", mapping_confirmed=True),
+            )
             start.assert_not_called()
             request = self.call("extend", **args)
             self.assertEqual(request["requested"], "extend")
