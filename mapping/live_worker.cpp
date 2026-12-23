@@ -1,5 +1,6 @@
 // No ROS, camera handle, motion or grants. Invoked by python3 -m mapping.live.
 #include "pair.hpp"
+#include "native_mode.hpp"
 #include <rtabmap/core/CameraModel.h>
 #include <rtabmap/core/Memory.h>
 #include <rtabmap/core/Odometry.h>
@@ -159,9 +160,9 @@ int main(int argc,char **argv) {
         }
         if (argc!=18) throw std::runtime_error("expected directory, database, mode, token, serial and 3x4 extrinsics");
         const fs::path dir=argv[1], db=argv[2];
-        const bool loc=std::string(argv[3])=="localize";
-        const bool extend=std::string(argv[3])=="extend";
-        if ((!loc && !extend && std::string(argv[3])!="new") || (loc||extend)!=fs::exists(db))
+        const NativeMode mode(argv[3]);
+        const bool loc=mode.localize, extend=mode.extend;
+        if (mode.needsExistingMap()!=fs::exists(db))
             throw std::runtime_error("invalid database or mode");
         const std::string token=argv[4], serial=argv[5];
         float t[12];
@@ -171,14 +172,7 @@ int main(int argc,char **argv) {
         std::signal(SIGTERM,halt);
         cv::setNumThreads(1);
         ParametersMap params;
-        params["Mem/IncrementalMemory"]=loc?"false":"true";
-        params["Mem/InitWMWithAllNodes"]=(loc||extend)?"true":"false";
-        params["Rtabmap/StartNewMapOnLoopClosure"]=extend?"true":"false";
-        if (extend) {
-            params["Mem/ReduceGraph"]="false";
-            params["Mem/RehearsalSimilarity"]="1.0";
-        }
-        params["RGBD/CreateOccupancyGrid"]="true";
+        mode.configure(params);
         params["Grid/Sensor"]="1";
         params["Grid/3D"]="false";
         params["Grid/RangeMax"]="4";
@@ -247,7 +241,7 @@ int main(int argc,char **argv) {
                 grid.publish(dir,f,correction*raw,raw,gridStamp,fixStamp);
             }
         }
-        map.close(!loc);
+        map.close(mode.savesMap());
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "mapping stopped: " << e.what() << '\n';

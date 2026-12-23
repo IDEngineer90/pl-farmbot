@@ -160,6 +160,7 @@ class Continuous(unittest.TestCase):
         run = self.start()
         result = self.f.wait(run)
         self.assertEqual(result["state"], "done", result)
+        self.assertFalse(result["mission"]["review_unmapped_area"])
         visits = result["mission"]["visits"]
         self.assertEqual(len(visits), 2)
         self.assertGreater(visits[1]["sequence"], visits[0]["sequence"])
@@ -184,6 +185,8 @@ class Continuous(unittest.TestCase):
         self.grant(p)
         result = self.f.wait(self.execute(p)["run_id"])
         self.assertEqual(result["state"], "done", result)
+        self.assertEqual(result["mission"]["mapping_mode"], "localize")
+        self.assertTrue(result["mission"]["review_unmapped_area"])
         _, b = result["mission"]["visits"]
         self.assertGreater(b["coverage"]["known_m2"], 5.1)
         self.assertEqual(b["kind"], "frontier")
