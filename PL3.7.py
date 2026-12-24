@@ -511,7 +511,6 @@ if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rt
     except Exception as exc:
         print("Optional localization unavailable:",exc)
 
-
 def realsense_thread():
     global latest_left, latest_right, latest_frame_ts, RUNNING
     while RUNNING:
@@ -545,6 +544,9 @@ def realsense_thread():
                 latest_left = arrL
                 latest_right = arrR
                 latest_frame_ts = acquired
+
+            if _mapping_feed is not None and dL:
+                _mapping_feed.offer(dL)
 
         except Exception:
             time.sleep(0.01)
@@ -696,6 +698,8 @@ def get_latest_eye_in_hand_frame():
 
     Returns (None, None, None, frame_id) if no color frame came back."""
     global _eye_in_hand_frame_id
+    if _mapping_feed is not None:
+        _mapping_feed.invalidate()
     with camera_reconfig_lock:
         with _serial_lock:
             if _motion.owner:
