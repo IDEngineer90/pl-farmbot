@@ -921,17 +921,21 @@ _operator_schema("robot_plan_continuous_exploration","Preview one bounded multi-
     "max_viewpoints":{"type":"integer","minimum":1,"maximum":20,"default":3}})
 from .survey_schemas import TOOLS as SURVEY_TOOLS
 TOOL_SCHEMAS.update(SURVEY_TOOLS)
-_operator_schema("robot_mapping_status","Read native RTAB-Map position, distance, tracking age and depth sweep diagnostics. No motion.",{},())
+_operator_schema("robot_mapping_status","Read mode, tracking, depth sweep and saved-map availability. A tracking fault never requests mapping.",{},())
+
+for _name in ("robot_mapping_start", "robot_mapping_load", "robot_relocalize"):
+    _operator_schema(_name, "Localize on a private copy of the configured saved map. Omit name to use map_id. Requires stopped native PL and confirmed park. Never creates or extends a map.",
+        {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
+        ("park_confirmed",))
 
 for _name, _operation in (
-    ("robot_mapping_start", "Start a new native map in a new database"),
-    ("robot_mapping_extend", "Back up and extend a closed map with verified=false. Requires a global visual match and clean stop to commit"),
-    ("robot_mapping_load", "Start localization on a working copy of a closed map"),
-    ("robot_relocalize", "Acquire a fresh localization from a closed map after stopping the prior session"),
+    ("robot_mapping_create", "Explicit first survey only. Create an unused map after clean shutdown"),
+    ("robot_mapping_extend", "Explicitly extend a closed map after confirmed changes or new coverage needs. Requires verified=false, a backup and a global visual match"),
 ):
-    _operator_schema(_name, _operation + ". Requires stationary base, operator-confirmed parked camera and matching map ID. Does not drive.",
-        {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
-        ("name","park_confirmed"))
+    _operator_schema(_name, _operation + ". Only after the operator requests mapping and confirms the parked camera and stopped platform. Never use as localization recovery.",
+        {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},
+         "mapping_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
+        ("name","park_confirmed","mapping_confirmed"))
 _operator_schema("robot_mapping_stop","Request clean shutdown of the named native session while stationary. Wait for closure before copying.",
                  {"native_session":_F4_ID,"control_token":_TOKEN},("native_session",))
 _operator_schema("robot_mapping_save","Copy a closed native database to a fresh archive name. Never overwrites.",

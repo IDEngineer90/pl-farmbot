@@ -4,6 +4,21 @@ This branch adds an opt-in, headless C++ RTAB-Map worker. PL is the sole RealSen
 
 **Commissioning status** — The camera protocol, geometry and task logic have simulated tests. The worker still needs compilation against the Pi installation and physical validation. No pump, arm, actuator or drive should be powered for the bench procedure. Keep ROVER_PHASE4_LIVE unset. A single forward-facing camera will typically refuse turns due to unseen coverage. This is not a safety-rated controller.
 
+## Normal operation uses localization
+
+The native supervisor and Hermes start in **localize** mode when invoked. There is no automatic process launch on boot. No map write is implied by a navigation request, a camera restart or a failed match. This policy applies to the headless Pi worker. It does not change the desktop GUI or the separate depth-only pilot.
+
+| Situation | Action |
+| --- | --- |
+| Ordinary navigation, patrol or inspection | With the platform stopped and camera confirmed parked, call `robot_mapping_start({"park_confirmed":true})`. The configured map name is used. |
+| No file at the configured path | Check the filename, mounted storage and backups. If this is genuinely the first survey, explicitly request `robot_mapping_create`. |
+| No reliable match, lost tracking or a damaged file | Keep motion stopped. Check landmarks, calibration, camera and database. Retry localization on a known-good map after closure. Never record over it. |
+| Temporary obstruction or unknown depth | Keep the live obstacle and sweep vetoes active. Do not start recording. |
+| New section or lasting layout change confirmed by the operator | Stop the current session, wait for closure, then use the separate extension procedure below. |
+| First survey or extension completed | Wait for `closed=true` and `committed=true`. Inspect the result, revalidate the map and start the next session normally in localization. |
+
+**Migration for existing agents** — Change scripts that previously used `robot_mapping_start` for first-time recording to `robot_mapping_create`. Creation and extension both require a named map, `park_confirmed=true` and `mapping_confirmed=true` for that request. Never prefill mapping confirmation for ordinary starts. Keep one version of the Pi plugin, project and worker together. Run `python3 -m unittest -v test_localization_default` for an isolated check with SQLite fixtures.
+
 ## Build without starting the robot
 
 Use a separate checkout with your existing Python environment and the Annin v8.1 ARrobots module as in [the Phase 4 test instructions](../README_PHASE4.md). Install the C++ headers and CMake configuration from the same RTAB-Map build used on the Pi. The build expects the rtabmap::core CMake target, LocalGridMaker, LocalGridCache, global_map/OccupancyGrid and OpenCV. The GUI executable alone is insufficient.
@@ -37,19 +52,27 @@ unset ROVER_PHASE4_LIVE ROVER_GNSS_VO ROVER_RTAB_FEED
 .venv/bin/python PL3.7.py
 ```
 
-In another terminal in the same checkout, use the same runtime paths. Choose **one** command for a session. The example assumes map_id is warehouse. The optional ROVER_MAPPING_RUNTIME must match across all processes. It defaults to a private per-user directory on /dev/shm. The supervisor owns capture.enabled. Do not manually create the marker.
+In another terminal in the same checkout, use the same runtime paths. The optional ROVER_MAPPING_RUNTIME must match across all processes. It defaults to a private per-user directory on /dev/shm. The supervisor owns capture.enabled. Do not manually create the marker.
+
+### Ordinary start
+
+Use the configured map from `$ROVER_RUNTIME_DIR/rtabmap/<map_id>.db`. The saved database must be closed and populated. The native process gets a temporary SQLite copy. Allow space for the entire copy. Ordinary localization never publishes edits to the saved database.
 
 ```bash
 export ROVER_PROJECT_DIR="$PWD"
 export ROVER_RUNTIME_DIR="$PWD/.robot_runtime"
-mkdir -p "$ROVER_RUNTIME_DIR/rtabmap"
-.venv/bin/python -m mapping.live new "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed
+.venv/bin/python -m mapping.live --park-confirmed
 ```
 
-Stop with Ctrl+C and wait for the database to close. New mode refuses an existing file. To localize, provide a populated, closed RTAB-Map database. The supervisor uses an SQLite backup in a private temporary directory. Allow space for a full copy. If the source lacks occupancy grids, the worker attempts to rebuild them from saved depth keyframes. Maps missing both inputs cannot provide navigation data.
+The previous explicit form `python3 -m mapping.live localize PATH.db --park-confirmed` also works. The filename must match the configured map ID. Wait for a fresh positive visual match to a saved map before relying on the pose. Stop with Ctrl+C and wait for closure before switching modes.
+
+### First survey only
+
+Use only when an operator deliberately chooses to record a new area. The example assumes map_id is warehouse. The target must be unused. The supervisor stages the database separately and installs it only after a clean stop with recent tracking, successful worker exit and database validation. Interrupted first surveys are discarded. Do not use this as a recovery procedure for failed localization.
 
 ```bash
-.venv/bin/python -m mapping.live localize "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed
+mkdir -p "$ROVER_RUNTIME_DIR/rtabmap"
+.venv/bin/python -m mapping.live new "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed --confirm-mapping
 ```
 
 Use a third terminal to inspect the latest report while running.
@@ -63,7 +86,7 @@ python3 -m json.tool .robot_runtime/depth_sweep.json
 
 - PL requests 640 × 480 at 30 Hz, left Y8 infrared and Z16 depth with the emitter off. This is a request to the camera. Measure delivered tracking rate on the Pi. The legacy ROVER_RTAB_FEED mode still serves PLSCAN1 and PLIR1 when native mode is off.
 - The bounded writer drops frames under load. It requires registered, rectified depth and IR with matching camera clock domains and at most 5 ms skew. One atomic rgbd.bin carries camera identity, calibration, depth scale and both images. Acquisition time is host receipt time. Reconfiguring for color changes the camera session and invalidates the native run.
-- The C++ worker runs visual odometry on incoming pairs and attempts map updates at most every 400 ms. It crops the optimized occupancy grid to at most 256 × 256. The Python supervisor writes local_map.json and localization.json with the same source timestamp, sequence, map and session identifiers. Readers reject mixed pairs. The original grid and last match timestamps remain separate. Unknown cells stay blocked.
+- The C++ worker runs visual odometry on incoming pairs and attempts RTAB-Map processing at most every 400 ms. In localization it disables incremental memory and per-frame local grid generation. Navigation still uses the saved node grids, reconstructed from stored depth keyframes when needed. Maps missing both inputs cannot supply a usable grid. Loading and assembling a large saved map can still consume significant memory. It crops the optimized occupancy grid to at most 256 × 256. The Python supervisor writes local_map.json and localization.json with the same source timestamp, sequence, map and session identifiers. Readers reject mixed pairs. The original grid and last match timestamps remain separate. Unknown cells stay blocked.
 - Base pose uses the map correction. Distance and cumulative absolute yaw use differences of continuous odometry. They are estimates and will include drift and stationary noise. A jump, missing tracking, mismatched camera or stale sample ends the session and invalidates outputs. Restart explicitly and review a new plan.
 - Live depth checks use all pixels for obstacle and negative-height evidence. A 5 cm sampling grid checks floor support and visibility in front of the body and around a conservative turn envelope. Missing support or blind zones yield unknown. Thin hazards, glass and drop-offs can still be missed. Never interpret a missing return as open space. Verify independent stop hardware and add appropriate sensing where a maneuver lacks coverage.
 - PL retains its sector veto and motion expiry. Native mode also blocks legacy directional drive commands, rechecks the requested sweep at ticket consumption and monitors the active ticket. A mapping or camera failure cannot be cleared by reusing an old ticket. Mapping is never itself a movement grant.
@@ -74,8 +97,9 @@ Load the updated rover_control plugin on the Pi with the same project and runtim
 
 | Tool | Operation |
 | --- | --- |
-| robot_mapping_status | Return pose, odometry distance, age, session ID and current sweep diagnostics. Unverified tracking remains diagnostic. |
-| robot_mapping_start | Request a new map by name with park_confirmed true. The stationary PL bridge must report MANUAL, stopped and native RGB-D. |
+| robot_mapping_status | Read default_mode, session mode, mapping_active, tracking, pose and live sweeps. When idle or closed, check map_state and next_action. A stale session has unknown activity. Check closed before reusing a database. |
+| robot_mapping_start | Localize by default with park_confirmed true. PL must report MANUAL, stopped and native RGB-D. The optional name must equal the configured map ID. |
+| robot_mapping_create | First survey only. Example `{"name":"warehouse","park_confirmed":true,"mapping_confirmed":true}`. |
 | robot_mapping_load / robot_relocalize | Start a new localization session on a working copy. Stop the previous session first. |
 | robot_mapping_stop | Request clean shutdown by native_session. Wait for closure before archiving. |
 | robot_mapping_save | Copy a closed database by name to a new archive in the runtime rtabmap directory. |
@@ -110,7 +134,7 @@ All six tools run on the Pi. They use the same runtime rtabmap folder as robot_m
 |---|---|---|
 | robot_mapping_sessions | `{"name":"warehouse"}` | Read the closed database's session IDs, node counts, sensor timestamps and inter-session links. |
 | robot_mapping_backup | `{"name":"warehouse","archive":"warehouse_day1"}` | Make a checked SQLite copy. This is an alias for robot_mapping_save. |
-| robot_mapping_extend | `{"name":"warehouse","park_confirmed":true}` | Start a new live session against a private copy. Automatically keep a separate backup. |
+| robot_mapping_extend | `{"name":"warehouse","park_confirmed":true,"mapping_confirmed":true}` | Start a new live session against a private copy. Automatically keep a separate backup. |
 | robot_mapping_changes | `{"name":"warehouse"}` | Compare the latest session with all prior sessions. Optional integer session_id selects an earlier comparison. |
 | robot_mapping_merge | `{"name":"warehouse","incoming":"section_b","output":"warehouse_ab"}` | Reprocess a separate, overlapping scan into a new database. Both sources stay intact. |
 | robot_mapping_restore | `{"archive":"warehouse_day1","name":"warehouse_recovered"}` | Recover a backup under an unused name. Choose the recovered map ID explicitly before loading it. |
@@ -124,7 +148,7 @@ Supply control_token for mutating tools when a control lease is held. Backup, re
 3. After collecting observations, call robot_mapping_stop with that native_session. Wait for robot_mapping_status with the matching token, closed true and committed true. Retain the archive name. Verify one more session appears in robot_mapping_sessions. For a direct terminal test use the command below and press Ctrl+C once for a clean stop. Allow the worker to finish closing the database.
 
 ```bash
-.venv/bin/python -m mapping.live extend "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed
+.venv/bin/python -m mapping.live extend "$ROVER_RUNTIME_DIR/rtabmap/warehouse.db" --park-confirmed --confirm-mapping
 ```
 
 4. Run robot_mapping_changes and inspect the result in the desktop viewer with capture stopped. Check known landmarks, scale and origin, especially in similar aisles. Verify relocalization and review saved goals and object coordinates again after graph optimization. Keep verification off until commissioning is repeated.
