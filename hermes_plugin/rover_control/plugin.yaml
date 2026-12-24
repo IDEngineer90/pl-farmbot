@@ -6,6 +6,19 @@ description: >
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - training_start_episode
+  - training_finish_episode
+  - training_record_action
+  - training_record_demonstration
+  - training_record_feedback
+  - training_mark_success
+  - training_mark_failure
+  - training_label_observation
+  - training_dataset_status
+  - training_find_missing_examples
+  - training_review_candidates
+  - training_export_dataset
+  - training_compare_models
   - robot_mapping_status
   - robot_mapping_start
   - robot_mapping_create

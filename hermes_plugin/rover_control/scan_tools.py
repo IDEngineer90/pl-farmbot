@@ -9,6 +9,7 @@ import time
 import urllib.request
 
 import robot_memory_client as memory
+from robot_training import recorder
 from autonomy_envelope import arm_parked
 from memory_fields import ID, LABEL, NOTE, fields, validate
 from . import advanced_tools as adv, operator_store as ops, tools as core
@@ -396,6 +397,7 @@ class Survey:
         frame = capture(self.key, name, self.meta["config"]["camera_serial"])
         if frame["snapshot"] != first or self.guard(target) != first:
             raise ValueError("position changed at capture")
+        recorder.emit("frame", scan_id=self.key, position=name, **frame)
         self.record["frames"][name] = frame
         self.save()
 

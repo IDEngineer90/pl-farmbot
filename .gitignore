@@ -71,3 +71,8 @@ exploration_energy.json
 /RobotMemory/
 /.robot_memory_outbox/
 arm_scan_config.json
+
+# Training samples, private snapshots and adapters stay outside source control
+/RobotTraining/
+/.venv-training/
+*.safetensors

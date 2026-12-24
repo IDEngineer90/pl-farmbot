@@ -10,13 +10,15 @@ from . import tools as tool_impl
 from . import semantic_tools
 from robot_memory_tools import TOOLS as MEMORY_TOOLS, handler as memory_handler
 
-from . import advanced_tools, autonomy_tools, scan_tools
+from . import advanced_tools, autonomy_tools, scan_tools, training_tools
 
 TOOL_SCHEMAS.update(MEMORY_TOOLS)
 TOOL_SCHEMAS.update(scan_tools.TOOLS)
+TOOL_SCHEMAS.update(training_tools.TOOLS)
 
 
 def register(ctx):
+    recording = training_tools.install()
     observer = None
     if os.environ.get("ROBOT_EXPERIENCE_HOOKS") == "1":
         try:
@@ -25,6 +27,14 @@ def register(ctx):
         except Exception:
             logging.getLogger(__name__).warning("Experience hooks unavailable; using original handlers")
     for name, schema in TOOL_SCHEMAS.items():
+        if name in training_tools.TOOLS:
+            ctx.register_tool(
+                name=name,
+                toolset="rover_control",
+                schema=schema,
+                handler=tool_impl.guarded_handler(name, training_tools.handler(recording, name)),
+            )
+            continue
         handler = (
             memory_handler(name, semantic_tools.memory_context)
             if name in MEMORY_TOOLS
@@ -38,6 +48,8 @@ def register(ctx):
         )
         if observer is not None:
             handler = observer.wrap(name, handler)
+        if recording is not None:
+            handler = recording.wrap(name, handler)
         ctx.register_tool(
             name=name,
             toolset="rover_control",
