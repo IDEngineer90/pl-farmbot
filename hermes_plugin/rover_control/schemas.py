@@ -974,3 +974,20 @@ _operator_schema("robot_memory_recognize_place", "Compare an existing authorized
 _operator_schema("robot_memory_sync", "Attempt delivery of queued meaningful observations to MSI; retain unacknowledged events on failures.",
     {"limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 5}})
 _operator_schema("robot_memory_stats", "Read local queue and remote memory counts and service availability, no capture or motion.", {})
+
+# Indoor metric motion pilot (metric_motion.py / PL3.7.py bridge). Disabled
+# until ROVER_METRIC_FIXED_CAMERA_VERIFIED=1 is set after a human verifies a
+# physically fixed, base-facing camera; bounded to <=0.5 m forward per call
+# with continuous fresh-clearance re-checks. Reverse and rotation are hard
+# -disabled in the controller pending directional sensing/angular odometry.
+TOOL_SCHEMAS["robot_get_safe_distance"] = {"name":"robot_get_safe_distance","description":"Read fresh forward depth clearance. Unknown geometry, missing coverage or stale frames returns unsafe; never authorizes reverse or turns.","parameters":{"type":"object","properties":{},"required":[]}}
+
+TOOL_SCHEMAS["robot_calibrate_motion"] = {"name":"robot_calibrate_motion","description":"Start supervised forward pulse-to-meter wall calibration. Operator must actually confirm clear test area and stationary perpendicular wall. Poll robot_verify_movement.","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["forward"]},"steps":{"type":"integer","minimum":100,"maximum":3000},"operator_confirmed":{"type":"boolean"}},"required":["steps","operator_confirmed"]}}
+
+TOOL_SCHEMAS["robot_move_distance"] = {"name":"robot_move_distance","description":"Start bounded calibrated forward segment; reverse disabled. Poll robot_verify_movement until finished.","parameters":{"type":"object","properties":{"direction":{"type":"string","enum":["forward"]},"distance_m":{"type":"number","exclusiveMinimum":0,"maximum":0.5}},"required":["distance_m"]}}
+
+TOOL_SCHEMAS["robot_rotate_angle"] = {"name":"robot_rotate_angle","description":"Reports unavailable until angular odometry and swept-volume sensing are installed; no movement.","parameters":{"type":"object","properties":{"angle_deg":{"type":"number"}},"required":["angle_deg"]}}
+
+TOOL_SCHEMAS["robot_get_position"] = {"name":"robot_get_position","description":"Reports most recent metric movement and localization availability, not a global pose.","parameters":{"type":"object","properties":{},"required":[]}}
+
+TOOL_SCHEMAS["robot_verify_movement"] = {"name":"robot_verify_movement","description":"Poll latest metric job, commanded pulse counts and wall displacement if available. Not encoder feedback.","parameters":{"type":"object","properties":{},"required":[]}}

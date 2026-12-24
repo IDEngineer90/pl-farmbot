@@ -57,6 +57,12 @@ provides_tools:
   - robot_execute_task
   - robot_get_task_progress
   - robot_cancel_task
+  - robot_verify_movement
+  - robot_get_position
+  - robot_rotate_angle
+  - robot_move_distance
+  - robot_calibrate_motion
+  - robot_get_safe_distance
   - platform_get_status
   - platform_get_gps
   - platform_drive

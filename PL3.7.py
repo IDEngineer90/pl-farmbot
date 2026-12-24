@@ -218,6 +218,8 @@ def send(cmd: str):
         if _native_rgbd and cmd in ("F", "B", "L", "R"):
             stop("native_mapping_requires_reviewed_phase4")
             return
+        if globals().get("_metric") is not None and _metric.active:
+            return  # metric job owns wheel/auxiliary commands; stop() still works
         if _motion.owner:
             stop("manual_override")
             if cmd != "X":
@@ -239,7 +241,10 @@ def stop(reason="unspecified"):
         if maintenance_mode:
             return
         _motion.invalidate()
-        if last_cmd != "S":
+        metric = globals().get("_metric")
+        if metric is not None and metric.active:
+            metric.cancel()
+        if last_cmd != "S" or (metric is not None and metric.active):
             arduino.write(b"S\n")
             last_cmd = "S"
             print(f"{time.time():.3f} >> S  (reason={reason})")
@@ -467,6 +472,7 @@ if right_serial is not None:
 
 latest_left = None
 latest_right = None
+latest_metric_ts = None
 latest_frame_ts = None  # time.time() of the last successful frame grab - see MAX_FRAME_AGE_S
 frame_lock = threading.Lock()
 
@@ -512,7 +518,7 @@ if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rt
         print("Optional localization unavailable:",exc)
 
 def realsense_thread():
-    global latest_left, latest_right, latest_frame_ts, RUNNING
+    global latest_left, latest_right, latest_frame_ts, latest_metric_ts, RUNNING
     while RUNNING:
         try:
             with camera_reconfig_lock:
@@ -544,9 +550,7 @@ def realsense_thread():
                 latest_left = arrL
                 latest_right = arrR
                 latest_frame_ts = acquired
-
-            if _mapping_feed is not None and dL:
-                _mapping_feed.offer(dL)
+                latest_metric_ts = time.monotonic()
 
         except Exception:
             time.sleep(0.01)
@@ -698,8 +702,6 @@ def get_latest_eye_in_hand_frame():
 
     Returns (None, None, None, frame_id) if no color frame came back."""
     global _eye_in_hand_frame_id
-    if _mapping_feed is not None:
-        _mapping_feed.invalidate()
     with camera_reconfig_lock:
         with _serial_lock:
             if _motion.owner:
@@ -1238,6 +1240,7 @@ def _evict_old_captures():
                     pass
 
 def _handle_control_command(doc):
+    global _active_timed_drive
     cmd = doc.get("cmd")
 
     if cmd == "hello":
@@ -1270,6 +1273,21 @@ def _handle_control_command(doc):
                     native_clear(ticket, _sensor_worker.feed, localization_producer.runtime()))
                     if _native_rgbd else None)
 
+    if cmd == "get_safe_distance":
+        return _metric_snapshot()
+    if cmd in ("metric_status", "metric_verify", "metric_position"):
+        return _metric.status()
+    if cmd == "metric_rotate":
+        return {"msg":"error","data":"rotation disabled until swept-volume sensing and angular odometry are installed"}
+    if cmd in ("metric_calibrate", "metric_move"):
+        with _serial_lock:
+            if _active_timed_drive is not None and _active_timed_drive.is_alive():
+                return {"msg":"error","data":"timed drive active"}
+            if last_cmd not in (None, "S"):
+                return {"msg":"error","data":"stop platform first"}
+            return _metric.start("calibrate" if cmd=="metric_calibrate" else "move", doc)
+    if _metric.active and cmd in ("drive","drive_timed","third_motor","set_third_speed","set_precision","capture_image","enter_maintenance","exit_maintenance"):
+        return {"msg":"error","data":"metric job active; stop first"}
     if cmd == "get_status":
         return {
             "msg": "status",
@@ -1347,7 +1365,6 @@ def _handle_control_command(doc):
         requested_duration = float(doc.get("duration_s", doc.get("duration", 1.0)))
         duration = max(0.1, min(requested_duration, TIMED_DRIVE_MAX_S))
 
-        global _active_timed_drive
         with _timed_drive_lock:
             if _active_timed_drive is not None:
                 _active_timed_drive.cancel()
@@ -1640,6 +1657,41 @@ def start_control_listener():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"Control bridge (HTTP) listening on http://{CONTROL_HOST}:{CONTROL_PORT}  (GET /health, POST /command)")
 
+# Metric pilot is disabled until a local installer verifies a physically fixed
+# base-facing camera (not the moving wrist camera), unobstructed ROI and reserve.
+from metric_motion import MetricController, clearance
+_metric_verified = os.environ.get("ROVER_METRIC_FIXED_CAMERA_VERIFIED") == "1"
+_metric_reserve = max(0.60, float(os.environ.get("ROVER_METRIC_RESERVE_M", "0.85")))
+
+def _metric_snapshot():
+    with frame_lock:
+        frames = [(latest_left, depth_scales[left_serial], latest_metric_ts)]
+        if right_serial is not None:
+            frames.append((latest_right, depth_scales[right_serial], latest_metric_ts))
+    return clearance(frames, time.monotonic(), _metric_reserve, _metric_verified)
+
+def _metric_permitted():
+    return RUNNING and MODE == "MANUAL" and not maintenance_mode and _metric_verified
+
+def _metric_exchange(doc):
+    with _serial_lock:
+        if not _metric_permitted() or _metric.cancel_event.is_set():
+            raise RuntimeError("metric interlock lost")
+        arduino.reset_input_buffer()
+        arduino.write((json.dumps(doc, separators=(",",":"))+"\n").encode())
+        reply = json.loads(arduino.readline().decode())
+        if reply.get("msg") != "metric":
+            raise RuntimeError("metric firmware unavailable")
+        return reply
+
+def _metric_halt():
+    with _serial_lock:
+        if not maintenance_mode:
+            arduino.write(b"S\n")
+
+_metric = MetricController(_metric_snapshot, _metric_exchange, _metric_halt,
+                           _metric_permitted,
+                           os.path.join(os.path.dirname(os.path.abspath(__file__)), "metric_calibration.json"))
 start_control_listener()
 
 # ================= Shared "dynamic" params for visualization =================

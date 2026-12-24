@@ -1726,3 +1726,45 @@ def robot_release_control(args, **kw):
                         "note": "lease released; stop acknowledgement does not prove physical standstill"})
     except Exception as e:
         return _error(str(e))
+
+
+def robot_get_safe_distance(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="get_safe_distance")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_calibrate_motion(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="metric_calibrate")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_move_distance(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="metric_move")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_rotate_angle(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="metric_rotate")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_get_position(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="metric_position")))
+    except Exception as e:
+        return _error(str(e))
+
+
+def robot_verify_movement(args, **kw):
+    try:
+        return _ok(_bridge_call(dict(args, cmd="metric_verify")))
+    except Exception as e:
+        return _error(str(e))
