@@ -35,6 +35,60 @@ cmake -S mapping -B build/mapping -DCMAKE_BUILD_TYPE=Release
 cmake --build build/mapping --target pl_rgbd_worker --parallel 2
 ```
 
+## D435 bench with the Arduino unplugged
+
+This opt-in path starts before PL imports any serial, arm, battery or UI code. It
+runs headless with a real D435 and the same synchronized infrared/depth format
+used by the native worker. It never opens a motor port or returns simulated
+motion acknowledgments. Stop other PL instances, the RTAB-Map GUI and RealSense
+Viewer first. Keep the robot stationary and actuator power isolated. Other
+controllers or agents are independent of this process.
+
+Use a Python interpreter with NumPy and pyrealsense2. If those are installed
+only in the project environment, replace python3 with .venv/bin/python.
+
+```bash
+cd /home/pi/Desktop/PL
+export ROVER_PROJECT_DIR="$PWD"
+export ROVER_RUNTIME_DIR="$PWD/.robot_runtime"
+export ROVER_RTAB_RGBD=1
+unset ROVER_PHASE4_LIVE ROVER_GNSS_VO ROVER_RTAB_FEED
+ARDUINO_MOCK=1 python3 /home/pi/Desktop/PL/PL3.7.py
+```
+
+`ROVER_CAMERA_ONLY=1` is equivalent. With multiple cameras set
+`ROVER_CAMERA_SERIAL` to the full serial of the intended D435. Never guess a
+serial. The bench opens a single 640×480, 30 Hz depth and left IR pipeline,
+with the emitter disabled. It validates registration, calibration, clock domain
+and a maximum 5 ms skew before reporting measurements. Once a second it prints
+a JSON line. Look for an increasing frame count, fresh=true, and error=null.
+With a clear background, place a box across the center of the view at about
+40 cm, then remove it. Check the reported distance changes and the 0.60 m
+clearance test detects the box. Unknown or stale depth cannot establish clearance.
+These checks cover camera sectors only. The bench does not exercise the
+controller's stop chain or prove RTAB-Map localization.
+
+Optional queries from another terminal use the local read-only bridge.
+
+```bash
+curl -sS http://127.0.0.1:8765/command -d '{"cmd":"get_status"}'
+curl -sS http://127.0.0.1:8765/command -d '{"cmd":"check_clearance"}'
+```
+
+Expect mode CAMERA_ONLY, phase4_live=false and last_cmd=null. All other
+commands are rejected, including stop. Use Ctrl+C to leave the bench.
+This mode never reports MANUAL or a confirmed platform stop.
+
+Before a mapper starts, frame validation stays in memory. The usual FrameFeed
+writer activates only when requested by the native supervisor. To check actual
+worker consumption later, keep this process running and use the **Ordinary
+start** command below in a second terminal with the same paths and user, a
+measured configuration, confirmed park and an existing compatible database.
+Check that mapping_status.json has tracking=true and advancing sequence numbers
+while clearance measurements continue. Do not enable live movement or use this
+bench to authorize navigation. Close the mapper first and wait for its clean
+exit before closing the camera.
+
 ## Configure for a stationary bench
 
 1. Back up the existing configuration. Use [localization.native.example.json](localization.native.example.json) as a template for the project's localization_config.json. Keep both verification fields false. Missing measurements block startup. Do not substitute nominal dimensions or a guessed pose.
