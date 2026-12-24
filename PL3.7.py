@@ -1301,6 +1301,7 @@ def _handle_control_command(doc):
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
             "maintenance_mode": maintenance_mode,
+            "metric_active": _metric.active,
             # Obstacle distances (left_dist/center_dist/right_dist) live only
             # inside autonomous_loop()'s local scope today - not published to
             # a shared variable, so they're not available here yet.

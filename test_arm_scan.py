@@ -136,7 +136,7 @@ class SurveyTests(unittest.TestCase):
         manifest = Path(scan.__file__).with_name("plugin.yaml").read_text()
         for name in scan.TOOLS:
             self.assertIn("  - " + name + "\n", manifest)
-            self.assertIs(registry[name]["handler"], getattr(scan, name))
+            self.assertIs(registry[name]["handler"].__wrapped__, getattr(scan, name))
         self.assertEqual(self.call(scan.arm_scan_surroundings)["missing_positions"], scan.COLUMNS)
         self.assertEqual(self.arm.reads, 0)
         self.assertEqual(self.arm.sent_moves, [])

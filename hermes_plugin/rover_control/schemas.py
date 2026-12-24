@@ -991,3 +991,24 @@ TOOL_SCHEMAS["robot_rotate_angle"] = {"name":"robot_rotate_angle","description":
 TOOL_SCHEMAS["robot_get_position"] = {"name":"robot_get_position","description":"Reports most recent metric movement and localization availability, not a global pose.","parameters":{"type":"object","properties":{},"required":[]}}
 
 TOOL_SCHEMAS["robot_verify_movement"] = {"name":"robot_verify_movement","description":"Poll latest metric job, commanded pulse counts and wall displacement if available. Not encoder feedback.","parameters":{"type":"object","properties":{},"required":[]}}
+
+# Supervised AR4 pick/place pilot. arm_task_pick/arm_task_place are distinct
+# from the earlier preview-only arm_pick_object/arm_place_object below (Phase
+# 3 task tools) - these begin a real staged, approval-gated execution task.
+TOOL_SCHEMAS["arm_detect_objects"] = {"name":"arm_detect_objects","description":"Detect one uniquely described object in a fresh RGB-D image; returns mask-derived geometry. No motion.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
+
+TOOL_SCHEMAS["arm_locate_object"] = {"name":"arm_locate_object","description":"Locate one object relative to calibrated flange and base. No motion.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
+
+TOOL_SCHEMAS["arm_plan_grasp"] = {"name":"arm_plan_grasp","description":"Compute unvalidated grasp candidates for a locally taught object profile. No motion.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
+
+TOOL_SCHEMAS["arm_task_pick"] = {"name":"arm_task_pick","description":"Prepare supervised staged pickup, no immediate motion. Requires local approval for each stage.","parameters":{"type":"object","properties":{"object":{"type":"string"},"candidate_index":{"type":"integer","minimum":0,"maximum":1}},"required":["object"]}}
+
+TOOL_SCHEMAS["arm_task_place"] = {"name":"arm_task_place","description":"Prepare supervised staged placement of physically held object at named taught location. No immediate motion.","parameters":{"type":"object","properties":{"object":{"type":"string"},"placement":{"type":"string"}},"required":["object","placement"]}}
+
+TOOL_SCHEMAS["arm_pick_and_place"] = {"name":"arm_pick_and_place","description":"Prepare supervised staged pickup and taught placement. No immediate motion.","parameters":{"type":"object","properties":{"object":{"type":"string"},"placement":{"type":"string"},"candidate_index":{"type":"integer","minimum":0,"maximum":1}},"required":["object","placement"]}}
+
+TOOL_SCHEMAS["arm_task_step"] = {"name":"arm_task_step","description":"Run exactly one locally approved stage; never forge operator approval. Poll task status.","parameters":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}}
+
+TOOL_SCHEMAS["arm_get_task_status"] = {"name":"arm_get_task_status","description":"Read persistent task progress; interrupted jobs never auto-resume.","parameters":{"type":"object","properties":{},"required":[]}}
+
+TOOL_SCHEMAS["arm_task_cancel"] = {"name":"arm_task_cancel","description":"Cancel task and send stop to platform and arm; inspect held object manually.","parameters":{"type":"object","properties":{},"required":[]}}

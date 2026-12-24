@@ -65,7 +65,7 @@ class OperatorTests(unittest.TestCase):
                      "arm_move_to_saved_position","arm_check_movement","platform_check_clearance",
                      "robot_get_state","robot_acquire_control","robot_release_control"):
             self.assertIn(name,found)
-            self.assertIs(found[name]["handler"],getattr(tools,name))
+            self.assertIs(found[name]["handler"].__wrapped__,getattr(tools,name))
         self.assertIn("control_token",found["arm_move_joint_relative"]["schema"]["parameters"]["properties"])
 
     def test_absolute_one_joint(self):

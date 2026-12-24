@@ -63,6 +63,15 @@ provides_tools:
   - robot_move_distance
   - robot_calibrate_motion
   - robot_get_safe_distance
+  - arm_task_cancel
+  - arm_get_task_status
+  - arm_task_step
+  - arm_pick_and_place
+  - arm_task_place
+  - arm_task_pick
+  - arm_plan_grasp
+  - arm_locate_object
+  - arm_detect_objects
   - platform_get_status
   - platform_get_gps
   - platform_drive

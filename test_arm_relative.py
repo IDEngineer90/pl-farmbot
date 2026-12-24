@@ -76,7 +76,7 @@ class RelativeToolTests(unittest.TestCase):
                 registered[kwargs["name"]] = kwargs
         register(Context())
         tool = registered["arm_move_joint_relative"]
-        self.assertIs(tool["handler"], tools.arm_move_joint_relative)
+        self.assertIs(tool["handler"].__wrapped__, tools.arm_move_joint_relative)
         self.assertEqual(tool["schema"]["parameters"]["properties"]["joint"]["minimum"], 1)
         self.assertEqual(tool["schema"]["parameters"]["properties"]["speed"]["default"], 5)
 
