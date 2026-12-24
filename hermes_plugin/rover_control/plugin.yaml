@@ -34,6 +34,19 @@ provides_tools:
   - robot_return_home
   - robot_estimate_return_energy
   - robot_get_exploration_report
+  - arm_scan_teach_position
+  - arm_scan_create_pattern
+  - arm_scan_preview
+  - arm_scan_surroundings
+  - arm_return_to_navigation_pose
+  - arm_scan_execute
+  - arm_scan_stop
+  - arm_scan_status
+  - arm_scan_release
+  - robot_scan_coverage
+  - robot_scan_changes
+  - robot_scan_for_object
+  - robot_scan_to_memory
   - robot_localize
   - robot_get_world_state
   - platform_goto_pose
@@ -124,6 +137,24 @@ provides_tools:
   - robot_evaluate_performance
   - robot_suggest_improvement
   - robot_compare_models
+  - memory_store_observation
+  - memory_search
+  - memory_search_image
+  - memory_find_object
+  - memory_get_history
+  - memory_store_experience
+  - memory_search_failures
+  - memory_find_solution
+  - memory_store_mapped_observation
+  - memory_nearby
+  - memory_import_discovery
+  - memory_sync
+  - memory_status
+  - robot_memory_store
+  - robot_memory_search
+  - robot_memory_recognize_place
+  - robot_memory_sync
+  - robot_memory_stats
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")

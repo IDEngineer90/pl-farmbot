@@ -1,0 +1,6 @@
+# Install only on the MSI memory server, after CUDA-enabled PyTorch.
+sentence-transformers[image]>=6.1,<7
+transformers
+numpy>=1.24
+Pillow>=10
+sqlite-vec==0.1.9

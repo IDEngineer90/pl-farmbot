@@ -189,3 +189,12 @@ servers. This is not a benchmark of real robot success.
 calibration recording, simulated path execution, skill abort/cancel,
 and mocked model-call scoring tests. Existing controller tests use fake
 serial. No actual hardware, camera, remote model or localization tested.
+
+## Optional shared semantic memory (phase 4)
+
+See [SEMANTIC_MEMORY.md](SEMANTIC_MEMORY.md). When configured, remembered
+locations/objects are queued for the MSI memory service. Semantic results
+are additional last-known candidates only, never localization evidence,
+current visibility or authorization to move. The original local map and
+symbolic-memory contracts, and all physical execution restrictions, remain
+unchanged.

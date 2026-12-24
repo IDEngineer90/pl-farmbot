@@ -951,3 +951,26 @@ _operator_schema("robot_mapping_sessions","List persisted session IDs, node coun
                  {"name":_NAME},("name",))
 _operator_schema("robot_mapping_changes","Compare a session (default latest) with earlier sessions in the same closed map. Estimates only.",
                  {"name":_NAME,"session_id":{"type":"integer","minimum":0}},("name",))
+
+
+# Phase 4: optional MSI semantic memory, advisory only.
+_MEMORY_IMAGE = {"type": "string", "description": "Existing JPEG/PNG color image path from platform_capture_image or robot_log_event; never a new capture or arbitrary file."}
+_MEMORY_KIND = {"type": "string", "enum": ["object", "location", "landmark", "experience", "failure"]}
+_MEMORY_SEARCH = {"limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                  "include_history": {"type": "boolean", "default": False}}
+for _name in ("robot_remember_location", "robot_remember_object"):
+    TOOL_SCHEMAS[_name]["parameters"]["properties"]["image_path"] = _MEMORY_IMAGE
+    TOOL_SCHEMAS[_name]["description"] += " If MSI memory is configured, enqueue this meaningful report; optionally attach an existing color image. No periodic capture."
+TOOL_SCHEMAS["robot_find_object"]["parameters"]["properties"]["semantic_search"] = {"type": "boolean", "default": False}
+TOOL_SCHEMAS["robot_find_object"]["description"] += " Optional semantic candidates from MSI; if no exact local memory, tries semantic search when configured. Candidates are not verified current locations."
+_operator_schema("robot_memory_store", "Queue one meaningful object/location/landmark/experience/failure observation for shared MSI memory; no camera capture or motion. A moved object uses the same explicit identity; distinct instances use different identities.",
+    {"kind": _MEMORY_KIND, "name": _LABEL, "identity": _LABEL, "location": _LABEL,
+     "note": {"type": "string", "maxLength": 2000}, "image_path": _MEMORY_IMAGE}, ("kind", "name"))
+_operator_schema("robot_memory_search", "Search stored text and images by meaning, returning advisory historical matches, not confidence, current visibility or navigation coordinates.",
+    {"query": {"type": "string", "minLength": 1, "maxLength": 1000}, "kind": _MEMORY_KIND,
+     "location": _LABEL, **_MEMORY_SEARCH}, ("query",))
+_operator_schema("robot_memory_recognize_place", "Compare an existing authorized camera image to stored location/landmark images. Candidate matches only, never verified localization or motion.",
+    {"image_path": _MEMORY_IMAGE, **_MEMORY_SEARCH}, ("image_path",))
+_operator_schema("robot_memory_sync", "Attempt delivery of queued meaningful observations to MSI; retain unacknowledged events on failures.",
+    {"limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 5}})
+_operator_schema("robot_memory_stats", "Read local queue and remote memory counts and service availability, no capture or motion.", {})

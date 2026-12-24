@@ -12,6 +12,7 @@ import numpy as np
 from test_arm_relative import RelativeFake, tools, ARM_STATE
 from rover_control import register
 from rover_control import advanced_tools as adv
+from rover_control import semantic_tools as semantic
 from rover_control import operator_store as ops
 import robot_navigation as nav
 import robot_trajectory as traj
@@ -115,6 +116,37 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(len(new),27)
         self.assertIn("arm_execute_sequence",new)
         self.assertIn("robot_compare_models",new)
+
+    def test_semantic_tool_registration(self):
+        found={}
+        class Context:
+            def register_tool(self,**kw):found[kw["name"]]=kw
+        register(Context())
+        self.assertEqual({k for k,v in found.items() if v["handler"].__module__==semantic.__name__},
+            {"robot_memory_store","robot_memory_search","robot_memory_recognize_place",
+             "robot_memory_sync","robot_memory_stats"})
+
+    def test_semantic_mirror_queues_without_network_or_localizer(self):
+        with patch.dict("os.environ",{"ROBOT_MEMORY_URL":"http://127.0.0.1:1"}):
+            result=self.call("robot_remember_location",name="tool shelf")
+            self.assertIsNone(result["xy_m"])
+            self.assertEqual(result["semantic_memory"]["status"],"queued")
+            result=self.call("robot_remember_object",object="wrench",location="tool shelf")
+            self.assertEqual(result["semantic_memory"]["status"],"queued")
+            self.assertEqual(semantic.memory.Outbox(self.root).stats()["pending"],2)
+            with patch.object(semantic, "find_candidates", return_value={"candidates":[{"name":"spanner"}]}):
+                hit=self.call("robot_find_object",object="spanner")
+                self.assertIsNone(hit["last_known"])
+                self.assertFalse(hit["verified_current"])
+                self.assertEqual(hit["semantic_candidates"]["candidates"][0]["name"],"spanner")
+            self.assertIn("error",self.call("platform_navigate_to_location",name="tool shelf"))
+
+    def test_semantic_tool_rejects_arbitrary_paths(self):
+        with patch.dict("os.environ",{"ROBOT_MEMORY_URL":"http://127.0.0.1:1"}):
+            result=json.loads(semantic.robot_memory_store({"kind":"object","name":"wrench",
+                    "image_path":"/etc/passwd"}))
+            self.assertIn("error",result)
+            self.assertEqual(semantic.memory.Outbox(self.root).stats()["pending"],0)
 
     def test_symbolic_memory_without_localizer(self):
         r=self.call("robot_remember_location",name="tool shelf")

@@ -63,3 +63,11 @@ localization_config.json
 exploration_energy.json
 *.db-wal
 *.db-shm
+
+# Private embedding index, image blobs, temporary queues and model environment
+*.sqlite3
+*.sqlite3-*
+/.venv-memory/
+/RobotMemory/
+/.robot_memory_outbox/
+arm_scan_config.json

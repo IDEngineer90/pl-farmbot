@@ -13,6 +13,7 @@ import urllib.request
 
 from . import tools as core
 from . import operator_store as ops
+from . import semantic_tools
 from .arm_state import ARM_STATE
 import robot_navigation as nav
 import robot_trajectory as traj
@@ -94,7 +95,7 @@ def arm_validate_trajectory(args):
             "next_action":"Independent local validator CLI may approve a passing path; operator must authorize execution."}
 
 
-def _new_sequence(args, *, source=None, expected_start=None):
+def _new_sequence(args, *, source=None, expected_start=None, kind="joint_sequence"):
     start=core._checked_snapshot()
     if expected_start is not None and start!=expected_start:
         raise ValueError("arm changed while solving trajectory")
@@ -106,7 +107,7 @@ def _new_sequence(args, *, source=None, expected_start=None):
         ok,reason=core._joints_within_limits(target)
         if not ok: raise ValueError(reason)
     ctrl=ops.public_lease()
-    plan=ops.make_plan({"kind":"joint_sequence","source":source,"start":start,"waypoints":values,
+    plan=ops.make_plan({"kind":kind,"source":source,"start":start,"waypoints":values,
           "speed":core._check_speed(args),"acc":10,"dec":10,"trajectory":"firmware_move_joints",
           "target_ext_axes":start["ext_axes"],"lease_owner":ctrl["owner"],
           "lease_acquired_at":ctrl["acquired_at"]})
@@ -135,10 +136,15 @@ def _local_approval(plan):
 def arm_execute_sequence(args):
     if args.get("execute") is not True:
         return _new_sequence(args)
+    return _execute_checked(args)
+
+
+def _execute_checked(args, scan=None):
+    """Caller owns the action and arm locks. Scan plans cannot run as generic moves."""
     if args.get("operator_confirmed") is not True:
         raise ValueError("explicit operator confirmation required")
     plan=ops.load_plan(args.get("plan_id"))
-    if plan["kind"]!="joint_sequence":
+    if plan["kind"]!=("arm_scan" if scan else "joint_sequence"):
         raise ValueError("not an approved joint sequence")
     if ("waypoints" in args and args["waypoints"]!=plan["waypoints"]) or ("speed" in args and args["speed"]!=plan["speed"]):
         raise ValueError("execution arguments differ from reviewed plan")
@@ -149,6 +155,8 @@ def arm_execute_sequence(args):
     if start!=plan["start"]:
         raise ValueError("starting state changed")
     approval=_local_approval(plan)
+    if scan:
+        scan.begin(plan)
     with core._arm_connect_lock:
         if core._arm_stop_generation!=start["stop_generation"] or not core._arm.is_connected() or ARM_STATE.get()!="READY" or core._ARM_MAINTENANCE:
             raise ValueError("controller state changed")
@@ -157,6 +165,8 @@ def arm_execute_sequence(args):
     current=start["joints"]
     try:
         for target in plan["waypoints"]:
+            if scan:
+                scan.before_step(completed)
             # Revalidate remaining individual segment against refreshed scene.
             segment={**plan,"start":{**start,"joints":current},"waypoints":[target]}
             check=traj.check_local(segment,PROJECT,ops.ROOT)
@@ -177,7 +187,14 @@ def arm_execute_sequence(args):
                 or any(abs(a-b)>0.02 for a,b in zip(ext,start["ext_axes"]))):
                 raise ValueError("firmware endpoint mismatch or stop")
             completed+=1
+            if scan:
+                scan.after_step(completed-1)
     except Exception as e:
+        if scan and core._arm_stop_generation==start["stop_generation"]:
+            try:
+                core._request_arm_stop()
+            except Exception as stop_error:
+                e=RuntimeError(f"{e}. Stop unconfirmed: {stop_error}")
         ARM_STATE.invalidate(f"joint sequence interrupted: {e}")
         return {"success":False,"error":str(e),"completed_waypoints":completed,
                 "no_automatic_retry":True,"movement_allowed":False}
@@ -298,6 +315,9 @@ def robot_remember_location(args):
         if path.exists() and args.get("overwrite") is not True:
             raise ValueError("location already exists; explicit overwrite required")
         ops.write(path,record)
+    if semantic_tools.memory.enabled():
+        record["semantic_memory"] = semantic_tools.queue_report("location", name, name, note,
+            args.get("image_path"), record["timestamp"])
     return record
 
 
@@ -314,6 +334,9 @@ def robot_remember_object(args):
         if previous:
             ops.write(ops.ROOT/"memory"/"history"/(uuid.uuid4().hex+".json"),previous)
         ops.write(path,record)
+    if semantic_tools.memory.enabled():
+        record["semantic_memory"] = semantic_tools.queue_report("object", obj, location, record["note"],
+            args.get("image_path"), record["timestamp"])
     return record
 
 
@@ -321,6 +344,8 @@ def robot_remember_object(args):
 def robot_find_object(args):
     obj=label(args.get("object")); memory=ops.read(mem_path("objects",obj))
     result={"object":obj,"last_known":memory,"verified_current":False}
+    if semantic_tools.memory.enabled() and (memory is None or args.get("semantic_search") is True):
+        result["semantic_candidates"] = semantic_tools.find_candidates(obj)
     if args.get("verify") is True:
         # RGB capture must not overlap other cooperative motor actions.
         with ops.action_lock():
