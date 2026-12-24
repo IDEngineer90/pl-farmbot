@@ -74,3 +74,8 @@ arm_scan_config.json
 
 # Local supervisor agenda
 supervisor_schedule.json
+
+# Training samples, private snapshots and adapters stay outside source control
+/RobotTraining/
+/.venv-training/
+*.safetensors

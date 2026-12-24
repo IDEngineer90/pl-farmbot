@@ -1,0 +1,8 @@
+# Separate from the LoRA environment. Install matching torch and torchvision first.
+lerobot==0.7.1
+datasets==4.8.5
+huggingface-hub==1.33.0
+av==16.1.0
+einops
+draccus
+jsonlines

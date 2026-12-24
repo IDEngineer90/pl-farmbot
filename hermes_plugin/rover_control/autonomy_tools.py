@@ -12,6 +12,7 @@ from .arm_state import ARM_STATE
 from arm_ik import ArmModel
 import exploration
 import navigation_mission as mission
+from robot_training import recorder
 from mapping import clearance, frontiers
 from . import survey_schemas
 import robot_navigation as nav
@@ -678,6 +679,9 @@ class Run:
             bridge("phase4_step", ticket=token).get("msg") == "ack", "missing motion acknowledgment"
         )
 
+        if recorder.ACTIVE is not None:
+            recorder.emit("drive", code=code, run_id=self.key, pose=self.pose, acknowledged=True)
+
     def drive(self, v, w):
         self.check()
         require(
@@ -850,7 +854,10 @@ class Run:
                 except Exception as exc:
                     self.tree.state = bt.STOPPED
                     self.tree.reason += "; stop unconfirmed: " + str(exc)
-        return self.record()
+        result = self.record()
+        recorder.emit("task", run_id=self.key, dry_run=self.dry, state=result["state"],
+                      reason=result.get("reason"), distance_m=self.travel)
+        return result
 
     def worker(self):
         try:
