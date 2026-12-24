@@ -16,18 +16,8 @@
 #   Arduino to activate the third motor. Runs in a background thread so
 #   it doesn't block the UI.
 
-import os
-
-# Exit before imports which can initialize actuators, serial devices or the UI.
-# A camera bench must never impersonate a controller or acknowledge a stop.
-_bench_flags = [os.getenv(k, "0") for k in ("ARDUINO_MOCK", "ROVER_CAMERA_ONLY")]
-if any(flag not in ("0", "1") for flag in _bench_flags):
-    raise SystemExit("ARDUINO_MOCK and ROVER_CAMERA_ONLY must be 0 or 1")
-if "1" in _bench_flags:
-    from mapping.camera_only import main as _camera_only
-    raise SystemExit(_camera_only())
-
 import asyncio
+import os
 import threading
 import numpy as np
 import pyrealsense2 as rs
