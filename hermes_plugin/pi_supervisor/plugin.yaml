@@ -1,0 +1,17 @@
+name: pi_supervisor
+version: 0.1.0
+description: Local Pi lifecycle reports, advisory planning and operator-gated auxiliary service recovery.
+provides_tools:
+  - robot_wakeup
+  - robot_self_check
+  - robot_where_am_i
+  - robot_restore_context
+  - robot_daily_plan
+  - robot_select_next_task
+  - robot_diagnose
+  - robot_recover_service
+  - robot_review_experience
+  - robot_self_improve
+  - robot_sleep
+requires_env: [ROVER_PROJECT_DIR]
+python_dependencies: []

@@ -71,3 +71,6 @@ exploration_energy.json
 /RobotMemory/
 /.robot_memory_outbox/
 arm_scan_config.json
+
+# Local supervisor agenda
+supervisor_schedule.json

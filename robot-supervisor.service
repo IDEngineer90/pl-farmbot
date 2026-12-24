@@ -1,0 +1,20 @@
+[Unit]
+Description=FarmBot Pi lifecycle supervisor
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/PL
+Environment=ROVER_PROJECT_DIR=%h/Desktop/PL
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/env python3 robot_supervisor.py serve
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=default.target
