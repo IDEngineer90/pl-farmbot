@@ -1,11 +1,38 @@
 name: rover_control
-version: 0.4.0
+version: 0.5.0
 description: >
   Controls the farm rover's two subsystems - the mobile platform
   (PL3.7.py, via a local loopback bridge) and the AR4 arm + gripper
   (direct ARRobot/ARNano connection, matching how planting_sequence.py's
   own AR4 sequences already open a short-lived Teensy connection per call).
 provides_tools:
+  - robot_mapping_status
+  - robot_mapping_start
+  - robot_mapping_stop
+  - robot_mapping_save
+  - robot_mapping_extend
+  - robot_mapping_merge
+  - robot_mapping_backup
+  - robot_mapping_restore
+  - robot_mapping_sessions
+  - robot_mapping_changes
+  - robot_mapping_load
+  - robot_relocalize
+  - robot_navigation_readiness
+  - robot_plan_continuous_exploration
+  - robot_start_exploration
+  - robot_get_exploration_status
+  - robot_pause_exploration
+  - robot_resume_exploration
+  - robot_cancel_exploration
+  - robot_find_frontiers
+  - robot_select_exploration_target
+  - robot_get_map_coverage
+  - robot_scan_surroundings
+  - robot_record_discovery
+  - robot_return_home
+  - robot_estimate_return_energy
+  - robot_get_exploration_report
   - robot_localize
   - robot_get_world_state
   - platform_goto_pose
@@ -96,12 +123,6 @@ provides_tools:
   - robot_evaluate_performance
   - robot_suggest_improvement
   - robot_compare_models
-  - robot_mapping_status
-  - robot_mapping_start
-  - robot_mapping_stop
-  - robot_mapping_save
-  - robot_mapping_load      # honest supported:false stub - see mapping_tools.py
-  - robot_relocalize        # honest supported:false stub - see mapping_tools.py
 requires_env:
   - ROVER_PROJECT_DIR
   - OLLAMA_MODEL   # platform_describe_image's vision model - see tools.py's OLLAMA_MODEL default ("moondream")

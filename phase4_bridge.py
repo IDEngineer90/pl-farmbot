@@ -16,6 +16,7 @@ class MotionWindow:
         self.invalidate()
 
     def invalidate(self):
+        self.active_native = None
         self.epoch = secrets.token_hex(16)
         self.owner = None
         if self.timer:
@@ -27,7 +28,7 @@ class MotionWindow:
             if self.timer and self.ticket == ticket:
                 self.halt("phase4_watchdog")
 
-    def step(self, ticket, safe):
+    def step(self, ticket, safe, native_guard=None):
         if os.getenv("ROVER_PHASE4_LIVE") != "1":
             raise PermissionError("live navigation disabled on PL")
         # Only the local task executor creates the short-lived, single-use
@@ -44,12 +45,15 @@ class MotionWindow:
             or self.owner not in (None, doc["run_id"])
             or code not in ("L", "R", "F", "S")
             or not 0 <= time.monotonic() - doc["issued"] <= 0.15
+            or (doc.get("native_session") and native_guard is None)
+            or (native_guard is not None and not native_guard(doc))
             or not safe()
         ):
             self.halt("phase4_interlock")
             raise ValueError("expired or unsafe navigation request")
         if self.timer:
             self.timer.cancel()
+        self.active_native = doc if code!="S" and doc.get("native_session") else None
         self.ticket = ticket
         self.owner = doc["run_id"]
         self.deadline = time.monotonic() + 0.30

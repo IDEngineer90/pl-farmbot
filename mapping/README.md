@@ -143,7 +143,7 @@ sudo ldconfig
 
 The standalone GUI records a database. It does not publish the synchronized base pose and occupancy grid consumed by [Phase 4](../README_PHASE4.md#indoor-rtab-map). The PL-owned depth-only worker and the ROS 2 adapter are separate paths. Do not start either alongside this direct-camera procedure.
 
-Before autonomous operation, implement a single camera owner serving both tracking and obstacle detection. Calibrate the parked wrist-to-base transform, validate a timestamped grid and base pose in the same frame, reject stale tracking and jumps, and measure translation, turn and restart errors against independent references. Keep live dispatch disabled throughout commissioning. An exported image or camera pose cannot authorize a drive.
+The [native shared-camera bridge](NATIVE.md) adds a separate, opt-in PL-owned path for tracking and obstacle detection. Calibrate the parked wrist-to-base transform, validate a timestamped grid and base pose in the same frame, reject stale tracking and jumps, and measure translation, turn and restart errors against independent references. Keep live dispatch disabled throughout commissioning. An exported image or camera pose cannot authorize a drive.
 
 For future UM982 work, measure the antenna baseline and offsets, verify time synchronization, RTK corrections and heading quality, then calibrate the local map against surveyed references. GPS inventory tags can be stored separately. For graph optimization with GPS priors, plan a compatible optimizer such as g2o or GTSAM and a timestamped GPS input with realistic uncertainties. Installing an optimizer alone does not connect GPS to the desktop application.
 

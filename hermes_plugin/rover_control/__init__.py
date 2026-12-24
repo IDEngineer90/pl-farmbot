@@ -4,7 +4,7 @@
 
 from .schemas import TOOL_SCHEMAS
 from . import tools as tool_impl
-from . import advanced_tools, autonomy_tools, mapping_tools
+from . import advanced_tools, autonomy_tools
 
 
 def register(ctx):
@@ -12,8 +12,7 @@ def register(ctx):
         handler = (
             getattr(tool_impl, name, None)
             or getattr(advanced_tools, name, None)
-            or getattr(autonomy_tools, name, None)
-            or getattr(mapping_tools, name)
+            or getattr(autonomy_tools, name)
         )
         ctx.register_tool(
             name=name,

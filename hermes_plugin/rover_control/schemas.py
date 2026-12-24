@@ -907,21 +907,43 @@ _operator_schema("arm_move_cartesian_line","Preview sampled flange line, fixed c
 _operator_schema("robot_auto_approve","Check local operator grant, commissioned inputs, envelope and lease. Does not grant authority or dispatch. Routes rechecked continuously during a run.",
     {"plan_id":_F4_ID,"control_token":_TOKEN},("plan_id","control_token"))
 _operator_schema("robot_plan_task","Preview a tree with node=sequence/fallback and children, retry with child and max_attempts 1-3, condition with check or skill with skill and parameters. Physical goto_pose requires goal {x_m,y_m,yaw_deg}.",
-    {"goal":{"type":"string","minLength":1,"maxLength":500},"tree":{"type":"object"}},("goal","tree"))
+    {"goal":{"type":"string","minLength":1,"maxLength":500},"tree":{"type":"object"},"exploration_id":_F4_ID},("goal","tree"))
 _operator_schema("robot_execute_task","Dry run simulates leaves and conditions. Live requires operator confirmation. Base motion additionally requires independent task review, lease and enabled local controller.",
     {"task_plan_id":_F4_ID,"dry_run":{"type":"boolean","default":True},
      "operator_confirmed":_EXECUTE["operator_confirmed"],"control_token":_TOKEN},("task_plan_id",))
 _operator_schema("robot_get_task_progress","Read task status, evidence and navigation progress. Omit run_id to list recent runs.",{"run_id":_F4_ID})
 _operator_schema("robot_cancel_task","Request cancellation, sending a stop for active physical runs. Stop acknowledgment cannot verify standstill.",{"run_id":_F4_ID},("run_id",))
 
-# Mapping lifecycle (mapping/worker.cpp subprocess). Read-only camera use;
-# no motion. robot_mapping_load/robot_relocalize are honest "not
-# supported yet" stubs - the worker has no load/localization mode.
-_operator_schema("robot_mapping_status","Read the mapping worker's live status (tracking/waiting/lost/stopped), subprocess liveness and staleness. Diagnostic only; cannot authorize navigation.",{})
-_operator_schema("robot_mapping_start","Launch the standalone depth-only mapping worker against a NEW database path. Requires the arm/carriage at its commissioned park pose and explicit operator confirmation. Refuses if a worker is already running or the database already exists.",
-    {"db_path":{"type":"string","minLength":1},"operator_confirmed":{"type":"boolean","default":False,
-        "description":"True ONLY after a human confirms the arm is parked and starting a new mapping session now is intended."}},("db_path","operator_confirmed"))
-_operator_schema("robot_mapping_stop","Stop the mapping worker cleanly (removes the capture marker, waits for it to exit, force-kills only past a timeout). Safe to call even if nothing is running.",{})
-_operator_schema("robot_mapping_save","Stop the mapping worker and confirm its database was actually written (database_saved in the final status). The worker only persists on a clean exit; there is no separate mid-session save.",{})
-_operator_schema("robot_mapping_load","Reports supported:false - mapping/worker.cpp cannot yet load an existing database or run in localization-only mode. Call anyway to get the explanation, not an error.",{})
-_operator_schema("robot_relocalize","Reports supported:false - depends on robot_mapping_load's missing localization mode, not implemented in the worker yet.",{})
+_operator_schema("robot_navigation_readiness","Diagnose native indoor mapping, motion limits, battery, lease and swept depth. Never commands hardware.",{})
+_operator_schema("robot_plan_continuous_exploration","Preview one bounded multi-view navigation mission. Auto prefers frontiers then unvisited free viewpoints. No motion. Local AUTHORIZE SURVEY review and robot_execute_task required.",{
+    "mode":{"type":"string","enum":["auto","frontier","patrol"],"default":"auto"},
+    "range_m":{"type":"number","minimum":0.5,"maximum":5,"default":1.5},
+    "max_viewpoints":{"type":"integer","minimum":1,"maximum":20,"default":3}})
+from .survey_schemas import TOOLS as SURVEY_TOOLS
+TOOL_SCHEMAS.update(SURVEY_TOOLS)
+_operator_schema("robot_mapping_status","Read native RTAB-Map position, distance, tracking age and depth sweep diagnostics. No motion.",{},())
+
+for _name, _operation in (
+    ("robot_mapping_start", "Start a new native map in a new database"),
+    ("robot_mapping_extend", "Back up and extend a closed map with verified=false. Requires a global visual match and clean stop to commit"),
+    ("robot_mapping_load", "Start localization on a working copy of a closed map"),
+    ("robot_relocalize", "Acquire a fresh localization from a closed map after stopping the prior session"),
+):
+    _operator_schema(_name, _operation + ". Requires stationary base, operator-confirmed parked camera and matching map ID. Does not drive.",
+        {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
+        ("name","park_confirmed"))
+_operator_schema("robot_mapping_stop","Request clean shutdown of the named native session while stationary. Wait for closure before copying.",
+                 {"native_session":_F4_ID,"control_token":_TOKEN},("native_session",))
+_operator_schema("robot_mapping_save","Copy a closed native database to a fresh archive name. Never overwrites.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("name","archive"))
+
+_operator_schema("robot_mapping_backup","Back up closed map name to an unused archive name.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("name","archive"))
+_operator_schema("robot_mapping_restore","Restore archive to a fresh name. Existing maps are preserved.",
+                 {"name":_NAME,"archive":_NAME,"control_token":_TOKEN},("archive","name"))
+_operator_schema("robot_mapping_merge","Append the overlapping incoming map to a copy of name. Output must be a new name. Offline and potentially slow.",
+                 {"name":_NAME,"incoming":_NAME,"output":_NAME,"control_token":_TOKEN},("name","incoming","output"))
+_operator_schema("robot_mapping_sessions","List persisted session IDs, node counts, timestamps and connections in a closed map.",
+                 {"name":_NAME},("name",))
+_operator_schema("robot_mapping_changes","Compare a session (default latest) with earlier sessions in the same closed map. Estimates only.",
+                 {"name":_NAME,"session_id":{"type":"integer","minimum":0}},("name",))

@@ -1,6 +1,7 @@
 {
   "verified": false,
   "allow_live_dispatch": false,
+  "allow_continuous_navigation": false,
   "reviewed_by": "",
   "expires_utc": "",
   "map_id": "",

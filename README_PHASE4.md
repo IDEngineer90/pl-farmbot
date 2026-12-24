@@ -64,6 +64,10 @@ GNSS supplies position and heading only. Outdoor driving also requires a separat
 
 **Working Pi desktop setup** — Follow the [standalone D435 guide](mapping/README.md) for the reported Raspberry Pi 5 setup using IR and depth at 640 × 480, 30 Hz, without an IMU or ROS. Run `bash mapping/check_d435_rtabmap.sh --power` to check the Pi during mapping. Close all camera owners before running the full check or using `--launch`. The GUI owns the D435 directly and cannot run alongside PL3.7.py on the same camera. Its database alone does not supply live navigation data.
 
+#### Native Pi bridge with PL owning the camera
+
+See [native mapping and surveys](mapping/NATIVE.md) for the opt-in shared IR and depth worker, swept-volume checks, database management and supervised exploration. Build and test with `bash mapping/check_native.sh`. Keep the desktop GUI closed and live dispatch disabled. Native mode requires its own calibrated profile. The standalone GUI, legacy depth feed, ROS 2 and native producer are separate workflows.
+
 #### ROS 2 integration with PL owning the camera
 
 Use source rtabmap. No GNSS initialization is required. The ROS 2 adapter consumes a live RTAB-Map OccupancyGrid and the matching timestamped transform from the configured map frame to base_link. Supply measured position_error_m, frame, base_frame and topic. Use an axis-aligned rolling grid at most 256 by 256, a synchronized clock, and a unique map_id. Only occupancy value 0 is free. Missing TF, stale data and misaligned frames stop verification. Map and pose timestamps must match. A measured fixed error bound is a commissioning input, not online SLAM covariance. Stop on tracking loss or relocalization and invalidate the map after a coordinate discontinuity.
