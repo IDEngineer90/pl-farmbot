@@ -29,8 +29,10 @@ class MotionWindow:
                 self.halt("phase4_watchdog")
 
     def step(self, ticket, safe, native_guard=None):
-        if os.getenv("ROVER_PHASE4_LIVE") != "1":
-            raise PermissionError("live navigation disabled on PL")
+        normal = os.getenv("ROVER_PHASE4_LIVE") == "1"
+        survey = os.getenv("ROVER_FIRST_MAP_LIVE") == "1"
+        if normal == survey:
+            raise PermissionError("select exactly one reviewed PL motion mode")
         # Only the local task executor creates the short-lived, single-use
         # ticket. The HTTP caller cannot supply motor commands or duration.
         path = runtime() / "motion_ticket.json"
@@ -39,8 +41,11 @@ class MotionWindow:
             raise ValueError("invalid motion ticket")
         path.unlink()
         code = doc["code"]
+        first = doc.get("first_map") is True
         if (
-            (self.owner and time.monotonic() >= self.deadline)
+            first != survey
+            or (first and (not doc.get("native_session") or native_guard is None))
+            or (self.owner and time.monotonic() >= self.deadline)
             or self.epoch != doc["epoch"]
             or self.owner not in (None, doc["run_id"])
             or code not in ("L", "R", "F", "S")
