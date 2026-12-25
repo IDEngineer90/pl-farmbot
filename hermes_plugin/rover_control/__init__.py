@@ -10,7 +10,7 @@ from . import tools as tool_impl
 from . import semantic_tools
 from robot_memory_tools import TOOLS as MEMORY_TOOLS, handler as memory_handler
 
-from . import advanced_tools, autonomy_tools, scan_tools, training_tools
+from . import advanced_tools, autonomy_tools, scan_tools, training_tools, first_map_tools
 
 TOOL_SCHEMAS.update(MEMORY_TOOLS)
 TOOL_SCHEMAS.update(scan_tools.TOOLS)
@@ -43,6 +43,7 @@ def register(ctx):
                 or getattr(tool_impl, name, None)
                 or getattr(advanced_tools, name, None)
                 or getattr(autonomy_tools, name, None)
+                or getattr(first_map_tools, name, None)
                 or getattr(scan_tools, name)
             )
         )
