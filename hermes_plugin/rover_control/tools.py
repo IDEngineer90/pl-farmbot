@@ -1356,6 +1356,25 @@ def _spatial_config():
 
 
 @_arm_serial_transaction
+def arm_get_camera_pose(args, **kw):
+    """Diagnostic optical-camera pose; no motion and no new serial owner."""
+    try:
+        from arm_camera_pose import read_camera_pose
+        if not _PROJECT_DIR:
+            raise ValueError("ROVER_PROJECT_DIR required")
+        # Lock out other cooperating action owners while bracketing readback.
+        # No control token is needed for this read-only diagnostic.
+        with ops.action_lock():
+            result = read_camera_pose(
+                _PROJECT_DIR, ops.ROOT, _checked_snapshot,
+                lambda: _bridge_call_require_ack({"cmd": "get_status"}),
+            )
+        return _ok(result)
+    except Exception as e:
+        return _error(str(e))
+
+
+@_arm_serial_transaction
 def arm_get_tcp_pose(args, **kw):
     try:
         from ar4_pose_math import rotation_from_pose

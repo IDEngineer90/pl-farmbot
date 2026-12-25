@@ -773,6 +773,8 @@ TOOL_SCHEMAS = {
     },
 }
 
+TOOL_SCHEMAS["arm_get_camera_pose"] = {"name":"arm_get_camera_pose","description":"Read-only camera optical origin and body roll/pitch/yaw from the saved navigation park and live calibrated arm/carriage readback. Parked geometry may be provisional; off-park requires reviewed reference and hand-eye digests, and changed carriage axes require a measured model. Keep base and arm stationary. Does not move, update mapping, or authorize navigation.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":False}}
+
 TOOL_SCHEMAS["arm_get_tcp_pose"] = {"name":"arm_get_tcp_pose","description":"Read calibrated TCP in AR4 base frame. No motion.","parameters":{"type":"object","properties":{},"required":[]}}
 
 TOOL_SCHEMAS["arm_get_object_relative_pose"] = {"name":"arm_get_object_relative_pose","description":"Capture fresh stationary wrist RGB-D, request object pixels from configured vision service, calculate object position relative to TCP. Diagnostic only; no motion. Keep arm, platform and carriage stationary.","parameters":{"type":"object","properties":{"object":{"type":"string"}},"required":["object"]}}
