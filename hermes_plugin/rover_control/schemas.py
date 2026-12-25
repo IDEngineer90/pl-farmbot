@@ -921,6 +921,12 @@ _operator_schema("robot_plan_continuous_exploration","Preview one bounded multi-
     "max_viewpoints":{"type":"integer","minimum":1,"maximum":20,"default":3}})
 from .survey_schemas import TOOLS as SURVEY_TOOLS
 TOOL_SCHEMAS.update(SURVEY_TOOLS)
+_operator_schema("robot_first_map_readiness","Read first-map commissioning and live sweep blockers. Never grants movement.",{},())
+_operator_schema("robot_plan_first_map","Preview a bounded first-map survey on an actively recording unverified new native map. Requires reviewed geometry, lease, parked arm and fresh swept-volume evidence. No motion; local AUTHORIZE FIRST MAP review required.",{},())
+_operator_schema("robot_execute_first_map","Execute only an independently reviewed first-map plan with explicit operator confirmation and matching lease. Pi selects bounded depth-cleared pulses and stops on any fault. No existing map required. Does not verify a saved map.",
+    {"plan_id":_F4_ID,"operator_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},("plan_id","operator_confirmed","control_token"))
+_operator_schema("robot_get_first_map_progress","Read first-map survey progress and estimated motion observations; not independently calibrated.",{"run_id":_F4_ID},("run_id",))
+_operator_schema("robot_cancel_first_map","Cancel matching active first-map survey and request platform stop. No automatic restart.",{"run_id":_F4_ID},("run_id",))
 _operator_schema("robot_mapping_status","Read mode, tracking, depth sweep and saved-map availability. A tracking fault never requests mapping.",{},())
 
 for _name in ("robot_mapping_start", "robot_mapping_load", "robot_relocalize"):
