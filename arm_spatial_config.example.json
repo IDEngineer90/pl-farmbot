@@ -6,5 +6,16 @@
     0,
     0,
     0
-  ]
+  ],
+  "camera_pose": {
+    "reference_verified": false,
+    "reference_sha256": "",
+    "handeye_verified": false,
+    "handeye_sha256": "",
+    "carriage": {
+      "verified": false,
+      "flange_pose_relative_to_carriage": false,
+      "body_m_per_unit": {}
+    }
+  }
 }

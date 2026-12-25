@@ -127,6 +127,7 @@ provides_tools:
   - arm_gripper_open
   - arm_gripper_close
   - arm_get_tcp_pose
+  - arm_get_camera_pose
   - arm_get_object_relative_pose
   - arm_generate_grasp_candidates
   - arm_move_joint_absolute
