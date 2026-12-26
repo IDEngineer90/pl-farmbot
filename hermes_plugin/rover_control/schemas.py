@@ -940,12 +940,15 @@ for _name in ("robot_mapping_start", "robot_mapping_load", "robot_relocalize"):
         ("park_confirmed",))
 
 for _name, _operation in (
-    ("robot_mapping_create", "Explicit first survey only. Create an unused map after clean shutdown"),
+    ("robot_mapping_create", "Explicit first survey only. Create an unused map after clean shutdown. commissioning=true records a stationary camera-only database, not a navigation map; requires drives_isolated=true (all actuators physically isolated, arm mechanically secured). Never infer these operator confirmations"),
     ("robot_mapping_extend", "Explicitly extend a closed map after confirmed changes or new coverage needs. Requires verified=false, a backup and a global visual match"),
 ):
     _operator_schema(_name, _operation + ". Only after the operator requests mapping and confirms the parked camera and stopped platform. Never use as localization recovery.",
         {"name":_NAME, "park_confirmed":{"type":"boolean","const":True},
-         "mapping_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},
+         "mapping_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN,
+         **({"commissioning":{"type":"boolean","description":"Stationary camera-only commissioning; never enables navigation"},
+             "drives_isolated":{"type":"boolean","const":True,"description":"Operator confirms all actuators physically isolated and arm secured, only for commissioning"}}
+            if _name == "robot_mapping_create" else {})},
         ("name","park_confirmed","mapping_confirmed"))
 _operator_schema("robot_mapping_stop","Request clean shutdown of the named native session while stationary. Wait for closure before copying.",
                  {"native_session":_F4_ID,"control_token":_TOKEN},("native_session",))
