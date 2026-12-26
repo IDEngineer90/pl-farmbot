@@ -15,9 +15,11 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
+from collections import deque
 from pathlib import Path
 
-from ar4_v8_client import AR4RobotV8
+from ar4_v8_client import AR4RobotV8, external_move_timeout
 
 
 def _robot_pos(j, pose):
@@ -146,6 +148,8 @@ class EncoderLoopModeTests(unittest.TestCase):
         self.robot.move_joint_angles(1, 2, 7, 4, 5, 6)
         self.assertEqual(self.sent[-1]["j"], [1, 2, 7, 4, 5, 6, 12.5, 3.0, 7.0])
         self.assertEqual(self.sent[-1]["loop_mode"], "111111")
+        self.robot._read_typed_reply = lambda *a: _robot_pos(
+            [1, 2, 3, 4, 5, 6], [0] * 6 + [2, 3, 4])
         self.robot.move_ext_axes(2, 3, 4)
         self.assertEqual(self.sent[-1]["loop_mode"], "111111")
         self.robot.move_cartesian(100, 0, 200, 0, 0, 0)
@@ -201,6 +205,113 @@ class EncoderLoopModeTests(unittest.TestCase):
                 self.robot.send_json({"cmd": cmd})
         self.assertEqual(len(self.sent), before)
 
+
+class _QueuedSerial:
+    def __init__(self, replies):
+        self.is_open = True
+        self.timeout = 120
+        self.lines = deque(json.dumps(reply).encode() + b"\n" for reply in replies)
+    def readline(self):
+        return self.lines.popleft() if self.lines else b""
+
+
+class SerialRecoveryTests(unittest.TestCase):
+    IDENTITY = {"FirmwareVersion": "8.1", "RobotModel": "AR4", "Configured": True}
+    POSITION = _robot_pos([0.0, -19.998, 20.007, 0.01, -5.009, 0.023],
+                          [223.368, -0.001, 459.918, 0.025, 85, 0.026, 0, 320, 0])
+
+    def robot(self, replies):
+        robot = AR4RobotV8(port="COM_TEST")
+        robot.serial_connection = _QueuedSerial(replies)
+        self.sent = []
+        robot.send = lambda line: self.sent.append(json.loads(line))
+        return robot
+
+    def test_logged_stale_position_not_confused_with_version(self):
+        robot = self.robot([self.POSITION, self.IDENTITY])
+        robot._serial_sync_required = True
+        self.assertEqual(robot.hello(), self.IDENTITY)
+        self.assertEqual(self.sent, [{"cmd": "hello"}])
+        self.assertFalse(robot.serial_sync_required)
+        self.assertTrue(robot.serial_prepare_required)
+        robot.mark_serial_prepared()
+        self.assertFalse(robot.serial_prepare_required)
+        self.assertEqual(robot.serial_connection.timeout, 120)
+
+    def test_handshake_never_discards_stop_flag_or_error(self):
+        for reply in (dict(self.POSITION, flag="EB"), {"msg": "error", "code": "E"}):
+            with self.subTest(reply=reply):
+                robot = self.robot([reply, self.IDENTITY])
+                with self.assertRaises(RuntimeError):
+                    robot.hello()
+                self.assertTrue(robot.serial_sync_required)
+                self.assertEqual(len(robot.serial_connection.lines), 1)
+                self.assertEqual(robot.serial_connection.timeout, 120)
+                self.assertEqual(self.sent, [{"cmd": "hello"}])
+
+    def test_handshake_deadline_no_repeat_or_motion(self):
+        robot = self.robot([self.POSITION])
+        with patch("ar4_v8_client.time.monotonic", side_effect=[0, 0, 6]):
+            with self.assertRaises(TimeoutError):
+                robot.hello()
+        self.assertTrue(robot.serial_sync_required)
+        self.assertEqual(robot.serial_connection.timeout, 120)
+        self.assertEqual(self.sent, [{"cmd": "hello"}])
+        with self.assertRaises(RuntimeError):
+            robot.get_position()
+        with self.assertRaises(RuntimeError):
+            robot.send_joint_targets([0] * 6, [0] * 3)
+        self.assertEqual(self.sent, [{"cmd": "hello"}])
+
+    def test_external_default_and_slow_budget(self):
+        with patch.dict("os.environ", {"ARM_EXT_MOVE_TIMEOUT_AT_25_S": "120"}):
+            self.assertEqual(external_move_timeout(25), 120)
+            self.assertEqual(external_move_timeout(5), 600)
+            self.assertEqual(external_move_timeout(1), 600)
+            self.assertEqual(external_move_timeout(100), 120)
+        with patch.dict("os.environ", {"ARM_EXT_MOVE_TIMEOUT_AT_25_S": "180"}):
+            self.assertEqual(external_move_timeout(25), 180)
+        with self.assertRaises(ValueError):
+            external_move_timeout(0)
+
+    def test_external_completion_matches_targets_at_default_speed(self):
+        robot = self.robot([self.POSITION])
+        robot.get_joints = lambda: self.POSITION["j"]
+        self.assertEqual(robot.move_ext_axes(0, 320, 0), self.POSITION)
+        self.assertEqual(self.sent[0]["spd"], 25)
+        self.assertEqual(self.sent[0]["j"], self.POSITION["j"] + [0, 320, 0])
+        self.assertFalse(robot.serial_sync_required)
+        self.assertEqual(robot.serial_connection.timeout, 120)
+
+    def test_external_timeout_blocks_position_and_motion_until_identity(self):
+        robot = self.robot([])
+        robot.get_joints = lambda: self.POSITION["j"]
+        with patch.dict("os.environ", {"ARM_EXT_MOVE_TIMEOUT_AT_25_S": "120"}):
+            with patch("ar4_v8_client.time.monotonic", side_effect=[0, 601]):
+                self.assertIsNone(robot.move_ext_axes(0, 320, 0, speed=5))
+        self.assertTrue(robot.serial_sync_required)
+        self.assertTrue(robot.serial_prepare_required)
+        with self.assertRaises(RuntimeError):
+            robot.mark_serial_prepared()
+        self.assertEqual(len(self.sent), 1)
+        with self.assertRaises(RuntimeError):
+            robot.get_position()
+        with self.assertRaises(RuntimeError):
+            robot.move_ext_axes(0, 320, 0)
+        self.assertEqual(len(self.sent), 1)
+        robot.serial_connection.lines.extend(
+            json.dumps(reply).encode() + b"\n" for reply in [self.POSITION, self.IDENTITY])
+        self.assertEqual(robot.hello(), self.IDENTITY)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_external_wrong_target_is_not_success(self):
+        mismatched = dict(self.POSITION, pose=self.POSITION["pose"][:6] + [0, 100, 0])
+        robot = self.robot([mismatched])
+        robot.get_joints = lambda: self.POSITION["j"]
+        with self.assertRaises(RuntimeError):
+            robot.move_ext_axes(0, 320, 0)
+        self.assertTrue(robot.serial_sync_required)
+        self.assertEqual(len(self.sent), 1)
 
 if __name__ == "__main__":
     unittest.main()
