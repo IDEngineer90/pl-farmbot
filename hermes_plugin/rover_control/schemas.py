@@ -511,7 +511,10 @@ TOOL_SCHEMAS = {
             "outside [0, axisLimPos] for that axis - this bound comes "
             "from this robot's saved config and is a loose sanity check, "
             "not independently bench-confirmed; the firmware's own limit "
-            "switches are the real guard."
+            "switches are the real guard. Default speed is 25 percent, "
+            "only use an operator-approved speed and path. Timeout or "
+            "unconfirmed completion requires inspection; do not retry "
+            "the move or automatically initiate homing."
         ),
         "parameters": {
             "type": "object",
@@ -563,8 +566,10 @@ TOOL_SCHEMAS = {
             "fixed collision-safe order) and can take several minutes. "
             "Calibration is invalidated automatically by a disconnect, "
             "maintenance mode, a physical E-stop, or a failed move - "
-            "re-run this (from the start) whenever arm_get_status shows "
-            "anything other than READY."
+            "after a failed or timed-out move, stop and inspect the "
+            "robot first. Do not automatically retry or home. Run "
+            "non-motion initialization only after verified standstill; "
+            "physical calibration requires fresh human confirmation."
         ),
         "parameters": {
             "type": "object",
