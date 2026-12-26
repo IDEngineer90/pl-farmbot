@@ -37,26 +37,32 @@ def commissioning_database(root, name):
 
 
 def commissioning_epoch(status, cfg):
-    """Read-only PL admission. Operator must separately isolate all actuators."""
-    if (
-        status.get("msg") != "status"
-        or status.get("native_rgbd") is not True
-        or status.get("mode") != "MANUAL"
-        or status.get("last_cmd") != "S"
-        or status.get("phase4_live") is not False
-        or status.get("first_map_live") is not False
-        or status.get("drive_pending") is not False
-        or status.get("metric_active") is not False
-        or status.get("maintenance_mode") is not False
-        or status.get("obstacle_tripped") is not False
-        or "scan_hold" not in status
-        or status["scan_hold"] is not None
-        or status.get("camera_serial") != cfg["camera_serial"]
-        or not isinstance(status.get("motion_epoch"), str)
-        or not status["motion_epoch"]
-    ):
-        raise ValueError("commissioning requires stopped native PL, no live dispatch or scan hold, and matching camera")
-    return status["motion_epoch"]
+    """Read-only PL admission. Operator must separately isolate all actuators.
+
+    PL's obstacle event latches a previous interrupted drive even after the
+    camera sectors become clear. Stationary diagnostics neither acknowledge
+    nor clear that latch; bind its current value alongside the motion epoch.
+    """
+    expected = dict(
+        msg="status", native_rgbd=True, mode="MANUAL", last_cmd="S",
+        phase4_live=False, first_map_live=False, drive_pending=False,
+        metric_active=False, maintenance_mode=False, scan_hold=None,
+        camera_serial=cfg["camera_serial"],
+    )
+    failed = []
+    for key, value in expected.items():
+        if key not in status or (
+            status[key] is not value if value is None or type(value) is bool
+            else status[key] != value
+        ):
+            failed.append(key)
+    if type(status.get("obstacle_tripped")) is not bool:
+        failed.append("obstacle_tripped")
+    if not isinstance(status.get("motion_epoch"), str) or not status["motion_epoch"]:
+        failed.append("motion_epoch")
+    if failed:
+        raise ValueError("stationary commissioning admission failed: " + ", ".join(failed))
+    return status["motion_epoch"], status["obstacle_tripped"]
 
 
 def read_commissioning_epoch(cfg):
@@ -75,7 +81,7 @@ def require_commissioning_stationary(cfg, epoch, root):
         or (root / "arm_scan_hold.json").exists()
         or read_config() != cfg
     ):
-        raise ValueError("commissioning interrupted: motion epoch, arm scan hold or configuration changed")
+        raise ValueError("commissioning interrupted: motion epoch, obstacle latch, arm scan hold or configuration changed")
 
 
 def check_request(cfg, db, mode, mapping_confirmed, *, drives_isolated=False):
@@ -319,7 +325,11 @@ class CommissioningTracker:
 
 def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False, *, stationary_epoch=None):
     commissioning = mode == COMMISSIONING_MODE
-    if commissioning and not stationary_epoch:
+    if commissioning and (
+        not isinstance(stationary_epoch, tuple) or len(stationary_epoch) != 2
+        or not isinstance(stationary_epoch[0], str) or not stationary_epoch[0]
+        or type(stationary_epoch[1]) is not bool
+    ):
         raise ValueError("missing stationary commissioning admission")
     tracker = CommissioningTracker(cfg, token) if commissioning else Tracker(cfg, token, mode)
     last_guard = 0.0
@@ -373,6 +383,7 @@ def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False, *, 
                 if frame != last_track and session:
                     if commissioning:
                         pose = tracker.snapshot(packet, time.time())
+                        pose["obstacle_tripped_at_start"] = stationary_epoch[1]
                     else:
                         data, pose = tracker.snapshot(packet, time.time())
                     if pose["camera_session"] != session or read_config() != cfg:
@@ -417,7 +428,10 @@ def run(
                 stationary_epoch = read_commissioning_epoch(cfg)
                 require_commissioning_stationary(cfg, stationary_epoch, root)
                 db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                receipt = dict(commissioning_database=str(db), coordinate_frame="camera_reference")
+                receipt = dict(
+                    commissioning_database=str(db), coordinate_frame="camera_reference",
+                    obstacle_tripped_at_start=stationary_epoch[1],
+                )
             with ExitStack() as stack:
                 if mode == DEFAULT_MODE:
                     clone = (
