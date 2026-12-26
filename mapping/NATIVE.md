@@ -39,7 +39,7 @@ cmake --build build/mapping --target pl_rgbd_worker --parallel 2
 
 ## Configure for a stationary bench
 
-1. Back up the existing configuration. Use [localization.native.example.json](localization.native.example.json) as a template for the project's localization_config.json. Keep both verification fields false. Missing measurements block startup. Do not substitute nominal dimensions or a guessed pose.
+1. Back up the existing configuration. Use [localization.native.example.json](localization.native.example.json) as a template for the project's localization_config.json. Keep both verification fields false. Missing measurements block calibrated operational mapping and localization. For a camera-only diagnostic recording with incomplete measurements, use the separate stationary commissioning mode below. Do not substitute nominal dimensions or a guessed pose.
 2. Enter the complete left D435 serial and the fixed parked transform. R_body_camera rotates optical vectors (right, down, forward) into base axes (forward, left, up). t_body_camera_m is the optical center in metres relative to the base turning center at ground level. Include the J6 and carriage offsets. The transform goes into the RTAB-Map camera model exactly once. Use a measured upper bound on horizontal localization error for position_error_m. A changed wrist position invalidates the calibration.
 3. Enter positive distances to the outermost front, rear and lateral edges from that center, maximum height including attachments, permitted floor residual and measured stopping margin. The latter must cover sensing age, processing time, actual track braking and coast with the intended load. Verify the circular footprint in navigation_config.json encloses the full parked rectangle. Test on a measured level surface.
 4. Use a unique map_id for every new frame. It must match the database filename without .db. Never reuse a name after changing the coordinate origin. Check a desktop database's coordinate axes, scale, camera mount and orientation independently before considering it for navigation. Relocalization requires recent accepted visual matches. Ambiguous aisles can still produce wrong matches.
@@ -50,11 +50,76 @@ cd /home/pi/Desktop/PL
 export ROVER_PROJECT_DIR="$PWD"
 export ROVER_RUNTIME_DIR="$PWD/.robot_runtime"
 export ROVER_RTAB_RGBD=1
-unset ROVER_PHASE4_LIVE ROVER_GNSS_VO ROVER_RTAB_FEED
+unset ROVER_PHASE4_LIVE ROVER_FIRST_MAP_LIVE ROVER_GNSS_VO ROVER_RTAB_FEED
 .venv/bin/python PL3.7.py
 ```
 
 In another terminal in the same checkout, use the same runtime paths. The optional ROVER_MAPPING_RUNTIME must match across all processes. It defaults to a private per-user directory on /dev/shm. The supervisor owns capture.enabled. Do not manually create the marker.
+
+### Stationary camera-only commissioning (before geometry calibration)
+
+This is a separate diagnostic mode for cases where the D435 and native worker
+are installed but `position_error_m`, `sweep.floor_tolerance_m` or the
+camera-to-body transform are not yet measured. It does not change any
+configuration or verification flag. Both localization and sweep `verified`
+must remain false; specify the actual D435 serial and configured map ID.
+
+**Before starting:** physically secure the arm and carriage in the selected
+park pose, establish actual standstill, and use the hardware's approved
+isolation procedure for *all* actuators (including auxiliary drives). Keep
+the Pi and camera powered. Do not remove holding power from an unsupported
+arm. No arm motion, platform motion, homing or mission resume during this
+test. The software only checks PL's reported state; it cannot prove physical
+isolation. PL must report native RGB-D, MANUAL, last command S, both live
+dispatch flags false, matching camera serial, and no pending motion, metric
+move, maintenance, obstacle trip or scan hold. Do not disable obstacle checks
+to meet these conditions.
+
+After these checks and explicit local operator confirmation, either ask
+Hermes to call:
+
+```json
+{"name":"warehouse","park_confirmed":true,"mapping_confirmed":true,"commissioning":true,"drives_isolated":true}
+```
+
+using `robot_mapping_create` (include the current control token if a lease
+is held), or start from the local Pi console instead:
+
+```bash
+cd /home/pi/Desktop/PL
+export ROVER_PROJECT_DIR="$PWD"
+export ROVER_RUNTIME_DIR="$PWD/.robot_runtime"
+.venv/bin/python -m mapping.live commissioning "$ROVER_RUNTIME_DIR/rtabmap/commissioning/warehouse.db" --park-confirmed --confirm-mapping --drives-isolated
+```
+
+Do not run both. Inspect `robot_mapping_status` or
+`.robot_runtime/mapping_status.json` and wait for fresh camera tracking.
+Stop by requesting `robot_mapping_stop` with the active native session ID
+(or Ctrl+C in the local console method). Wait for `closed=true` and
+`committed=true`. Check
+`.robot_runtime/rtabmap/commissioning/warehouse.db` with the RTAB-Map
+database viewer after closure. The target must not already exist; preserve
+any existing diagnostic recording rather than overwriting it.
+
+This worker uses standard camera-centred forward/left/up coordinates and
+zero translation, **not** the approximate body transform. The diagnostic
+database represents only what the stationary camera sees. It is not a
+calibrated ground-aligned map; the occupancy grid is not a collision check.
+A dark, featureless, or poorly synchronized scene can prevent tracking or
+a usable grid; in that case the supervisor rejects the recording. The same
+fresh tracking, clean shutdown and SQLite checks apply before committing.
+Loss of PL communication, a changed motion epoch, a scan hold, a changed
+configuration or stale camera data also rejects the recording.
+
+No operational localization, local map, or depth sweep is published (their
+snapshots stay invalid). The status reports camera tracking separately
+from `tracking_ok=false`, `localization_valid=false`, and
+`execution_allowed=false`. The separate directory is excluded from normal
+mapping tools; never copy this database into the operational map directory.
+No first-map movement tickets or autonomous navigation are authorized.
+After inspection, measure and independently validate the geometry and
+accuracy, then follow the separate operational first-survey procedure with
+its own required checks.
 
 ### Ordinary start
 
@@ -101,7 +166,7 @@ Load the updated rover_control plugin on the Pi with the same project and runtim
 | --- | --- |
 | robot_mapping_status | Read default_mode, session mode, mapping_active, tracking, pose and live sweeps. When idle or closed, check map_state and next_action. A stale session has unknown activity. Check closed before reusing a database. |
 | robot_mapping_start | Localize by default with park_confirmed true. PL must report MANUAL, stopped and native RGB-D. The optional name must equal the configured map ID. |
-| robot_mapping_create | First survey only. Example `{"name":"warehouse","park_confirmed":true,"mapping_confirmed":true}`. |
+| robot_mapping_create | Explicit first survey only. With `commissioning=true` and explicit `drives_isolated=true`, record a separate stationary camera-only database as above. |
 | robot_mapping_load / robot_relocalize | Start a new localization session on a working copy. Stop the previous session first. |
 | robot_mapping_stop | Request clean shutdown by native_session. Wait for closure before archiving. |
 | robot_mapping_save | Copy a closed database by name to a new archive in the runtime rtabmap directory. |
