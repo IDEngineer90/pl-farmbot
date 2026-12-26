@@ -1,5 +1,35 @@
 # rover_control Hermes plugin
 
+## AR4 delayed response and carriage recovery
+
+The normal joint and external-axis speed argument defaults to **25 percent**.
+For the navigation parking procedure use speed 25 only after an operator has
+approved the physical workspace, load, order and travel path. A requested
+speed is not a measured safe speed. The external-axis reply budget is 120 s
+at 25 percent by default, scales for lower speeds and is limited to 600 s.
+An operator may set `ARM_EXT_MOVE_TIMEOUT_AT_25_S` (120–600) in the Hermes
+environment using independently measured full-travel times. This is a
+communication deadline, not a safety watchdog or an estimate of standstill.
+
+After an unconfirmed external-axis completion, the serial client refuses
+further ordinary commands and the arm state invalidates calibration. Do not
+retry, automatically home, change firmware version checks, or use reported
+step counts as independent physical position verification. Independently
+stop/inspect the robot. Use the existing control lease and request
+`arm_initialize(operator_confirmed=false)` from its single hardware-owning
+backend. A single typed hello request waits up to 5 s, disregarding only
+well-formed, unflagged robot-position replies (and normal telemetry); errors
+and alarms fail closed. A valid identity is not a calibration proof.
+Initialization preparation may configure parameters but must not physically
+home until separately confirmed. After a backend restart the original
+calibration rules still apply. There are no firmware request IDs, so this
+does not prove arbitrary delayed replies are correlated; inspect failures.
+
+External move success now requires the firmware's six joint readings and
+three external targets to agree within 0.1 of the commanded units. This is
+a reply-consistency check, not proof of physical completion or collision
+clearance. Tests simulate replies and forbid real hardware access.
+
 ## Deploying (on the Pi, where Hermes and PL3.7.py actually run)
 
 1. Copy this whole folder to `~/.hermes/plugins/rover_control/`.
