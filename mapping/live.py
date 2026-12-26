@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from urllib.request import Request, urlopen
 
 import numpy as np
 from localization_producer import publish, runtime, read_config, rtab_snapshot
@@ -22,26 +23,87 @@ from .frame_feed import runtime_dir
 
 DEFAULT_MODE = "localize"
 WRITE_MODES = ("new", "extend")
+COMMISSIONING_MODE = "commissioning"
+RECORD_MODES = (*WRITE_MODES, COMMISSIONING_MODE)
 
 
-def check_request(cfg, db, mode, mapping_confirmed):
+def commissioning_database(root, name):
+    """A camera-only recording is deliberately NOT an operational map."""
+    parent = Path(root) / "rtabmap"
+    folder = parent / "commissioning"
+    if parent.is_symlink() or folder.is_symlink():
+        raise ValueError("refusing linked commissioning map folder")
+    return sessions.database(folder, name)
+
+
+def commissioning_epoch(status, cfg):
+    """Read-only PL admission. Operator must separately isolate all actuators."""
+    if (
+        status.get("msg") != "status"
+        or status.get("native_rgbd") is not True
+        or status.get("mode") != "MANUAL"
+        or status.get("last_cmd") != "S"
+        or status.get("phase4_live") is not False
+        or status.get("first_map_live") is not False
+        or status.get("drive_pending") is not False
+        or status.get("metric_active") is not False
+        or status.get("maintenance_mode") is not False
+        or status.get("obstacle_tripped") is not False
+        or "scan_hold" not in status
+        or status["scan_hold"] is not None
+        or status.get("camera_serial") != cfg["camera_serial"]
+        or not isinstance(status.get("motion_epoch"), str)
+        or not status["motion_epoch"]
+    ):
+        raise ValueError("commissioning requires stopped native PL, no live dispatch or scan hold, and matching camera")
+    return status["motion_epoch"]
+
+
+def read_commissioning_epoch(cfg):
+    request = Request(
+        "http://127.0.0.1:8765/command",
+        data=b'{"cmd":"get_status"}',
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=1) as response:
+        return commissioning_epoch(json.load(response), cfg)
+
+
+def require_commissioning_stationary(cfg, epoch, root):
+    if (
+        read_commissioning_epoch(cfg) != epoch
+        or (root / "arm_scan_hold.json").exists()
+        or read_config() != cfg
+    ):
+        raise ValueError("commissioning interrupted: motion epoch, arm scan hold or configuration changed")
+
+
+def check_request(cfg, db, mode, mapping_confirmed, *, drives_isolated=False):
     """Shared admission for Hermes and direct supervisor starts. Never infer a write."""
-    if mode not in (DEFAULT_MODE, *WRITE_MODES):
+    if mode not in (DEFAULT_MODE, *RECORD_MODES):
         raise ValueError("unknown native mode")
     if db.name != cfg["map_id"] + ".db" or db.is_symlink():
         raise ValueError("database must match configured map_id and use .db")
-    if mode in WRITE_MODES and mapping_confirmed is not True:
+    if mode == COMMISSIONING_MODE:
+        if drives_isolated is not True:
+            raise ValueError("operator must confirm all actuators isolated and arm mechanically secured")
+        if db.absolute() != commissioning_database(runtime(), cfg["map_id"]).absolute():
+            raise ValueError("commissioning requires the separate commissioning database path")
+        validate(cfg, mode)
+    elif drives_isolated is not False or "commissioning" in db.resolve().parent.parts:
+        raise ValueError("commissioning database/confirmation cannot be used for operational mapping")
+    if mode in RECORD_MODES and mapping_confirmed is not True:
         raise ValueError("explicit mapping confirmation required for creation or extension")
     if mode == DEFAULT_MODE and mapping_confirmed is not False:
         raise ValueError("localization does not accept mapping confirmation")
-    if mode in WRITE_MODES and cfg.get("verified") is not False:
+    if mode in RECORD_MODES and cfg.get("verified") is not False:
         raise ValueError("set localization verified=false before creating or extending a map")
     if mode == DEFAULT_MODE and not db.exists():
         raise ValueError(
             "saved map missing, check map_id and restore a backup or explicitly create a first map"
         )
-    sessions.closed(db, fresh=mode == "new")
-    if mode != "new":
+    sessions.closed(db, fresh=mode in ("new", COMMISSIONING_MODE))
+    if mode not in ("new", COMMISSIONING_MODE):
         with sessions.reader(db):
             pass
 
@@ -188,7 +250,24 @@ def publish_pair(root, data, loc):
     )
 
 
-def validate(cfg):
+def validate(cfg, mode=DEFAULT_MODE):
+    if mode == COMMISSIONING_MODE:
+        if (
+            cfg.get("source") != "rtabmap"
+            or cfg.get("adapter") != "native"
+            or not re.fullmatch("[0-9]+", str(cfg.get("camera_serial", "")))
+            or not isinstance(cfg.get("camera_serial"), str)
+            or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,63}", str(cfg.get("map_id", "")))
+            or not isinstance(cfg.get("map_id"), str)
+            or cfg.get("verified") is not False
+            or not isinstance(cfg.get("sweep"), dict)
+            or cfg["sweep"].get("verified") is not False
+        ):
+            raise ValueError("commissioning requires unverified native RTAB-Map and a configured camera/map ID")
+        # Camera-centred x-forward/y-left/z-up coordinates, not a body
+        # calibration. Do not invent an error bound, geometry or floor model.
+        return [str(x) for x in (0, 0, 1, 0, -1, 0, 0, 0, 0, -1, 0, 0)]
+
     if (
         cfg.get("source") != "rtabmap"
         or cfg.get("adapter") != "native"
@@ -205,8 +284,45 @@ def validate(cfg):
     return [str(x) for x in np.column_stack((r, t)).ravel()]
 
 
-def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
-    tracker = Tracker(cfg, token, mode)
+class CommissioningTracker:
+    """Fresh camera-relative observations only; never a navigation pose."""
+    def __init__(self, cfg, token):
+        self.cfg, self.token = cfg, token
+        self.last = None
+
+    def snapshot(self, packet, now):
+        token, camera, n, stamp, grid, fix, res, x, y, w, h, pose, odom, cells = parse(packet)
+        if (
+            token != self.token
+            or not 0 <= now - stamp <= 0.5
+            or not 0 <= stamp - grid <= 1
+            or not 0 <= stamp - fix <= 2
+            or not 0 < res <= 1
+        ):
+            raise ValueError("stale or mismatched commissioning tracking")
+        if self.last and (
+            camera != self.last[0] or n <= self.last[1]
+            or not 0 < stamp - self.last[2] <= 0.75
+        ):
+            raise ValueError("camera changed or tracking gap")
+        self.last = camera, n, stamp
+        # No tracking_ok=True, map_id, base pose or clearance is published.
+        return dict(
+            mode=COMMISSIONING_MODE, name=self.cfg["map_id"],
+            coordinate_frame="camera_reference", native_session=token,
+            camera_session=camera, sequence=n, timestamp=stamp,
+            camera_tracking=True, tracking=True, tracking_ok=False,
+            verified=False, localization_valid=False, execution_allowed=False,
+            observed_grid_cells=int(np.count_nonzero(cells != -1)),
+        )
+
+
+def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False, *, stationary_epoch=None):
+    commissioning = mode == COMMISSIONING_MODE
+    if commissioning and not stationary_epoch:
+        raise ValueError("missing stationary commissioning admission")
+    tracker = CommissioningTracker(cfg, token) if commissioning else Tracker(cfg, token, mode)
+    last_guard = 0.0
     last_scan = last_track = None
     scan_version = None
     started = time.monotonic()
@@ -215,7 +331,11 @@ def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
     while proc.poll() is None:
         if not active.exists() or active.read_text().strip() != token:
             return False
-        if stopping() or (directory / ("stop." + token)).exists():
+        stop_requested = stopping() or (directory / ("stop." + token)).exists()
+        if commissioning and (stop_requested or time.monotonic() - last_guard >= 0.25):
+            require_commissioning_stationary(cfg, stationary_epoch, root)
+            last_guard = time.monotonic()
+        if stop_requested:
             return bool(tracker.last and 0 <= time.time() - tracker.last[2] <= 0.5)
         time.sleep(0.02)
         now = time.time()
@@ -233,27 +353,34 @@ def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
                     raise ValueError("invalid or expired depth feed")
                 session = session_id
                 last_scan = n
-                coverage = clearance.assess(raw, intr, cfg)
-                publish(
-                    root / "depth_sweep.json",
-                    dict(
-                        timestamp=stamp,
-                        native_session=tag,
-                        camera_session=session,
-                        sequence=n,
-                        states=coverage,
-                    ),
-                )
+                if not commissioning:
+                    coverage = clearance.assess(raw, intr, cfg)
+                    publish(
+                        root / "depth_sweep.json",
+                        dict(
+                            timestamp=stamp,
+                            native_session=tag,
+                            camera_session=session,
+                            sequence=n,
+                            states=coverage,
+                        ),
+                    )
         path = directory / "tracking.bin"
         if path.exists():
             packet = path.read_bytes()
             if packet.startswith(b"PLMAP1 " + token.encode() + b" "):
                 frame = int(packet.split(b" ", 4)[3])
                 if frame != last_track and session:
-                    data, pose = tracker.snapshot(packet, time.time())
+                    if commissioning:
+                        pose = tracker.snapshot(packet, time.time())
+                    else:
+                        data, pose = tracker.snapshot(packet, time.time())
                     if pose["camera_session"] != session or read_config() != cfg:
                         raise ValueError("changed camera calibration or session")
-                    publish_pair(root, data, pose)
+                    if commissioning:
+                        publish(root / "mapping_status.json", pose)
+                    else:
+                        publish_pair(root, data, pose)
                     last_track = frame
         if tracker.last and now - tracker.last[2] > 0.5:
             raise ValueError("no fresh tracking")
@@ -263,10 +390,12 @@ def monitor(proc, directory, root, cfg, token, mode, stopping=lambda: False):
 
 
 def run(
-    worker, db, mode=DEFAULT_MODE, stopping=lambda: False, token=None, *, mapping_confirmed=False
+    worker, db, mode=DEFAULT_MODE, stopping=lambda: False, token=None, *, mapping_confirmed=False, drives_isolated=False
 ):
     cfg = read_config()
-    matrix = validate(cfg)
+    matrix = validate(cfg, mode)
+    commissioning = mode == COMMISSIONING_MODE
+    db = Path(db)
     root = runtime()
     directory = runtime_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -282,7 +411,13 @@ def run(
         invalidate(root, "preparing database", token, mode)
         reason = "stopped by operator"
         try:
-            check_request(cfg, db, mode, mapping_confirmed)
+            check_request(cfg, db, mode, mapping_confirmed, drives_isolated=drives_isolated)
+            stationary_epoch = None
+            if commissioning:
+                stationary_epoch = read_commissioning_epoch(cfg)
+                require_commissioning_stationary(cfg, stationary_epoch, root)
+                db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                receipt = dict(commissioning_database=str(db), coordinate_frame="camera_reference")
             with ExitStack() as stack:
                 if mode == DEFAULT_MODE:
                     clone = (
@@ -292,8 +427,10 @@ def run(
                     db = clone
                 elif mode == "extend":
                     db, receipt = stack.enter_context(sessions.extension(db))
-                elif mode == "new":
-                    db, receipt = stack.enter_context(sessions.creation(db))
+                elif mode in ("new", COMMISSIONING_MODE):
+                    db, creation_receipt = stack.enter_context(sessions.creation(db))
+                    creation_receipt.update(receipt)
+                    receipt = creation_receipt
                 if stopping() or read_config() != cfg:
                     raise ValueError("cancelled or changed configuration")
                 with marker.open("x") as f:
@@ -302,10 +439,13 @@ def run(
                 try:
                     invalidate(root, "waiting for tracking", token, mode)
                     proc = subprocess.Popen(
-                        [worker, directory, db, mode, token, cfg["camera_serial"], *matrix],
+                        [worker, directory, db, "new" if commissioning else mode, token, cfg["camera_serial"], *matrix],
                         start_new_session=True,
                     )
-                    clean = monitor(proc, directory, root, cfg, token, mode, stopping)
+                    clean = monitor(
+                        proc, directory, root, cfg, token, mode, stopping,
+                        **({"stationary_epoch": stationary_epoch} if commissioning else {}),
+                    )
                 finally:
                     try:
                         if marker.exists() and marker.read_text().strip() == token:
@@ -319,7 +459,9 @@ def run(
                             code = proc.wait()
                 if code:
                     raise RuntimeError(f"worker failed on close ({code})")
-                if mode in WRITE_MODES and (not clean or read_config() != cfg):
+                if commissioning:
+                    require_commissioning_stationary(cfg, stationary_epoch, root)
+                if mode in RECORD_MODES and (not clean or read_config() != cfg):
                     raise ValueError("mapping discarded without fresh tracking and clean stop")
         except BaseException as exc:
             reason = str(exc) or "interrupted"
@@ -339,6 +481,8 @@ def run(
                     closed=True,
                     timestamp=time.time(),
                     execution_allowed=False,
+                    localization_valid=False,
+                    tracking_ok=False,
                 ),
             )
     return receipt
@@ -350,27 +494,30 @@ def arguments(argv=None):
         "session",
         nargs="*",
         metavar="MODE_OR_DATABASE",
-        help="[localize] [PATH.db] or (new|extend) PATH.db --confirm-mapping",
+        help="[localize] [PATH.db] or (new|extend|commissioning) PATH.db --confirm-mapping",
     )
     p.add_argument(
         "--confirm-mapping",
         action="store_true",
-        help="Authorize this one explicit new or extend request",
+        help="Authorize this one explicit recording request",
     )
+    p.add_argument("--drives-isolated", action="store_true", help="Confirm physical actuator isolation and arm secured for stationary commissioning only")
     p.add_argument("--worker", type=Path, default=Path("build/mapping/pl_rgbd_worker"))
     p.add_argument("--park-confirmed", action="store_true", required=True)
     p.add_argument("--native-session")
     args = p.parse_args(argv)
     parts = args.session
     args.mode = DEFAULT_MODE
-    if parts and parts[0] in (DEFAULT_MODE, *WRITE_MODES):
+    if parts and parts[0] in (DEFAULT_MODE, *RECORD_MODES):
         args.mode = parts.pop(0)
     if len(parts) > 1 or (parts and not parts[0].endswith(".db")):
-        p.error("expected [localize|new|extend] [PATH.db]")
-    if args.mode in WRITE_MODES and (not args.confirm_mapping or not parts):
-        p.error("new and extend require PATH.db and --confirm-mapping")
+        p.error("expected [localize|new|extend|commissioning] [PATH.db]")
+    if args.mode in RECORD_MODES and (not args.confirm_mapping or not parts):
+        p.error("recording requires PATH.db and --confirm-mapping")
+    if args.drives_isolated != (args.mode == COMMISSIONING_MODE):
+        p.error("commissioning requires --drives-isolated; other modes do not accept it")
     if args.mode == DEFAULT_MODE and args.confirm_mapping:
-        p.error("specify new or extend to authorize mapping")
+        p.error("specify new, extend or commissioning to authorize mapping")
     args.database = (
         Path(parts[0])
         if parts
@@ -398,6 +545,7 @@ def main():
         lambda: stopped,
         args.native_session,
         mapping_confirmed=args.confirm_mapping,
+        drives_isolated=args.drives_isolated,
     )
     if result:
         print(json.dumps(result))
