@@ -896,11 +896,18 @@ def arm_move_ext_axes(args, **kw):
 
         result = _arm.move_ext_axes(j7, j8, j9, speed=args.get("speed", 25))
         if result is None:
-            ARM_STATE.invalidate("arm_move_ext_axes timed out waiting for move result")
-            return _error("timed out waiting for move result")
-        ARM_STATE.observe_reply(result)
-        if result.get("msg") == "error":
-            ARM_STATE.invalidate(f"arm_move_ext_axes firmware error: {result}")
+            ARM_STATE.invalidate("arm_move_ext_axes completion unconfirmed; serial recovery required")
+            return _ok({"success": False, "error": "ARM_MOTION_COMPLETION_UNCONFIRMED",
+                        "movement_allowed": False, "retry_allowed": False,
+                        "required_action": "operator_inspect_then_non_motion_initialization",
+                        "message": "Do not retry or home. Verify physical standstill, inspect the robot, "
+                                   "then request arm_initialize(operator_confirmed=false) only."})
+        stopped = ARM_STATE.observe_reply(result)
+        if stopped or result.get("flag") or result.get("msg") == "error":
+            ARM_STATE.invalidate(f"arm_move_ext_axes firmware stop/error: {result}")
+            return _ok({"success": False, "error": "ARM_EXT_AXIS_STOP_OR_ERROR",
+                        "movement_allowed": False, "retry_allowed": False,
+                        "reply": result, "message": "Inspect the robot; do not retry or automatically home."})
         return _ok(result)
     except Exception as e:
         ARM_STATE.invalidate(f"arm_move_ext_axes failed: {e}")
@@ -949,6 +956,10 @@ def arm_initialize(args, **kw):
     """
     operator_confirmed = _is_true(args.get("operator_confirmed", False))
     include_ext_axes = bool(args.get("include_ext_axes", True))
+    if operator_confirmed and (getattr(_arm, "serial_sync_required", False)
+                               or getattr(_arm, "serial_prepare_required", False)):
+        return _error("ARM_SERIAL_RECOVERY_REQUIRED: inspect the stationary robot and complete "
+                      "arm_initialize(operator_confirmed=false) before requesting new operator approval")
     _log_arm_init_event({"event": "arm_initialize_start", "operator_confirmed": operator_confirmed})
 
     # Step 1: connect + hello()
@@ -971,8 +982,12 @@ def arm_initialize(args, **kw):
         _log_arm_init_event({"event": "hello_invalid", "reply": hello})
         return _error("hello() returned no/invalid response - is the Teensy running the v8.1 JSON firmware?")
 
-    ARM_STATE.set_firmware_info(hello)
     _log_arm_init_event({"event": "hello", "reply": hello})
+    if not isinstance(hello.get("FirmwareVersion"), str):
+        ARM_STATE.enter_fault("unexpected AR4 identity response; serial synchronization required")
+        _log_arm_init_event({"event": "hello_wrong_type", "reply": hello})
+        return _error("unexpected AR4 identity response; inspect serial synchronization, not firmware version")
+    ARM_STATE.set_firmware_info(hello)
 
     firmware_version = hello.get("FirmwareVersion")
     if firmware_version != ARM_EXPECTED_FIRMWARE_VERSION:
@@ -984,6 +999,10 @@ def arm_initialize(args, **kw):
             "ARM_EXPECTED_FIRMWARE_VERSION if this is a deliberate, confirmed-compatible upgrade"
         )
 
+    if operator_confirmed and getattr(_arm, "serial_prepare_required", False):
+        ARM_STATE.invalidate("delayed serial reply during confirmed initialization; non-motion preparation required")
+        return _error("ARM_SERIAL_RECOVERY_REQUIRED: inspect robot and complete "
+                      "arm_initialize(operator_confirmed=false); obtain fresh human confirmation")
     if not hello.get("Configured"):
         ARM_STATE.enter_fault("robot reports Configured=false")
         _log_arm_init_event({"event": "not_configured", "reply": hello})
@@ -1059,6 +1078,9 @@ def arm_initialize(args, **kw):
     })
 
     if not operator_confirmed:
+        prepared = getattr(_arm, "mark_serial_prepared", None)
+        if prepared is not None:
+            prepared()
         ARM_STATE.advance("CALIBRATION_REQUIRED")
         _log_arm_init_event({"event": "awaiting_operator_confirmation"})
         return _ok({
