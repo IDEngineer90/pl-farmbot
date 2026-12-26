@@ -176,6 +176,41 @@ class ArmInitializeTests(unittest.TestCase):
         self.assertIn("6.5", result["error"])
         self.assertEqual(ARM_STATE.get(), "FAULT")
 
+    def test_delayed_position_not_labeled_firmware_version_mismatch(self):
+        self.fake.hello_reply = {"msg": "robot_pos", "j": [0.0] * 6, "pose": [0.0] * 9}
+        result = self._init(False)
+        self.assertIn("serial synchronization", result["error"])
+        self.assertEqual(ARM_STATE.get(), "FAULT")
+        self.assertEqual(ARM_STATE.snapshot()["calibrated_axes"], [])
+
+    def test_external_timeout_blocks_confirmed_init_before_recovery(self):
+        self._init(False)
+        self._init(True)
+        def timeout(*a, **kw):
+            self.fake.serial_sync_required = True
+            return None
+        self.fake.move_ext_axes = timeout
+        result = json.loads(tools.arm_move_ext_axes({"j8": 320.0}))
+        self.assertEqual(result["error"], "ARM_MOTION_COMPLETION_UNCONFIRMED")
+        self.assertFalse(result["retry_allowed"])
+        self.assertFalse(ARM_STATE.snapshot()["movement_allowed"])
+        with patch.object(self.fake, "hello", side_effect=AssertionError("no handshake")), \
+             patch.object(self.fake, "home_robot", side_effect=AssertionError("no homing")):
+            result = self._init(True)
+        self.assertIn("ARM_SERIAL_RECOVERY_REQUIRED", result["error"])
+        self.assertFalse(ARM_STATE.snapshot()["movement_allowed"])
+
+    def test_confirmed_init_that_discovers_late_reply_cannot_home(self):
+        self._init(False)
+        def delayed_hello():
+            self.fake.serial_prepare_required = True
+            return dict(HELLO_OK)
+        with patch.object(self.fake, "hello", side_effect=delayed_hello), \
+             patch.object(self.fake, "home_robot", side_effect=AssertionError("no homing")):
+            result = self._init(True)
+        self.assertIn("ARM_SERIAL_RECOVERY_REQUIRED", result["error"])
+        self.assertFalse(ARM_STATE.snapshot()["movement_allowed"])
+
     # 3. Parameter loading failure ------------------------------------
     def test_parameter_loading_failure(self):
         self.fake.update_params_reply = "UPDATE FAILED: garbage"
