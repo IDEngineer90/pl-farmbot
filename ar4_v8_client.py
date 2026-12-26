@@ -30,6 +30,12 @@
 # stays a clean, diffable copy of upstream - see its own header comment.
 
 import json
+import logging
+import math
+import os
+import time
+
+_LOG = logging.getLogger(__name__)
 
 from ARrobots.ARrobot import ARRobot
 
@@ -66,6 +72,29 @@ def _stop_flag_reason(reply):
     return None
 
 
+def _finite_values(values, count):
+    return (isinstance(values, (list, tuple)) and len(values) == count
+            and all(type(v) in (int, float) and math.isfinite(v) for v in values))
+
+
+def _full_position(reply):
+    return _finite_values(reply.get("j"), 6) and _finite_values(reply.get("pose"), 9)
+
+
+def external_move_timeout(speed):
+    """Conservative full-travel reply budget, not a motion duration or
+    safety authorization. 25% is the existing normal default. An operator
+    may set ARM_EXT_MOVE_TIMEOUT_AT_25_S from supervised measurements.
+    Slow moves scale the budget, with a hard 600-second ceiling.
+    """
+    if type(speed) not in (int, float) or not math.isfinite(speed) or not 1 <= speed <= 100:
+        raise ValueError("external-axis speed must be 1-100 percent")
+    base = float(os.environ.get("ARM_EXT_MOVE_TIMEOUT_AT_25_S", "120"))
+    if not math.isfinite(base) or not 120 <= base <= 600:
+        raise ValueError("ARM_EXT_MOVE_TIMEOUT_AT_25_S must be 120-600 seconds")
+    return min(600.0, base * max(1.0, 25.0 / speed))
+
+
 class AR4RobotV8(ARRobot):
     # AR4 v8.1's checkEncoders() checks a joint only when its LoopMode
     # is 0; 1 means open-loop step counting for that joint. The firmware
@@ -81,11 +110,105 @@ class AR4RobotV8(ARRobot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._encoder_loop_mode = "000000"
+        self._serial_sync_required = False
+        self._serial_prepare_required = False
 
     @property
     def encoder_loop_mode(self):
         """Host-configured J1-J6 motion mode (not a firmware readback)."""
         return self._encoder_loop_mode
+
+    @property
+    def serial_sync_required(self):
+        """An ambiguous serial exchange is not proof of calibration."""
+        return self._serial_sync_required
+
+    @property
+    def serial_prepare_required(self):
+        """Latched until the controller completes a non-motion preparation."""
+        return self._serial_prepare_required
+
+    def mark_serial_prepared(self):
+        if self.serial_sync_required:
+            raise RuntimeError("serial synchronization still unresolved")
+        self._serial_prepare_required = False
+
+    def _mark_serial_uncertain(self):
+        self._serial_sync_required = True
+        self._serial_prepare_required = True
+
+    def _read_typed_reply(self, timeout, classify):
+        """One bounded read loop; never resend the request. Stop commands
+        can still write on the vendor's separate write lock. The plugin
+        serial transaction lock excludes concurrent ordinary readers.
+        """
+        port = self.serial_connection
+        if port is None or not self.is_connected():
+            raise RuntimeError("Robot is not connected")
+        original = port.timeout
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                read_timeout = min(0.25, remaining)
+                if port.timeout != read_timeout:
+                    port.timeout = read_timeout
+                reply = self.read_json()
+                if reply is None:
+                    continue
+                if not isinstance(reply, dict):
+                    raise RuntimeError("invalid AR4 serial reply")
+                if reply.get("msg") == "tele" and not reply.get("flag"):
+                    if self.telemetry_callback is not None:
+                        try:
+                            self.telemetry_callback([float(v) for v in reply.get("j", [])[:6]])
+                        except Exception:
+                            pass
+                    continue
+                if classify(reply):
+                    return reply
+        finally:
+            port.timeout = original
+
+    def hello(self):
+        """Issue exactly one non-motion identity request. v8.1 has no
+        request ID. An outstanding clean robot_pos may arrive before the
+        identity; do not mistake it for a firmware version response.
+        Never discard an alarm, error or malformed response. A valid
+        identity only resynchronizes this exchange, not calibration.
+        """
+        # A failed handshake must require non-motion preparation later.
+        prior_prepare = self._serial_prepare_required
+        self._mark_serial_uncertain()
+        self.send_json({"cmd": "hello"})
+        discarded_position = False
+
+        def classify(reply):
+            nonlocal discarded_position
+            if reply.get("flag") or reply.get("msg") == "error":
+                raise RuntimeError("AR4 handshake encountered flagged/error reply: " + repr(reply))
+            if (isinstance(reply.get("FirmwareVersion"), str)
+                    and "RobotModel" in reply and "Configured" in reply):
+                return True
+            if reply.get("msg") == "robot_pos" and _full_position(reply):
+                discarded_position = True
+                _LOG.warning("Ignored delayed robot_pos during AR4 identity handshake")
+                return False
+            raise RuntimeError("unexpected AR4 identity reply: " + repr(reply))
+
+        reply = self._read_typed_reply(5.0, classify)
+        if reply is None:
+            raise TimeoutError("AR4 identity response timed out; inspect serial communication")
+        self._serial_sync_required = False
+        self._serial_prepare_required = prior_prepare or discarded_position
+        return reply
+
+    def get_position(self):
+        if self.serial_sync_required:
+            raise RuntimeError("AR4 serial exchange unresolved; inspect robot and run non-motion initialization first")
+        return super().get_position()
 
     def update_params(self, config_file="defaults.json"):
         # Keep the upstream update_params wire format, including its encoder
@@ -108,6 +231,8 @@ class AR4RobotV8(ARRobot):
 
     def send_json(self, command_dict):
         cmd = command_dict.get("cmd")
+        if self.serial_sync_required and cmd not in ("hello", "stop"):
+            raise RuntimeError("AR4 serial exchange unresolved; inspect and perform non-motion initialization")
         if cmd in self._ENCODER_MOTION_COMMANDS:
             # Centralize this for inherited Cartesian/linear/spline moves,
             # joint moves and external-axis moves. A caller cannot silently
@@ -245,21 +370,39 @@ class AR4RobotV8(ARRobot):
         closed-loop encoder drift; here just so a J7-J9-only move
         doesn't also re-target J1-J6).
         """
+        timeout = external_move_timeout(speed)
         current = self.get_joints()
-        if current is None or len(current) < 6:
+        if not _finite_values(current, 6):
             raise RuntimeError("could not read current joint position")
-        j1, j2, j3, j4, j5, j6 = current[:6]
+        target = [j7, j8, j9]
+        if not _finite_values(target, 3):
+            raise ValueError("external-axis targets must be finite numbers")
 
-        self.send_json({
-            "cmd": "move_joints",
-            "j": [j1, j2, j3, j4, j5, j6, j7, j8, j9],
-            "spd_type": "percent",
-            "spd": speed,
-            "acc": acc,
-            "dec": dec
-        })
+        def classify(reply):
+            if reply.get("msg") in ("error", "robot_pos"):
+                return True
+            raise RuntimeError("unexpected external-axis motion reply: " + repr(reply))
 
-        return self._wait_for_message(["robot_pos", "error"], timeout=120)
+        try:
+            self.send_joint_targets(current, target, speed, acc, dec)
+            reply = self._read_typed_reply(timeout, classify)
+            if reply is None:
+                self._mark_serial_uncertain()
+                return None
+            if reply.get("msg") == "error" or reply.get("flag"):
+                # Preserve the actual firmware reply for the state machine.
+                self._mark_serial_uncertain()
+                return reply
+            # Firmware step-count agreement, not an independent physical
+            # position measurement. Reject a mismatched or incomplete reply.
+            if (not _full_position(reply)
+                    or any(abs(a - b) > 0.1 for a, b in zip(reply["j"], current))
+                    or any(abs(a - b) > 0.1 for a, b in zip(reply["pose"][6:9], target))):
+                raise RuntimeError("external-axis completion position differs from target; inspect without retry")
+            return reply
+        except Exception:
+            self._mark_serial_uncertain()
+            raise
 
     def home_robot(self, include_ext_axes=True):
         """
@@ -441,7 +584,14 @@ class AR4RobotV8(ARRobot):
         })
 
     def wait_joint_targets(self):
-        return self._wait_for_message(["robot_pos", "error"], timeout=120)
+        try:
+            reply = self._wait_for_message(["robot_pos", "error"], timeout=120)
+            if reply is None or reply.get("msg") == "error" or reply.get("flag"):
+                self._mark_serial_uncertain()
+            return reply
+        except Exception:
+            self._mark_serial_uncertain()
+            raise
 
     def send_cartesian_targets(self, pose, ext_axes, speed=5, acc=10, dec=10):
         """v8.1 move_j accepts J7-J9 explicitly in pose[6:9].
