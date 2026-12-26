@@ -44,7 +44,7 @@ class CommissioningTests(unittest.TestCase):
         self.db = live.commissioning_database(self.root, "warehouse")
         self.normal_db = self.root / "rtabmap/warehouse.db"
         self.worker = self.root / "fake_worker"
-        self.epoch = platform_status()["motion_epoch"]
+        self.epoch = (platform_status()["motion_epoch"], False)
         self.status = Mock(return_value=self.epoch)
         for p in (
             patch.object(live, "runtime", return_value=self.root),
@@ -115,7 +115,7 @@ class CommissioningTests(unittest.TestCase):
         for key, replacement in {
             "msg": "error", "mode": "AUTO", "last_cmd": "F", "native_rgbd": False,
             "phase4_live": True, "first_map_live": True, "drive_pending": True,
-            "metric_active": True, "maintenance_mode": True, "obstacle_tripped": True,
+            "metric_active": True, "maintenance_mode": True, "obstacle_tripped": "true",
             "scan_hold": "active", "camera_serial": "other", "motion_epoch": "",
         }.items():
             with self.subTest(key=key):
@@ -126,9 +126,25 @@ class CommissioningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     live.commissioning_epoch(incomplete, self.cfg)
 
+    def test_existing_obstacle_latch_accepted_only_for_diagnostic_admission(self):
+        baseline = platform_status()
+        baseline["obstacle_tripped"] = True
+        snapshot = live.commissioning_epoch(baseline, self.cfg)
+        self.assertEqual(snapshot, (self.epoch[0], True))
+        self.status.return_value = snapshot
+        live.require_commissioning_stationary(self.cfg, snapshot, self.root)
+        # A changed latch, even with the same motion epoch, aborts.
+        with self.assertRaisesRegex(ValueError, "obstacle latch"):
+            live.require_commissioning_stationary(self.cfg, self.epoch, self.root)
+        for key in ("phase4_live", "first_map_live", "drive_pending"):
+            with self.assertRaisesRegex(ValueError, key):
+                live.commissioning_epoch(dict(baseline, **{key: True}), self.cfg)
+        with self.assertRaisesRegex(ValueError, "last_cmd"):
+            live.commissioning_epoch(dict(baseline, last_cmd="F"), self.cfg)
+
     def test_guard_rejects_motion_or_config_change(self):
         live.require_commissioning_stationary(self.cfg, self.epoch, self.root)
-        self.status.return_value = "changed-epoch"
+        self.status.return_value = ("changed-epoch", False)
         with self.assertRaisesRegex(ValueError, "interrupted"):
             live.require_commissioning_stationary(self.cfg, self.epoch, self.root)
         self.status.return_value = self.epoch
@@ -180,6 +196,7 @@ class CommissioningTests(unittest.TestCase):
             self.assertNotIn("states", info)
         info = json.loads((self.root / "mapping_status.json").read_text())
         self.assertTrue(info["camera_tracking"])
+        self.assertFalse(info["obstacle_tripped_at_start"])
         feed = Mock(directory=self.directory, rgbd_serial=SERIAL, session=SID, error=None)
         for first_map in (True, False):
             self.assertFalse(native_clear(dict(code="F", native_session=TOKEN, first_map=first_map), feed, self.root))
@@ -201,9 +218,11 @@ class CommissioningTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "discarded"):
                     live.run(self.worker, self.db, live.COMMISSIONING_MODE, **args)
             self.assertFalse(self.db.exists())
+            self.status.return_value = (self.epoch[0], True)
             with patch.object(live, "monitor", return_value=True):
                 receipt = live.run(self.worker, self.db, live.COMMISSIONING_MODE, **args)
         self.assertTrue(receipt["committed"])
+        self.assertTrue(receipt["obstacle_tripped_at_start"])
         self.assertTrue(self.db.exists())
         self.assertFalse(self.normal_db.exists())
         self.assertFalse((self.directory / "capture.enabled").exists())
@@ -222,7 +241,7 @@ class CommissioningTests(unittest.TestCase):
             return proc
 
         def changed(*args, **kw):
-            self.status.return_value = "changed"
+            self.status.return_value = ("changed", False)
             return True
 
         with patch.object(live.subprocess, "Popen", side_effect=worker), patch.object(live, "monitor", side_effect=changed):
@@ -251,6 +270,7 @@ class HermesCommissioning(unittest.TestCase):
         self.assertIn("error", f.call("mapping_create", **dict(self.args, drives_isolated=False)))
         self.assertIn("error", f.call("mapping_create", **dict(self.args, commissioning="true")))
         f.launch.assert_not_called()
+        f.platform["obstacle_tripped"] = True
         output = f.call("mapping_create", **self.args)
         self.assertEqual(output["requested"], live.COMMISSIONING_MODE)
         self.assertFalse(output["execution_allowed"])

@@ -72,8 +72,12 @@ arm. No arm motion, platform motion, homing or mission resume during this
 test. The software only checks PL's reported state; it cannot prove physical
 isolation. PL must report native RGB-D, MANUAL, last command S, both live
 dispatch flags false, matching camera serial, and no pending motion, metric
-move, maintenance, obstacle trip or scan hold. Do not disable obstacle checks
-to meet these conditions.
+move, maintenance or scan hold. PL's obstacle-trip latch may already be set
+from an earlier interrupted drive: this is not a live clearance measurement.
+Stationary camera-only commissioning may observe it unchanged, with actuators
+physically isolated. It neither resets nor acknowledges the latch, and
+records its initial value. All movement guards remain unchanged. Do not
+disable obstacle checks or issue a movement command to clear the latch.
 
 After these checks and explicit local operator confirmation, either ask
 Hermes to call:
@@ -108,8 +112,8 @@ calibrated ground-aligned map; the occupancy grid is not a collision check.
 A dark, featureless, or poorly synchronized scene can prevent tracking or
 a usable grid; in that case the supervisor rejects the recording. The same
 fresh tracking, clean shutdown and SQLite checks apply before committing.
-Loss of PL communication, a changed motion epoch, a scan hold, a changed
-configuration or stale camera data also rejects the recording.
+Loss of PL communication, a changed motion epoch or obstacle latch, a scan hold,
+a changed configuration or stale camera data also rejects the recording.
 
 No operational localization, local map, or depth sweep is published (their
 snapshots stay invalid). The status reports camera tracking separately
