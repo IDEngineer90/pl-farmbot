@@ -38,10 +38,10 @@ def check_goal(params):
     return goal, v, t
 
 
-def check_config(env, now):
+def check_config(env, now, *, dispatch_flag="allow_live_dispatch"):
     require(
         env.get("verified") is True
-        and env.get("allow_live_dispatch") is True
+        and env.get(dispatch_flag) is True
         and isinstance(env.get("reviewed_by"), str)
         and env["reviewed_by"].strip(),
         "local operator review required",

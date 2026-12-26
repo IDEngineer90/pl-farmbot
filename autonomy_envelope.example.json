@@ -6,7 +6,16 @@
   "expires_utc": "",
   "map_id": "",
   "source": "",
-  "geofence_m": {"min": [null, null], "max": [null, null]},
+  "geofence_m": {
+    "min": [
+      null,
+      null
+    ],
+    "max": [
+      null,
+      null
+    ]
+  },
   "max_speed_mps": 0.2,
   "max_duration_s": 60,
   "max_distance_m": 10,
@@ -17,5 +26,10 @@
   "turn_rate_radps": null,
   "stopping_margin_m": null,
   "park_joints": [],
-  "park_ext_axes": []
+  "park_ext_axes": [],
+  "allow_first_map_survey": false,
+  "first_map_clearance_m": null,
+  "first_map_settle_s": null,
+  "first_map_max_steps": 100,
+  "first_map_max_rotation_deg": 360
 }

@@ -34,8 +34,8 @@ def check_request(cfg, db, mode, mapping_confirmed):
         raise ValueError("explicit mapping confirmation required for creation or extension")
     if mode == DEFAULT_MODE and mapping_confirmed is not False:
         raise ValueError("localization does not accept mapping confirmation")
-    if mode == "extend" and cfg.get("verified") is not False:
-        raise ValueError("set localization verified=false before extending a map")
+    if mode in WRITE_MODES and cfg.get("verified") is not False:
+        raise ValueError("set localization verified=false before creating or extending a map")
     if mode == DEFAULT_MODE and not db.exists():
         raise ValueError(
             "saved map missing, check map_id and restore a backup or explicitly create a first map"

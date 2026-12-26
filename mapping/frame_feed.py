@@ -179,10 +179,14 @@ def native_clear(doc, feed, root):
             or feed.session != status["camera_session"]
             or status["native_session"] != token
             or doc.get("native_session") != token
-            or status.get("verified") is not True
             or status.get("tracking_ok") is not True
             or not 0 <= time.time() - status["timestamp"] <= 0.5
         ):
+            return False
+        if doc.get("first_map") is True:
+            from .first_map import check_active
+            check_active(doc, status, root, Path(os.environ.get("ROVER_PROJECT_DIR", ".")), time.time())
+        elif status.get("verified") is not True:
             return False
         record = json.loads((root / "depth_sweep.json").read_text())
         require_sweep(record, status, doc["code"], time.time())

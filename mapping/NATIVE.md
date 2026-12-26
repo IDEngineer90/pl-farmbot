@@ -4,6 +4,8 @@ This branch adds an opt-in, headless C++ RTAB-Map worker. PL is the sole RealSen
 
 **Commissioning status** — The camera protocol, geometry and task logic have simulated tests. The worker still needs compilation against the Pi installation and physical validation. No pump, arm, actuator or drive should be powered for the bench procedure. Keep ROVER_PHASE4_LIVE unset. A single forward-facing camera will typically refuse turns due to unseen coverage. This is not a safety-rated controller.
 
+For moving during a first recording, see [the separate first-map survey pilot](../FIRST_MAP_SURVEY.md). It is disabled by default and does not authorize ordinary drive commands or verify an unfinished map.
+
 ## Normal operation uses localization
 
 The native supervisor and Hermes start in **localize** mode when invoked. There is no automatic process launch on boot. No map write is implied by a navigation request, a camera restart or a failed match. This policy applies to the headless Pi worker. It does not change the desktop GUI or the separate depth-only pilot.
