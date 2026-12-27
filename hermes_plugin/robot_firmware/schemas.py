@@ -11,10 +11,8 @@ TOOL_SCHEMAS = {
     "firmware_list_targets": {
         "name": "firmware_list_targets",
         "description": (
-            "List the known firmware targets (teensy41 = AR4 arm, mega = "
-            "platform/digger base Arduino): board FQBN, which maintenance "
-            "handshake owns its USB port, the currently-recorded active "
-            "build_id, and every build_id ever built for it. Read-only."
+            "Read configured targets (teensy41=AR4, mega=platform/digger), board FQBN, maintenance "
+            "handshake, recorded active and historical build IDs."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -22,11 +20,8 @@ TOOL_SCHEMAS = {
     "firmware_get_version": {
         "name": "firmware_get_version",
         "description": (
-            "Report the locally-recorded active/last-verified build_id for "
-            "a target. Does NOT re-probe the device - call firmware_verify "
-            "for that. Neither sketch currently reports a build-id/version "
-            "string over serial, so this cannot detect firmware flashed "
-            "outside this pipeline (e.g. manually via the Arduino IDE)."
+            "Read recorded active/last-verified build_id; no device probe (use firmware_verify). Sketches "
+            "report no serial build ID, so external flashes cannot be detected."
         ),
         "parameters": {
             "type": "object",
@@ -38,22 +33,17 @@ TOOL_SCHEMAS = {
     "firmware_build": {
         "name": "firmware_build",
         "description": (
-            "Save `source` as a brand-new, permanently-versioned .ino file "
-            "for `target` (never overwrites a prior version) and compile it "
-            "with arduino-cli. Returns a build_id plus compile_ok - does "
-            "NOT touch the robot at all, no maintenance mode involved. "
-            "Pass the full .ino text, not a path - this tool creates the "
-            "file itself. If compile_ok is false, call "
-            "firmware_get_build_log with the returned build_id to see why "
-            "before trying again."
+            "Save full .ino source text (not path) as new immutable target revision; compile with "
+            "arduino-cli. Returns build_id/compile_ok; no hardware or maintenance. On compile failure "
+            "inspect firmware_get_build_log before retry."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "target": _TARGET_ENUM,
                 "source": {"type": "string", "description": "Full .ino source text."},
-                "revision": {"type": "string", "description": "Optional free-form tag (e.g. a git commit hash) for your own tracking."},
-                "based_on": {"type": "string", "description": "Optional build_id this revision was derived from, for your own tracking."},
+                "revision": {"type": "string", "description": "Optional revision tag (e.g. commit hash)."},
+                "based_on": {"type": "string", "description": "Optional parent build_id."},
             },
             "required": ["target", "source"]
         }
@@ -72,24 +62,10 @@ TOOL_SCHEMAS = {
     "firmware_upload": {
         "name": "firmware_upload",
         "description": (
-            "Flash an ALREADY-COMPILED build_id (from firmware_build) onto "
-            "the real device - never recompiles. First enters maintenance "
-            "mode (stops the target, releases its USB port - "
-            "arm_enter_maintenance for teensy41, platform_enter_maintenance "
-            "for mega), refusing every movement tool for that subsystem "
-            "until maintenance mode is exited. On success, maintenance mode "
-            "stays ENGAGED - you must call firmware_verify next, which is "
-            "what actually resumes movement. On failure, maintenance mode "
-            "also stays engaged (the device state is unknown); consider "
-            "firmware_restore rather than retrying blind. For "
-            "target=teensy41 specifically: if the board doesn't auto-enter "
-            "its bootloader (first flash, or a crashed sketch that can't "
-            "catch the reboot signal), this returns "
-            "status=\"needs_physical_action\" with an action_required "
-            "string instead of failing or hanging - relay that instruction "
-            "to a human (it names the physical button to press) and call "
-            "firmware_upload again with the same build_id; the port stays "
-            "released so the retry is safe."
+            "Flash existing compiled build_id; no recompile. Enter target maintenance (stop, release USB, "
+            "refuse motion). On success or failure maintenance stays engaged; verify next on success, "
+            "consider restore on failure, never retry blind. Teensy needs_physical_action: relay "
+            "action_required to human, then retry same build_id with USB still released."
         ),
         "parameters": {
             "type": "object",
@@ -101,12 +77,8 @@ TOOL_SCHEMAS = {
     "firmware_verify": {
         "name": "firmware_verify",
         "description": (
-            "Probe the just-flashed device for a liveness response (NOT a "
-            "true build-id confirmation - see firmware_get_version's "
-            "description for why). On success, records build_id as the new "
-            "active/last-verified build and exits maintenance mode (movement "
-            "resumes). On failure, leaves maintenance mode engaged - call "
-            "firmware_restore instead of assuming the device still works."
+            "Probe device liveness, not build identity. Success records active/verified build_id and exits "
+            "maintenance (movement resumes); failure retains maintenance, use firmware_restore."
         ),
         "parameters": {
             "type": "object",
@@ -118,10 +90,7 @@ TOOL_SCHEMAS = {
     "firmware_restore": {
         "name": "firmware_restore",
         "description": (
-            "Re-run the upload+verify sequence for a prior build_id - the "
-            "rollback path after a bad firmware_upload/firmware_verify. "
-            "Defaults to the last build_id that actually passed "
-            "firmware_verify if build_id is omitted."
+            "Rollback via upload+verify of prior build_id; omit ID for last verified-good build."
         ),
         "parameters": {
             "type": "object",
