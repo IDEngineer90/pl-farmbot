@@ -1,6 +1,9 @@
 """Plugin discovery plus regression tests for the real adapter math."""
 
 from pathlib import Path
+import json
+import tempfile
+from unittest.mock import patch
 import time
 import unittest
 import numpy as np
@@ -31,7 +34,7 @@ class Registration(unittest.TestCase):
         names = (
             "robot_localize robot_get_world_state platform_goto_pose robot_plan_task "
             "robot_execute_task robot_get_task_progress robot_cancel_task robot_auto_approve "
-            "arm_solve_ik arm_move_cartesian_line"
+            "arm_solve_ik arm_move_cartesian_line arm_get_camera_pose"
         ).split()
         for name in names:
             self.assertIn("  - " + name + "\n", manifest)
@@ -39,6 +42,53 @@ class Registration(unittest.TestCase):
             spec = found[name]["schema"]["parameters"]
             self.assertFalse(spec["additionalProperties"])
             self.assertLessEqual(set(spec["required"]), spec["properties"].keys())
+
+    def test_camera_pose_registered_handler_read_only(self):
+        from rover_control import tools, operator_store as ops
+        from arm_camera_pose import LEVEL_OPTICAL_TO_BODY
+
+        found = {}
+        class Context:
+            def register_tool(self, **tool):
+                found[tool["name"]] = tool
+
+        register(Context())
+        snap = {"joints": [0]*6, "ext_axes": [0]*3,
+                "pose": [100, 0, 200, 0, 0, 0],
+                "config_sha256": "a"*64, "stop_generation": 0, "calibration": 1}
+        status = {"msg": "status", "mode": "MANUAL", "last_cmd": "S",
+                  "drive_pending": False, "metric_active": False,
+                  "maintenance_mode": False, "camera_serial": "wrist",
+                  "motion_epoch": "test"}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime = root / ".robot_runtime"
+            positions = runtime / "positions"
+            positions.mkdir(parents=True)
+            records = {
+                positions / "navigation_park.json": {
+                    "name": "navigation_park", "snapshot": snap},
+                root / "autonomy_envelope.json": {
+                    "park_joints": snap["joints"], "park_ext_axes": snap["ext_axes"]},
+                root / "localization_config.json": {
+                    "verified": False, "camera_serial": "wrist",
+                    "R_body_camera": LEVEL_OPTICAL_TO_BODY.tolist(),
+                    "t_body_camera_m": [.4, 0, .7]},
+            }
+            for path, record in records.items():
+                path.write_text(json.dumps(record))
+            originals = {p: p.read_bytes() for p in records}
+            with (patch.object(tools, "_PROJECT_DIR", str(root)),
+                  patch.object(ops, "ROOT", runtime),
+                  patch.object(tools, "_checked_snapshot", return_value=snap) as read,
+                  patch.object(tools, "_bridge_call", return_value=status) as bridge):
+                result = json.loads(found["arm_get_camera_pose"]["handler"]({}))
+            self.assertEqual(result["method"], "parked_reference")
+            self.assertFalse(result["movement_authorized"])
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual([c.args[0] for c in bridge.call_args_list],
+                             [{"cmd": "get_status"}, {"cmd": "get_status"}])
+            self.assertEqual({p: p.read_bytes() for p in records}, originals)
 
     def test_dropping_guard_interrupts(self):
         deps = TreeDeps(results={"goto_pose": [RUNNING]}, conditions={"battery_ok": True})
