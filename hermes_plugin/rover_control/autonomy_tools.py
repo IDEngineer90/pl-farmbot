@@ -989,13 +989,29 @@ def robot_mapping_status(args):
                 map_state="unavailable",
                 next_action="Inspect configuration or database before starting: " + str(exc),
             )
+        try:
+            test_db = live.commissioning_database(ops.ROOT, name)
+            if test_db.exists() or test_db.is_symlink():
+                with live.sessions.reader(test_db):
+                    pass
+                info.update(commissioning_map_state="recorded", commissioning_database=str(test_db))
+            else:
+                info["commissioning_map_state"] = "missing"
+        except Exception:
+            info["commissioning_map_state"] = "unavailable"
+        if info.get("commissioning_map_state") == "recorded" and info.get("map_state") == "missing":
+            info["next_action"] = "Inspect the camera-only commissioning database; measure and review calibration before creating an operational map."
         return info
     if not nav.number(stamp) or not 0 <= now - stamp <= 0.5:
         return dict(
             default_mode=live.DEFAULT_MODE,
             mode=info.get("mode"),
             mapping_active=None,
-            next_action="Check the current session and camera. After closure, retry localization. Never switch to mapping on tracking loss.",
+            next_action=(
+                "Check commissioning session closure and camera. Do not use this recording for navigation."
+                if info.get("mode") == live.COMMISSIONING_MODE
+                else "Check the current session and camera. After closure, retry localization. Never switch to mapping on tracking loss."
+            ),
             tracking=False,
             native_session=info.get("native_session"),
             verified=False,
@@ -1003,7 +1019,12 @@ def robot_mapping_status(args):
             execution_allowed=False,
             reason=info.get("reason", "missing or stale mapping status"),
         )
-    info["mapping_active"] = info.get("mode") in live.WRITE_MODES and info.get("tracking") is True
+    info["mapping_active"] = info.get("mode") in live.RECORD_MODES and info.get("tracking") is True
+    if info.get("mode") == live.COMMISSIONING_MODE:
+        info.update(verified=False, tracking_ok=False, localization_valid=False,
+                    commissioning=True, execution_allowed=False)
+        info["age_s"] = now - stamp
+        return info
     info.setdefault("tracking", False)
     info.setdefault("localization_valid", False)
     info["age_s"] = now - stamp
@@ -1044,7 +1065,8 @@ def _mapping_process(args, mode="localize"):
     import sys
     from mapping import live
 
-    writing = mode in live.WRITE_MODES
+    commissioning = mode == live.COMMISSIONING_MODE
+    writing = mode in live.RECORD_MODES
     allowed = {"name", "park_confirmed", "control_token"}
     if writing:
         allowed.add("mapping_confirmed")
@@ -1052,9 +1074,12 @@ def _mapping_process(args, mode="localize"):
             "name" in args and args.get("mapping_confirmed") is True,
             "map name and explicit mapping_confirmed=true required",
         )
+    if commissioning:
+        allowed.add("drives_isolated")
+        require(args.get("drives_isolated") is True, "confirm all actuators physically isolated and arm secured")
     require(set(args) <= allowed, "unexpected mapping arguments")
     cfg = read_project("localization_config")
-    live.validate(cfg)
+    live.validate(cfg, mode)
     name = ops.name(args.get("name", cfg["map_id"]))
     require(
         name == cfg["map_id"] and args.get("park_confirmed") is True,
@@ -1068,13 +1093,16 @@ def _mapping_process(args, mode="localize"):
         and status.get("maintenance_mode") is False,
         "stationary PL in native RGB-D mode required",
     )
+    if commissioning:
+        live.commissioning_epoch(status, cfg)
     require(not (live.runtime_dir() / "capture.enabled").exists(), "capture already enabled")
     require(not (ops.ROOT / "arm_scan_hold.json").exists(), "arm scan hold active")
     folder = ops.ROOT.resolve() / "rtabmap"
-    folder.mkdir(exist_ok=True, mode=0o700)
-    db = live.sessions.database(folder, name)
+    db = live.commissioning_database(ops.ROOT.resolve(), name) if commissioning else live.sessions.database(folder, name)
     with live.sessions.exclusive(ops.ROOT):
-        live.check_request(cfg, db, mode, args.get("mapping_confirmed", False))
+        live.check_request(cfg, db, mode, args.get("mapping_confirmed", False),
+                           drives_isolated=args.get("drives_isolated", False))
+        folder.mkdir(exist_ok=True, mode=0o700)
     project = adv.PROJECT.resolve()
     require((project / "build/mapping/pl_rgbd_worker").is_file(), "build pl_rgbd_worker first")
     env = dict(
@@ -1091,6 +1119,7 @@ def _mapping_process(args, mode="localize"):
                 str(db),
                 "--park-confirmed",
                 *(["--confirm-mapping"] if writing else []),
+                *(["--drives-isolated"] if commissioning else []),
                 "--native-session",
                 session_id,
             ],
@@ -1106,6 +1135,7 @@ def _mapping_process(args, mode="localize"):
         requested=mode,
         default_mode=live.DEFAULT_MODE,
         mapping_requested=writing,
+        commissioning=commissioning,
         native_session=session_id,
         name=name,
         tracking_confirmed=False,
@@ -1123,7 +1153,12 @@ def robot_mapping_start(args):
 @core._control_action
 @handler
 def robot_mapping_create(args):
-    return _mapping_process(args, "new")
+    from mapping import live
+
+    args = dict(args)
+    commissioning = args.pop("commissioning", False)
+    require(type(commissioning) is bool, "commissioning must be a boolean")
+    return _mapping_process(args, live.COMMISSIONING_MODE if commissioning else "new")
 
 
 robot_mapping_load = robot_mapping_start

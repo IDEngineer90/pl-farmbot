@@ -79,7 +79,8 @@
    `_calibration_call_order_DO_NOT_COMBINE` documents as required: J9
    alone, then J7+J8 together, then J2 alone (**must** run before J1 -
    homing J1 and J2 together risks a real collision on this robot),
-   then J1+J3+J4+J5+J6 together with this robot's real `J1calOff=12.0`.
+   then J1+J3 together with this robot's real `J1calOff=12.0`, then
+   J4+J5 together, then J6 alone.
    Deliberately does NOT expose raw `calibrate(stage1=..., offsets=...)`
    to the agent - that would let an unsafe grouping/order be requested
    by mistake, which is exactly what the fixed sequence exists to

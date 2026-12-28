@@ -22,6 +22,11 @@ provides_tools:
   - robot_mapping_status
   - robot_mapping_start
   - robot_mapping_create
+  - robot_first_map_readiness
+  - robot_plan_first_map
+  - robot_execute_first_map
+  - robot_get_first_map_progress
+  - robot_cancel_first_map
   - robot_mapping_stop
   - robot_mapping_save
   - robot_mapping_extend

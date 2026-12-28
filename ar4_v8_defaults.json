@@ -21,8 +21,11 @@
     "calibrate(stage1=[0,0,0,0,0,0,0,0,1], offsets=[0,0,0,0,0,0,0,0,0])   // J9 alone",
     "calibrate(stage1=[0,0,0,0,0,0,1,1,0], offsets=[0,0,0,0,0,0,0,0,0])   // J7+J8 together",
     "calibrate(stage1=[0,1,0,0,0,0,0,0,0], offsets=[0,0,0,0,0,0,0,0,0])   // J2 alone - MUST run before J1",
-    "calibrate(stage1=[1,0,1,1,1,1,0,0,0], offsets=[12.0,0,0,0,0,0,0,0,0]) // J1+J3+J4+J5+J6 - J1calOff=12.0, matches old HOME_REST5_CMD's J field",
-    "NOTE: confirmed this is still required in v8.1, not optional - calibrateLimits() (teensy81.ino:5017) homes every axis flagged '1' SIMULTANEOUSLY in one driveLimit() pass, same as the old LL command. The stock HMI's own CalStatVal/CalStatVal2 checkboxes (AR4.py:16910-16935) are plain user-ticked UI state, not a built-in safe grouping - they do NOT establish that J1+J2 together is safe, so this project's own documented J2-before-J1 collision note still applies."
+    "calibrate(stage1=[1,0,1,0,0,0,0,0,0], offsets=[12.0,0,0,0,0,0,0,0,0]) // J1+J3 together - J1calOff=12.0, matches old HOME_REST5_CMD's J field",
+    "calibrate(stage1=[0,0,0,1,1,0,0,0,0], offsets=[0,0,0,0,0,0,0,0,0])   // J4+J5 together",
+    "calibrate(stage1=[0,0,0,0,0,1,0,0,0], offsets=[0,0,0,0,0,0,0,0,0])   // J6 alone",
+    "NOTE: calibrateLimits() (teensy81.ino:5017) homes every axis flagged '1' SIMULTANEOUSLY in one driveLimit() pass, same as the old LL command. The stock HMI's own CalStatVal/CalStatVal2 checkboxes (AR4.py:16910-16935) are plain user-ticked UI state, not a built-in safe grouping - they do NOT establish that J1+J2 together is safe, so this project's own documented J2-before-J1 collision note still applies.",
+    "NOTE: the last three calls above used to be one combined call, calibrate(stage1=[1,0,1,1,1,1,0,0,0], offsets=[12.0,0,0,0,0,0,0,0,0]) // J1+J3+J4+J5+J6, which was confirmed to work as a single simultaneous group in v8.1. Splitting it into J1+J3, then J4+J5, then J6 alone is a pure reduction of that already-confirmed group - each new call only moves axes that were already proven safe to move together as part of the larger one, so this split needed no separate bench confirmation. Keep this relative order (1 before 3, 4 before 5, 5 before 6) if combining any of these three calls back together."
   ],
 
   "TFx": 0, "TFy": 0, "TFz": 0, "TFrz": 0, "TFry": 0, "TFrx": 0,

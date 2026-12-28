@@ -17,10 +17,13 @@ def number(x):
         return False
 
 
-def checked_map(data, now=None, fresh=True):
+def checked_map(data, now=None, fresh=True, *, provisional=False):
     now=time.time() if now is None else now
-    if not isinstance(data,dict) or data.get("verified") is not True:
-        raise ValueError("verified occupancy map required")
+    # Provisional parsing is restricted to advisory first-map selection;
+    # route() and checked_pose() still require verified localization.
+    expected_verified = not provisional
+    if not isinstance(data,dict) or data.get("verified") is not expected_verified:
+        raise ValueError("provisional survey grid required" if provisional else "verified occupancy map required")
     if not isinstance(data.get("map_id"),str) or not data["map_id"]:
         raise ValueError("map_id required")
     timestamp=data.get("timestamp")

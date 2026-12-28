@@ -274,8 +274,15 @@ class AR4RobotV8(ARRobot):
         just copied from the old script): J9 alone, then J7+J8 together,
         then J2 ALONE (must run before J1 - homing J1 and J2 together risks
         a physical collision on this robot, per that file's notes and
-        ar4_home_789_run.py's own J2-before-J1 comment), then finally
-        J1+J3+J4+J5+J6 together with this robot's real J1calOff=12.0 offset.
+        ar4_home_789_run.py's own J2-before-J1 comment), then J1+J3
+        together with this robot's real J1calOff=12.0 offset, then J4+J5
+        together, then finally J6 alone. The original firmware-confirmed
+        grouping was J1+J3+J4+J5+J6 all in one calibrate() call; splitting
+        that into these three smaller simultaneous groups only removes
+        axis combinations from what was already confirmed safe together,
+        it never adds a new one, so no separate bench confirmation of
+        this split is needed - the relative order (1 before 3, 4 before 5,
+        5 before 6) matches _HOME_ORDER below either way.
 
         Deliberately NOT exposed as a raw calibrate(stage1=..., offsets=...)
         passthrough - that would let a caller request an unsafe axis
@@ -300,7 +307,9 @@ class AR4RobotV8(ARRobot):
             stages.append(("home_j9", [0, 0, 0, 0, 0, 0, 0, 0, 1], [0] * 9))
             stages.append(("home_j7_j8", [0, 0, 0, 0, 0, 0, 1, 1, 0], [0] * 9))
         stages.append(("home_j2", [0, 1, 0, 0, 0, 0, 0, 0, 0], [0] * 9))
-        stages.append(("home_rest", [1, 0, 1, 1, 1, 1, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        stages.append(("home_j1_j3", [1, 0, 1, 0, 0, 0, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        stages.append(("home_j4_j5", [0, 0, 0, 1, 1, 0, 0, 0, 0], [0] * 9))
+        stages.append(("home_j6", [0, 0, 0, 0, 0, 1, 0, 0, 0], [0] * 9))
 
         results = []
         for name, stage1, offsets in stages:
@@ -310,7 +319,7 @@ class AR4RobotV8(ARRobot):
                 break
         return results
 
-    # Flattened, individual-axis version of home_robot()'s 4 documented
+    # Flattened, individual-axis version of home_robot()'s 6 documented
     # groups, used by home_joints_ordered() below. Only the RELATIVE order
     # here is load-bearing for safety (J2 before J1) - home_joints_ordered()
     # homes one axis per calibrate() call rather than only the exact 4

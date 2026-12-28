@@ -5,12 +5,12 @@
 # or ar4_home_789_run.py is pointed at this new firmware/protocol.
 #
 # Sequence: connect -> update_params (DH/limits/motor+cal dirs/step-deg) ->
-# calibrate() in 4 SEPARATE stages (J9 / J7+J8 / J2 / J1+J3+J4+J5+J6 - see
-# ar4_v8_defaults.json's "_calibration_call_order_DO_NOT_COMBINE": J2 must
-# home before J1 on this arm or they collide - the new firmware still homes
-# every axis flagged in one calibrate() call SIMULTANEOUSLY, same as the old
-# "LL" command, so this ordering is not optional) -> config_ext_axis ->
-# zero_j7/j8/j9 -> print final position for a manual sanity check.
+# calibrate() in 6 SEPARATE stages (J9 / J7+J8 / J2 / J1+J3 / J4+J5 / J6 -
+# see ar4_v8_defaults.json's "_calibration_call_order_DO_NOT_COMBINE": J2
+# must home before J1 on this arm or they collide - the new firmware still
+# homes every axis flagged in one calibrate() call SIMULTANEOUSLY, same as
+# the old "LL" command, so this ordering is not optional) -> config_ext_axis
+# -> zero_j7/j8/j9 -> print final position for a manual sanity check.
 #
 # Deliberately requires typing "yes" before any motor moves - this is the
 # first run against reflashed firmware, not a routine homing call. Nothing
@@ -36,14 +36,19 @@ TEENSY_BAUD = 115200          # ARrobot.py's default. NOTE: teensy81.ino:5404 st
 DEFAULTS_FILE = "ar4_v8_defaults.json"
 
 # (stage1 flags, offsets, label) - J1-J9 order, 1 = home this axis this call.
-# Order and grouping matches ar4_home_789_run.py's HOME_J9_CMD / HOME_J7_J8_CMD /
-# HOME_J2_CMD / HOME_REST5_CMD split. J1calOff=12.0 on the last stage matches
-# HOME_REST5_CMD's "J" field in that same file.
+# J9/J7+J8/J2 stages match ar4_home_789_run.py's HOME_J9_CMD / HOME_J7_J8_CMD /
+# HOME_J2_CMD. The last three stages split ar4_home_789_run.py's single
+# HOME_REST5_CMD (J1+J3+J4+J5+J6 together) into smaller simultaneous groups -
+# a pure reduction of that already firmware-confirmed combination, so no new
+# bench confirmation is needed for the split itself. J1calOff=12.0 stays on
+# the J1+J3 stage, matching HOME_REST5_CMD's "J" field in that same file.
 CALIBRATION_STAGES = [
     ([0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0], "J9 alone"),
     ([0, 0, 0, 0, 0, 0, 1, 1, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], "J7+J8 together"),
     ([0, 1, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], "J2 alone (must precede J1)"),
-    ([1, 0, 1, 1, 1, 1, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0], "J1+J3+J4+J5+J6"),
+    ([1, 0, 1, 0, 0, 0, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0], "J1+J3 together"),
+    ([0, 0, 0, 1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], "J4+J5 together"),
+    ([0, 0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0], "J6 alone"),
 ]
 
 

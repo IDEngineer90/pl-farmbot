@@ -202,5 +202,62 @@ class EncoderLoopModeTests(unittest.TestCase):
         self.assertEqual(len(self.sent), before)
 
 
+class HomeRobotStageTests(unittest.TestCase):
+    # Locks in home_robot()'s 6-stage grouping (789 / 2 / 13 / 45 / 6):
+    # each calibrate() call's axis flags/offsets, and that J1+J3+J4+J5+J6
+    # split into three smaller simultaneous groups rather than staying
+    # one call, without changing their relative order (1 before 3, 4
+    # before 5, 5 before 6 - see ar4_v8_client.py's _HOME_ORDER).
+    def setUp(self):
+        self.robot = AR4RobotV8(port="COM_TEST")
+        self.calls = []
+        self.robot.calibrate = lambda **kw: self.calls.append(kw) or {"msg": "robot_pos"}
+
+    def test_full_sequence_with_ext_axes(self):
+        self.robot.home_robot(include_ext_axes=True)
+        self.assertEqual(
+            [c["stage1"] for c in self.calls],
+            [
+                [0, 0, 0, 0, 0, 0, 0, 0, 1],
+                [0, 0, 0, 0, 0, 0, 1, 1, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 1, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 1, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 1, 0, 0, 0],
+            ],
+        )
+        self.assertEqual(self.calls[3]["offsets"][0], 12.0)
+        self.assertTrue(all(o == 0 for i, o in enumerate(self.calls[3]["offsets"]) if i != 0))
+        for call in self.calls[:3] + self.calls[4:]:
+            self.assertEqual(call["offsets"], [0] * 9)
+
+    def test_skips_j9_j7_j8_without_ext_axes(self):
+        self.robot.home_robot(include_ext_axes=False)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(
+            [c["stage1"] for c in self.calls],
+            [
+                [0, 1, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 1, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 1, 1, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 1, 0, 0, 0],
+            ],
+        )
+
+    def test_stops_after_first_error(self):
+        results = iter([{"msg": "robot_pos"}, {"msg": "error", "data": "limit switch not found"}])
+        self.robot.calibrate = lambda **kw: next(results)
+        stages = self.robot.home_robot(include_ext_axes=True)
+        self.assertEqual([s["stage"] for s in stages], ["home_j9", "home_j7_j8"])
+        self.assertEqual(stages[-1]["reply"]["msg"], "error")
+
+    def test_stage_names_in_order(self):
+        stages = self.robot.home_robot(include_ext_axes=True)
+        self.assertEqual(
+            [s["stage"] for s in stages],
+            ["home_j9", "home_j7_j8", "home_j2", "home_j1_j3", "home_j4_j5", "home_j6"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

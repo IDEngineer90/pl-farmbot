@@ -187,6 +187,20 @@ last_heartbeat = 0.0
 maintenance_mode = False
 _serial_lock = threading.RLock()
 _native_rgbd = os.getenv("ROVER_RTAB_RGBD") == "1"
+_first_map_live = os.getenv("ROVER_FIRST_MAP_LIVE") == "1"
+
+
+def _survey_sector_clearance():
+    # The operator reviews the optical-camera sector distance separately
+    # from the verified body swept-volume margin.
+    from mapping.first_map import read
+    from pathlib import Path
+    try:
+        env = read(Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / "autonomy_envelope.json")
+        return _handle_control_command({"cmd": "check_clearance", "clearance_m": env["first_map_clearance_m"]})
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"state": "unknown"}
+
 
 def _scan_hold():
     # Both the plugin and bridge must see the same persistent marker.
@@ -214,6 +228,9 @@ def send(cmd: str):
     global last_cmd
     with _serial_lock:
         if maintenance_mode or (cmd not in ("S", "X") and _scan_hold()):
+            return
+        if _first_map_live and cmd in ("U", "D", "1", "2", "3"):
+            stop("first_map_auxiliary_interlock")
             return
         if _native_rgbd and cmd in ("F", "B", "L", "R"):
             stop("native_mapping_requires_reviewed_phase4")
@@ -335,7 +352,7 @@ def start_ar4_homing():
     AR4 axes - press this at least once per Teensy power-up/USB
     reconnect before running the seedling program (which no longer
     homes itself - see run_ar4_homing()'s docstring)."""
-    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -346,7 +363,7 @@ def start_dig_sequence():
     """Kick off planting_sequence.run_ar4_dig_sequence() in the
     background so it doesn't block the Tk UI thread while the AR4
     homes/moves."""
-    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -356,7 +373,7 @@ def start_dig_sequence():
 def start_ar4_seedling_program():
     """Kick off planting_sequence.run_ar4_seedling_program() in the
     background so it doesn't block the Tk UI thread."""
-    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -368,7 +385,7 @@ def start_ar4_seedling_program_hardcoded():
     """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
     the background - same 10 moves as 1.ar4, hardcoded instead of loaded
     from the file (see that function's docstring for why)."""
-    if _scan_hold() or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -570,6 +587,10 @@ def _watch_native_clearance():
             continue
         try:
             clear = native_clear(ticket, _sensor_worker.feed, localization_producer.runtime())
+            if clear and ticket.get("first_map") is True:
+                clear = (_timed_drive_is_safe()
+                         and _survey_sector_clearance().get("state") == "clear"
+                         and not _metric.active)
         except Exception:
             clear = False
         with _serial_lock:
@@ -1260,7 +1281,8 @@ def _handle_control_command(doc):
                     "heading_age_s":now-gnss_rtk.last_hpr_ts}
 
     if cmd == "phase4_step":
-        clearance = _handle_control_command({"cmd":"check_clearance"})
+        clearance = (_survey_sector_clearance() if _first_map_live
+                     else _handle_control_command({"cmd":"check_clearance"}))
         from mapping.frame_feed import native_clear
         with _serial_lock:
             return _motion.step(doc.get("ticket"), lambda: (
@@ -1268,6 +1290,7 @@ def _handle_control_command(doc):
                 and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
                 and not (_active_timed_drive and _active_timed_drive.is_alive())
                 and not _drive_pulse.deadline>time.monotonic()
+                and not _metric.active
                 and (_motion.owner or last_cmd=="S")),
                 native_guard=(lambda ticket: _sensor_worker is not None and
                     native_clear(ticket, _sensor_worker.feed, localization_producer.runtime()))
@@ -1280,6 +1303,8 @@ def _handle_control_command(doc):
     if cmd == "metric_rotate":
         return {"msg":"error","data":"rotation disabled until swept-volume sensing and angular odometry are installed"}
     if cmd in ("metric_calibrate", "metric_move"):
+        if _first_map_live:
+            return {"msg": "error", "data": "first-map mode blocks metric commands"}
         with _serial_lock:
             if _active_timed_drive is not None and _active_timed_drive.is_alive():
                 return {"msg":"error","data":"timed drive active"}
@@ -1294,6 +1319,7 @@ def _handle_control_command(doc):
             **_scan_status(),
             "motion_epoch": _motion.epoch,
             "phase4_live": os.getenv("ROVER_PHASE4_LIVE")=="1",
+            "first_map_live": _first_map_live,
             "native_rgbd": _native_rgbd,
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
@@ -1391,8 +1417,9 @@ def _handle_control_command(doc):
         stop(reason="explicit_stop_command")
         # Acknowledging a previous trip never resumes a run. Only a new
         # epoch and an independently reviewed task may start again.
-        if os.getenv("ROVER_PHASE4_LIVE")=="1" and _obstacle_tripped_event.is_set():
-            if _handle_control_command({"cmd":"check_clearance"}).get("state")=="clear":
+        if (os.getenv("ROVER_PHASE4_LIVE")=="1" or _first_map_live) and _obstacle_tripped_event.is_set():
+            check = _survey_sector_clearance() if _first_map_live else _handle_control_command({"cmd":"check_clearance"})
+            if check.get("state")=="clear":
                 _obstacle_tripped_event.clear()
         if cmd == "stop_all":
             send("X")  # auxiliary motor; wheel stop alone does not stop it
@@ -1404,6 +1431,8 @@ def _handle_control_command(doc):
             toggle_precision()
         return {"msg": "ack", "precision": precision_state["on"]}
 
+    if _first_map_live and cmd in ("third_motor", "set_third_speed"):
+        return {"msg": "error", "data": "first-map mode blocks auxiliary motor commands"}
     if cmd == "third_motor":
         direction = doc.get("dir")
         code = {"up": "U", "down": "D"}.get(direction)
@@ -1672,7 +1701,7 @@ def _metric_snapshot():
     return clearance(frames, time.monotonic(), _metric_reserve, _metric_verified)
 
 def _metric_permitted():
-    return RUNNING and MODE == "MANUAL" and not maintenance_mode and _metric_verified
+    return RUNNING and MODE == "MANUAL" and not maintenance_mode and _metric_verified and not _first_map_live
 
 def _metric_exchange(doc):
     with _serial_lock:
