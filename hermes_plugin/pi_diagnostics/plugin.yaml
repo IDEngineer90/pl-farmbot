@@ -1,0 +1,10 @@
+name: pi_diagnostics
+version: 0.1.0
+description: Bounded read-only Pi probes and opt-in local specialist calls.
+provides_tools:
+  - pi_probe
+  - agent_discover
+  - agent_call
+requires_env:
+  - ROVER_PROJECT_DIR
+python_dependencies: []

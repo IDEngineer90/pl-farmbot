@@ -2,7 +2,7 @@
 
 PLUGIN_NAMES = (
     "rover_control", "robot_power", "pi_supervisor",
-    "robot_development", "robot_memory", "robot_firmware",
+    "robot_development", "robot_memory", "robot_firmware", "pi_diagnostics",
 )
 
 def names(value):
@@ -227,3 +227,13 @@ ROLES.update({
 ROLES["non_digger_homing"] = {"rover_control": names(
     f"robot_stop arm_stop {LEASE} arm_get_status arm_initialize arm_home_joints"
 )}
+
+# Evidence-only profiles. Diagnostic agents do not own hardware or execute motion.
+ROLES["systems_engineer"] = {
+    "pi_supervisor": names("robot_self_check robot_where_am_i robot_diagnose"),
+    "robot_power": names("robot_get_power_status robot_get_fault_history"),
+    "pi_diagnostics": names("pi_probe agent_discover agent_call"),
+}
+ROLES["vision_evidence"] = {
+    "rover_control": names("platform_capture_image platform_get_depth platform_describe_image"),
+}
