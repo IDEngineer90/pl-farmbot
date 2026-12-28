@@ -10,7 +10,7 @@
 #     carriage), reusing the existing move_joints "j" field's 9-axis
 #     layout instead of a separate command.
 #   - home_robot - the safe, fixed-order homing sequence (J9, then J7+J8,
-#     then J2, then J1+J3+J4+J5+J6), built on the inherited calibrate()
+#     then J2, then J1+J3, J4+J5, J6), built on the inherited calibrate()
 #     method instead of ar4_home_789_run.py's old "LL" serial commands.
 #   - home_joints_ordered - "ordered homing": home an arbitrary subset of
 #     joints independently, one axis per calibrate() call, always in a
@@ -412,13 +412,18 @@ class AR4RobotV8(ARRobot):
         command ar4_home_789_run.py's homing() used.
 
         Runs each axis GROUP in its own separate calibrate() call, in the
-        one order ar4_v8_defaults.json's _calibration_call_order_DO_NOT_COMBINE
-        documents as required (confirmed against firmware behaviour, not
-        just copied from the old script): J9 alone, then J7+J8 together,
+        six-stage order used by the Pi. The historical calibration note in
+        ar4_v8_defaults.json records the J2-before-J1 prerequisite.
+        The runtime sequence is: J9 alone, then J7+J8 together,
         then J2 ALONE (must run before J1 - homing J1 and J2 together risks
         a physical collision on this robot, per that file's notes and
-        ar4_home_789_run.py's own J2-before-J1 comment), then finally
-        J1+J3+J4+J5+J6 together with this robot's real J1calOff=12.0 offset.
+        ar4_home_789_run.py's own J2-before-J1 comment), then J1+J3
+        together with this robot's real J1calOff=12.0 offset, then J4+J5
+        together, then finally J6 alone. The original firmware-confirmed
+        grouping was J1+J3+J4+J5+J6 all in one calibrate() call; splitting
+        that into these three smaller groups preserves the documented order.
+        This does not prove physical clearance; independently verify the
+        full staged swept paths on the configured hardware before motion.
 
         Deliberately NOT exposed as a raw calibrate(stage1=..., offsets=...)
         passthrough - that would let a caller request an unsafe axis
@@ -443,7 +448,9 @@ class AR4RobotV8(ARRobot):
             stages.append(("home_j9", [0, 0, 0, 0, 0, 0, 0, 0, 1], [0] * 9))
             stages.append(("home_j7_j8", [0, 0, 0, 0, 0, 0, 1, 1, 0], [0] * 9))
         stages.append(("home_j2", [0, 1, 0, 0, 0, 0, 0, 0, 0], [0] * 9))
-        stages.append(("home_rest", [1, 0, 1, 1, 1, 1, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        stages.append(("home_j1_j3", [1, 0, 1, 0, 0, 0, 0, 0, 0], [12.0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        stages.append(("home_j4_j5", [0, 0, 0, 1, 1, 0, 0, 0, 0], [0] * 9))
+        stages.append(("home_j6", [0, 0, 0, 0, 0, 1, 0, 0, 0], [0] * 9))
 
         results = []
         for name, stage1, offsets in stages:
@@ -453,12 +460,11 @@ class AR4RobotV8(ARRobot):
                 break
         return results
 
-    # Flattened, individual-axis version of home_robot()'s 4 documented
+    # Flattened, individual-axis version of home_robot()'s 6 documented
     # groups, used by home_joints_ordered() below. Only the RELATIVE order
     # here is load-bearing for safety (J2 before J1) - home_joints_ordered()
-    # homes one axis per calibrate() call rather than only the exact 4
-    # groups ar4_v8_defaults.json documents as tested, so there's no need
-    # to also preserve which axes were originally batched together.
+    # homes one axis per calibrate() call rather than the six groups in home_robot().
+    # Independently review swept paths for the selected configuration.
     _HOME_ORDER = (9, 7, 8, 2, 1, 3, 4, 5, 6)
     _HOME_OFFSETS = {1: 12.0}  # ar4_home_789_run.py's HOME_REST5_CMD "J" field
 

@@ -49,7 +49,9 @@ class FakeArm:
             {"stage": "home_j9", "reply": {"msg": "robot_pos"}},
             {"stage": "home_j7_j8", "reply": {"msg": "robot_pos"}},
             {"stage": "home_j2", "reply": {"msg": "robot_pos"}},
-            {"stage": "home_rest", "reply": {"msg": "robot_pos"}},
+            {"stage": "home_j1_j3", "reply": {"msg": "robot_pos"}},
+            {"stage": "home_j4_j5", "reply": {"msg": "robot_pos"}},
+            {"stage": "home_j6", "reply": {"msg": "robot_pos"}},
         ]
         self.joints = [0.0] * 6
         self.ext_axes = [0.0, 0.0, 0.0]

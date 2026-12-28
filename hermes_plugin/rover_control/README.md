@@ -105,11 +105,14 @@ clearance. Tests simulate replies and forbid real hardware access.
    `ar4_home_789_run.py`'s old "LL" serial commands - the first part of
    that script to actually move to the shared `ARRobot`/`AR4RobotV8`
    client. Runs each axis group as its own `calibrate()` call, in the
-   one fixed order `ar4_v8_defaults.json`'s
-   `_calibration_call_order_DO_NOT_COMBINE` documents as required: J9
+   fixed order implemented by the Pi client: J9
    alone, then J7+J8 together, then J2 alone (**must** run before J1 -
    homing J1 and J2 together risks a real collision on this robot),
-   then J1+J3+J4+J5+J6 together with this robot's real `J1calOff=12.0`.
+   then J1+J3 together with this robot's real `J1calOff=12.0`, then
+   J4+J5 together, then J6 alone.
+   The tracked defaults file retains historical homing documentation;
+   the six-stage runtime implementation above is authoritative.
+   Independently verify staged swept paths before physical homing.
    Deliberately does NOT expose raw `calibrate(stage1=..., offsets=...)`
    to the agent - that would let an unsafe grouping/order be requested
    by mistake, which is exactly what the fixed sequence exists to

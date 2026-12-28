@@ -123,7 +123,7 @@ provides_tools:
   - arm_move_cartesian
   - arm_get_ext_axes   # J7/J8/J9 carriage - separate from the 6-DOF arm's J1-J6
   - arm_move_ext_axes
-  - arm_home   # real homing sequence - J9, then J7+J8, then J2, then J1+J3+J4+J5+J6
+  - arm_home   # real homing sequence - J9, then J7+J8, then J2, then J1+J3, J4+J5, J6
   - arm_home_ordered   # "ordered homing" - specific joint(s), one axis at a time, safe order enforced
   - arm_home_joints     # specific joint(s) together in one move, NO ordering guard - non-digger setups only
   - arm_stop

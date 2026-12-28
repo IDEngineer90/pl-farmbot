@@ -412,7 +412,7 @@ TOOL_SCHEMAS = {
             "operator_confirmed=false (default): connect, validate firmware model/version/Configured, load "
             "calibration, configure external axes and check J1-J6 switches; no motion. Only after fresh "
             "human confirmation of clear workspace and stationary platform call again with true for "
-            "physical switch homing (J9, J7+J8, J2, J1+J3+J4+J5+J6; may take minutes). READY required; "
+            "physical switch homing (J9, J7+J8, J2, J1+J3, J4+J5, J6; may take minutes). READY required; "
             "check arm_get_status. Disconnect, maintenance, physical E-stop or failed move invalidate "
             "calibration. After failure/timeout stop and inspect; never auto-retry or home."
         ),
@@ -443,7 +443,7 @@ TOOL_SCHEMAS = {
         "name": "arm_home",
         "description": (
             "Physical full calibration to limit switches, minutes: J9, J7+J8, J2 before J1, then "
-            "J1+J3+J4+J5+J6. Required after power cycle or suspect positions before trusting absolute "
+            "J1+J3, J4+J5, J6. Required after power cycle or suspect positions before trusting absolute "
             "readings/moves (step counts, no absolute sensors). Clear every path of people/obstacles; "
             "operator_confirmed=true only after human authorization."
         ),

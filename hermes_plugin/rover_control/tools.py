@@ -1102,7 +1102,7 @@ def arm_initialize(args, **kw):
 
     # Step 5: ordered calibration - reuses home_robot()'s existing,
     # collision-safe staged order (J9, then J7+J8, then J2 alone, then
-    # J1+J3+J4+J5+J6 with the 12 degree J1 offset).
+    # J1+J3 with the 12 degree J1 offset, then J4+J5, then J6).
     ARM_STATE.advance("CALIBRATING")
     calib_start = time.time()
     _log_arm_init_event({"event": "calibration_start", "include_ext_axes": include_ext_axes})
