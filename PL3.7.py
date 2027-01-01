@@ -27,6 +27,7 @@ import time
 import serial
 # GNSS opens serial at import time. Telemetry and localization are separate opt-ins.
 import gnss_telemetry
+import hybrid_navigation
 if os.getenv("ROVER_RTAB_RGBD")=="1" and os.getenv("ROVER_GNSS_VO")=="1":
     raise RuntimeError("conflicting localization sources")
 from phase4_bridge import MotionWindow
@@ -1266,6 +1267,37 @@ def _evict_old_captures():
                 except OSError:
                     pass
 
+def _gps_navigation_config():
+    from pathlib import Path
+    path = Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / "gnss_navigation_config.json"
+    return hybrid_navigation.checked_config(json.loads(path.read_text()))
+
+
+def _navigation_source():
+    gps = gnss_telemetry.snapshot(gnss_rtk)
+    cfg = None
+    if os.getenv("ROVER_GNSS_NAV") == "1":
+        try:
+            cfg = _gps_navigation_config()
+        except Exception:
+            pass
+    rtab = False
+    try:
+        from pathlib import Path
+        import robot_navigation as nav
+        root = localization_producer.runtime()
+        pose = json.loads((root / "localization.json").read_text())
+        data = json.loads((root / "local_map.json").read_text())
+        nc = json.loads((Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / "navigation_config.json").read_text())
+        if pose.get("source") == data.get("source") == "rtabmap" and _native_rgbd:
+            nav.checked_map(data)
+            nav.checked_pose(pose, data, nc)
+            rtab = True
+    except Exception:
+        pass
+    return hybrid_navigation.source(gps, cfg, rtab), rtab
+
+
 def _handle_control_command(doc):
     global _active_timed_drive
     cmd = doc.get("cmd")
@@ -1281,17 +1313,39 @@ def _handle_control_command(doc):
         clearance = (_survey_sector_clearance() if _first_map_live
                      else _handle_control_command({"cmd":"check_clearance"}))
         from mapping.frame_feed import native_clear
+
+        def common_safe():
+            return (_timed_drive_is_safe()
+                    and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
+                    and not (_active_timed_drive and _active_timed_drive.is_alive())
+                    and not _drive_pulse.deadline>time.monotonic()
+                    and not _metric.active
+                    and (_motion.owner or last_cmd=="S"))
+
+        def gps_guard(ticket):
+            try:
+                if not _native_rgbd:
+                    return False
+                if ticket["code"] == "S":
+                    return True
+                cfg = _gps_navigation_config()
+                if ticket.get("gps_config") != cfg:
+                    return False
+                data = gnss_telemetry.snapshot(gnss_rtk)
+                depth = _handle_control_command({"cmd":"check_clearance",
+                                                 "clearance_m":cfg["clearance_m"]})
+                code, _ = hybrid_navigation.decision(data, cfg, ticket["gps_goal"], depth)
+                return code == ticket["code"]
+            except Exception:
+                return False
+
         with _serial_lock:
-            return _motion.step(doc.get("ticket"), lambda: (
-                _timed_drive_is_safe() and clearance.get("state")=="clear"
-                and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
-                and not (_active_timed_drive and _active_timed_drive.is_alive())
-                and not _drive_pulse.deadline>time.monotonic()
-                and not _metric.active
-                and (_motion.owner or last_cmd=="S")),
+            return _motion.step(doc.get("ticket"),
+                lambda: common_safe() and clearance.get("state")=="clear",
                 native_guard=(lambda ticket: _sensor_worker is not None and
                     native_clear(ticket, _sensor_worker.feed, localization_producer.runtime()))
-                    if _native_rgbd else None)
+                    if _native_rgbd else None,
+                gps_guard=gps_guard, gps_safe=common_safe)
 
     if cmd == "get_safe_distance":
         return _metric_snapshot()
@@ -1310,6 +1364,11 @@ def _handle_control_command(doc):
             return _metric.start("calibrate" if cmd=="metric_calibrate" else "move", doc)
     if _metric.active and cmd in ("drive","drive_timed","third_motor","set_third_speed","set_precision","capture_image","enter_maintenance","exit_maintenance"):
         return {"msg":"error","data":"metric job active; stop first"}
+    if cmd == "get_navigation_source":
+        source, rtab_ready = _navigation_source()
+        return {"msg":"navigation_source", "navigation_source":source, "rtabmap_ready":rtab_ready,
+                "gps_navigation_live":os.getenv("ROVER_GNSS_NAV") == "1"}
+
     if cmd == "get_status":
         return {
             "msg": "status",
@@ -1323,6 +1382,7 @@ def _handle_control_command(doc):
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_telemetry.position_ready(gnss_rtk),
+            "gps_navigation_live": os.getenv("ROVER_GNSS_NAV") == "1",
             "maintenance_mode": maintenance_mode,
             "metric_active": _metric.active,
             # Obstacle distances (left_dist/center_dist/right_dist) live only

@@ -5,7 +5,7 @@ import time
 
 
 def gnss_requested(env):
-    return env.get("ROVER_GNSS") == "1" or env.get("ROVER_GNSS_VO") == "1"
+    return any(env.get(k) == "1" for k in ("ROVER_GNSS", "ROVER_GNSS_VO", "ROVER_GNSS_NAV"))
 
 
 def legacy_gnss_navigation(env):

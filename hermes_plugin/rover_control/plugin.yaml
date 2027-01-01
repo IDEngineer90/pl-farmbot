@@ -92,6 +92,9 @@ provides_tools:
   - arm_detect_objects
   - platform_get_status
   - platform_get_gps
+  - robot_plan_gps_navigation
+  - robot_execute_gps_navigation
+  - robot_get_gps_navigation_status
   - platform_drive
   - platform_drive_timed   # one call for one continuous move up to TIMED_DRIVE_MAX_S, see tools.py
   - platform_stop

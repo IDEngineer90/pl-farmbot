@@ -1026,3 +1026,12 @@ TOOL_SCHEMAS["arm_task_step"] = {"name":"arm_task_step","description":"Run exact
 TOOL_SCHEMAS["arm_get_task_status"] = {"name":"arm_get_task_status","description":"Read persistent task progress; interrupted jobs never auto-resume.","parameters":{"type":"object","properties":{},"required":[]}}
 
 TOOL_SCHEMAS["arm_task_cancel"] = {"name":"arm_task_cancel","description":"Cancel task and send stop to platform and arm; inspect held object manually.","parameters":{"type":"object","properties":{},"required":[]}}
+
+# Outdoor RTK waypoint motion; separate from metric RTAB-Map goals.
+_operator_schema("robot_plan_gps_navigation", "Preview a single WGS84 outdoor waypoint. Requires RTK-fixed position, commissioned dual antenna heading, bounded fence, parked arm and control lease. No movement.",
+    {"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},
+     "fallback_goal":{"type":"object","additionalProperties":False,"required":["map_id","x_m","y_m","yaw_deg"],"properties":{"map_id":{"type":"string"},"x_m":{"type":"number"},"y_m":{"type":"number"},"yaw_deg":{"type":"number"}},"description":"Optional independently surveyed same destination in RTAB-Map. Never guess coordinates."}},("lat","lon"))
+_operator_schema("robot_execute_gps_navigation", "Execute an independently locally reviewed GPS plan in bounded depth-checked pulses. Stops on GPS loss; use verified RTAB-Map and a separately reviewed map goal after handoff. Never automatically restarts.",
+    {"plan_id":_F4_ID,"operator_confirmed":{"type":"boolean","const":True},"control_token":_TOKEN},("plan_id","operator_confirmed","control_token"))
+_operator_schema("robot_get_gps_navigation_status", "Read preferred source (rtk_gps, rtabmap, unavailable), or GPS run progress by run_id. No movement.",
+    {"run_id":_F4_ID})
