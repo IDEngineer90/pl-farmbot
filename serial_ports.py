@@ -24,10 +24,10 @@ def _candidate_ports(exclude=None):
     also turns up other serial devices on a Pi (e.g. the GPIO UART at
     /dev/ttyAMA0 or the /dev/serial0 alias), which aren't the Arduino or
     GNSS receiver and would just waste a probe/timeout each on those."""
-    exclude = set(exclude or [])
+    exclude = {os.path.realpath(device) for device in (exclude or []) if device}
     return [
         p.device for p in list_ports.comports()
-        if p.device not in exclude and "USB" in p.device.upper()
+        if os.path.realpath(p.device) not in exclude and "USB" in p.device.upper()
     ]
 
 
@@ -35,6 +35,8 @@ def find_gnss_port(baud=115200, read_seconds=2.0, exclude=None, env_var="RTK_POR
     """Identify the GNSS/RTK receiver by listening for NMEA sentences."""
     override = os.environ.get(env_var)
     if override:
+        if os.path.realpath(override) in {os.path.realpath(p) for p in (exclude or []) if p}:
+            raise RuntimeError(f"{env_var} conflicts with an excluded serial port")
         return override
 
     candidates = _candidate_ports(exclude)
@@ -84,6 +86,8 @@ def find_arduino_port(baud=115200, timeout=2.0, exclude=None, env_var="ARDUINO_P
     "PLBASE" identify reply."""
     override = os.environ.get(env_var)
     if override:
+        if os.path.realpath(override) in {os.path.realpath(p) for p in (exclude or []) if p}:
+            raise RuntimeError(f"{env_var} conflicts with an excluded serial port")
         return override
 
     candidates = _candidate_ports(exclude)

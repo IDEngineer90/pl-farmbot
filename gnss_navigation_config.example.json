@@ -1,0 +1,14 @@
+{
+  "verified": false,
+  "outdoor_depth_coverage_verified": false,
+  "heading_quality": null,
+  "heading_offset_deg": null,
+  "turn_sign": null,
+  "fence_center": [null, null],
+  "fence_radius_m": null,
+  "max_fix_age_s": 1.0,
+  "arrival_radius_m": 0.25,
+  "clearance_m": null,
+  "emergency_distance_m": null,
+  "heading_deadband_deg": 12
+}

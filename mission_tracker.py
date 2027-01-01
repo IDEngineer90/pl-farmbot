@@ -5,19 +5,18 @@
 #   - TASK-level status per mission.json entry: pending -> in_progress ->
 #     done/failed/skipped (start_current/complete_current)
 #
-# Both are separate from gnss_rtk.py's old waypoint_index/save_progress(),
-# which only ever advanced inside autonomous_loop()'s GPS-fix branch (dead
-# while GPS is stubbed - see PL3.7.py's _GNSSDisabled) and only tracked a
-# single integer, not real status. Everything here is advanced EXPLICITLY
-# by a tool call, not auto-detected by distance - works the same whether
-# or not GPS is live, and the agent decides when something is actually
-# done rather than the system guessing from position.
+# The legacy waypoint_index remains separate. An opt-in Python navigation
+# supervisor can claim this tracker, bind the current goto task, and advance it
+# only after the existing reviewed controllers report a successful arrival.
+# Other task types remain agent-supervised.
 #
 # Persists to mission_state.json so progress survives a restart.
 
 import json
 import os
 import time
+import secrets
+import tempfile
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 MISSION_FILE = os.path.join(_DIR, "mission.json")
@@ -36,6 +35,8 @@ def _load_mission_tasks():
 def _default_state(tasks, source):
     return {
         "mission_status": "not_started",
+        "mission_id": secrets.token_hex(16),
+        "navigation_owner": None,
         "source": source,            # "mission.json" or "created"
         "loaded_at": time.time(),
         "current_index": 0 if tasks else None,
@@ -73,8 +74,17 @@ class MissionTracker:
         return _default_state(_load_mission_tasks(), source="mission.json")
 
     def _save_state(self):
-        with open(STATE_FILE, "w") as f:
-            json.dump(self.state, f, indent=2)
+        # Atomic replacement prevents a restarted executor reading a partial state.
+        fd, path = tempfile.mkstemp(dir=os.path.dirname(STATE_FILE) or ".")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.state, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path, STATE_FILE)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
     # ------------------------------------------------------------------
     # Mission-level lifecycle
@@ -86,6 +96,8 @@ class MissionTracker:
         file - e.g. one the agent assembled itself. Does NOT touch
         mission.json on disk; the created mission lives only in
         mission_state.json until overwritten by another create()/reset()."""
+        if self.state.get("navigation_owner"):
+            return {"error": "pause or cancel the supervised mission first"}
         if not isinstance(tasks, list) or not tasks:
             return {"error": "tasks must be a non-empty list"}
         self.state = _default_state(tasks, source="created")
@@ -97,11 +109,15 @@ class MissionTracker:
         for starting the FILE-based mission over, not resuming one, and
         not for restoring a create()'d mission (there's nothing to go back
         to - create a new one instead)."""
+        if self.state.get("navigation_owner"):
+            return {"error": "pause or cancel the supervised mission first"}
         self.state = _default_state(_load_mission_tasks(), source="mission.json")
         self._save_state()
         return self.progress()
 
     def start(self):
+        if self.state.get("navigation_owner"):
+            return {"error": "mission navigation already active"}
         if self.state["mission_status"] == "cancelled":
             return {"error": "mission was cancelled - mission_create or mission_reset a new one first"}
         if self.state["mission_status"] == "completed":
@@ -113,6 +129,7 @@ class MissionTracker:
     def pause(self):
         if self.state["mission_status"] != "running":
             return {"error": f"mission is {self.state['mission_status']}, not running - nothing to pause"}
+        self.state["navigation_owner"] = None
         self.state["mission_status"] = "paused"
         self._save_state()
         return self.progress()
@@ -128,6 +145,7 @@ class MissionTracker:
         return self.progress()
 
     def cancel(self):
+        self.state["navigation_owner"] = None
         self.state["mission_status"] = "cancelled"
         self._save_state()
         return self.progress()
@@ -148,6 +166,8 @@ class MissionTracker:
             current_task = {**tasks_spec[current_index], **tasks[current_index]}
         return {
             "mission_status": self.state["mission_status"],
+            "mission_id": self.state["mission_id"],
+            "navigation_owner": self.state.get("navigation_owner"),
             "source": self.state["source"],
             "current_index": current_index,
             "current_task": current_task,
@@ -163,9 +183,42 @@ class MissionTracker:
             return f"mission is {status}, not running - call mission_start or mission_resume first"
         return None
 
-    def start_current(self):
+    def claim_navigation(self, owner):
+        if self._require_running():
+            return {"error": self._require_running()}
+        if (not isinstance(owner, str) or len(owner) != 32
+                or any(c not in "0123456789abcdef" for c in owner)):
+            return {"error": "invalid navigation owner"}
+        if self.state.get("navigation_owner"):
+            return {"error": "navigation already owned; pause/cancel before restarting"}
+        self.state["navigation_owner"] = owner
+        self._save_state()
+        return self.progress()
+
+    def release_navigation(self, owner):
+        if owner and self.state.get("navigation_owner") == owner:
+            self.state["navigation_owner"] = None
+            self._save_state()
+        return self.progress()
+
+    def navigation_step(self, owner, mission_id, index, task_id, operation):
+        p = self.progress()
+        task = p.get("current_task") or {}
+        if (not owner or p["navigation_owner"] != owner or p["mission_id"] != mission_id
+                or p["mission_status"] != "running" or p["current_index"] != index
+                or task.get("id") != task_id or task.get("type") != "goto"):
+            return {"error": "mission navigation binding changed"}
+        if operation == "start":
+            return self.start_current(owner)
+        if operation == "arrived" and task.get("status") == "in_progress":
+            return self.complete_current("done", "verified navigation executor arrival", owner)
+        return {"error": "invalid supervised navigation operation"}
+
+    def start_current(self, owner=None):
         """Mark the current task in_progress (idempotent - calling this
         again on an already in_progress task is a no-op, not an error)."""
+        if self.state.get("navigation_owner") and self.state["navigation_owner"] != owner:
+            return {"error": "current task owned by supervised navigation"}
         blocked = self._require_running()
         if blocked:
             return {"error": blocked}
@@ -180,12 +233,14 @@ class MissionTracker:
             self._save_state()
         return self.progress()
 
-    def complete_current(self, outcome, notes=None):
+    def complete_current(self, outcome, notes=None, owner=None):
         """Mark the current task done/failed/skipped and advance to the
         next one. Does NOT retry or re-attempt a failed task automatically -
         that decision belongs to whoever is driving the mission (the
         agent), not this tracker. If this was the last task, the mission
         itself is marked completed."""
+        if self.state.get("navigation_owner") and self.state["navigation_owner"] != owner:
+            return {"error": "current task owned by supervised navigation"}
         blocked = self._require_running()
         if blocked:
             return {"error": blocked}

@@ -25,7 +25,9 @@ import cv2
 import tkinter as tk
 import time
 import serial
-# GNSS opens serial at import time. Explicit bench opt-in only.
+# GNSS opens serial at import time. Telemetry and localization are separate opt-ins.
+import gnss_telemetry
+import hybrid_navigation
 if os.getenv("ROVER_RTAB_RGBD")=="1" and os.getenv("ROVER_GNSS_VO")=="1":
     raise RuntimeError("conflicting localization sources")
 from phase4_bridge import MotionWindow
@@ -37,10 +39,7 @@ from fault_log import log_fault
 
 
 class _GNSSDisabled:
-    """Stand-in for the gnss_rtk module while the GPS is out of service.
-    lat/lon stay None, so autonomous_loop's own gps_steer_ok check fails
-    and it falls back to vision-only navigation - the AUTO state machine
-    is otherwise untouched. Manual steering never used GPS at all."""
+    """Stand-in for unavailable GPS or the legacy AUTO loop in telemetry-only mode."""
     lat = None
     lon = None
     last_gga_ts = 0.0
@@ -70,11 +69,14 @@ class _GNSSDisabled:
 
 gnss_rtk = _GNSSDisabled()
 _sensor_worker = None
-if os.getenv("ROVER_GNSS_VO") == "1":
+if gnss_telemetry.gnss_requested(os.environ):
     try:
         import gnss_rtk
     except Exception as exc:
         print("GNSS unavailable:", exc)
+
+# Raw GPS can coexist with RTAB-Map. Never let telemetry-only GPS steer AUTO.
+_legacy_gnss = gnss_rtk if gnss_telemetry.legacy_gnss_navigation(os.environ) else _GNSSDisabled()
 
 # ================= CONFIG =================
 ARDUINO_BAUD = int(os.environ.get("ARDUINO_BAUD", "115200"))
@@ -84,7 +86,12 @@ ARDUINO_BAUD = int(os.environ.get("ARDUINO_BAUD", "115200"))
 # that numbering isn't stable across reboots/replugs (see
 # serial_ports.py). Set the ARDUINO_PORT env var to pin it if
 # auto-detection ever picks wrong.
-ARDUINO_PORT = serial_ports.find_arduino_port(baud=ARDUINO_BAUD)
+_gps_port = getattr(gnss_rtk, "RTK_PORT", None)
+ARDUINO_PORT = serial_ports.find_arduino_port(
+    baud=ARDUINO_BAUD, exclude=[_gps_port] if _gps_port else None
+)
+if _gps_port and os.path.realpath(ARDUINO_PORT) == os.path.realpath(_gps_port):
+    raise RuntimeError("GNSS and base Arduino must use different serial ports")
 
 BASE_SAFE_DISTANCE = 0.60
 STOP_DISTANCE = 0.25
@@ -1239,6 +1246,7 @@ def _log_event(task, outcome, notes, capture_id):
 # waypoint_index/save_progress() - this is agent-driven, not
 # distance-triggered, so it works the same whether or not GPS is live.
 _mission = MissionTracker()
+_mission_lock = threading.RLock()
 
 _OUTCOME_TO_LOG = {"done": "success", "failed": "failure", "skipped": "info"}
 
@@ -1260,6 +1268,37 @@ def _evict_old_captures():
                 except OSError:
                     pass
 
+def _gps_navigation_config():
+    from pathlib import Path
+    path = Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / "gnss_navigation_config.json"
+    return hybrid_navigation.checked_config(json.loads(path.read_text()))
+
+
+def _navigation_source():
+    gps = gnss_telemetry.snapshot(gnss_rtk)
+    cfg = None
+    if os.getenv("ROVER_GNSS_NAV") == "1":
+        try:
+            cfg = _gps_navigation_config()
+        except Exception:
+            pass
+    rtab = False
+    try:
+        from pathlib import Path
+        import robot_navigation as nav
+        root = localization_producer.runtime()
+        pose = json.loads((root / "localization.json").read_text())
+        data = json.loads((root / "local_map.json").read_text())
+        nc = json.loads((Path(os.environ.get("ROVER_PROJECT_DIR", ".")) / "navigation_config.json").read_text())
+        if pose.get("source") == data.get("source") == "rtabmap" and _native_rgbd:
+            nav.checked_map(data)
+            nav.checked_pose(pose, data, nc)
+            rtab = True
+    except Exception:
+        pass
+    return hybrid_navigation.source(gps, cfg, rtab), rtab
+
+
 def _handle_control_command(doc):
     global _active_timed_drive
     cmd = doc.get("cmd")
@@ -1268,33 +1307,46 @@ def _handle_control_command(doc):
         return {"msg": "hello", "board": "PL3.7_bridge"}
 
     if cmd == "get_gps":
-        if not hasattr(gnss_rtk,"state_lock"):
-            return {"msg":"error", "data":"GNSS unavailable or disabled"}
-        with gnss_rtk.state_lock:
-            now = time.time()
-            return {"msg":"gps", "mock":False, "verified":False,
-                    "lat":gnss_rtk.lat, "lon":gnss_rtk.lon,
-                    "heading_deg":gnss_rtk.current_heading,
-                    "fix_quality":gnss_rtk.fix_quality, "satellites":gnss_rtk.sats,
-                    "heading_quality":gnss_rtk.hpr_quality,
-                    "fix_age_s":now-gnss_rtk.last_gga_ts,
-                    "heading_age_s":now-gnss_rtk.last_hpr_ts}
+        data = gnss_telemetry.snapshot(gnss_rtk)
+        return data if data is not None else {"msg":"error", "data":"GNSS unavailable or disabled"}
 
     if cmd == "phase4_step":
         clearance = (_survey_sector_clearance() if _first_map_live
                      else _handle_control_command({"cmd":"check_clearance"}))
         from mapping.frame_feed import native_clear
+
+        def common_safe():
+            return (_timed_drive_is_safe()
+                    and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
+                    and not (_active_timed_drive and _active_timed_drive.is_alive())
+                    and not _drive_pulse.deadline>time.monotonic()
+                    and not _metric.active
+                    and (_motion.owner or last_cmd=="S"))
+
+        def gps_guard(ticket):
+            try:
+                if not _native_rgbd:
+                    return False
+                if ticket["code"] == "S":
+                    return True
+                cfg = _gps_navigation_config()
+                if ticket.get("gps_config") != cfg:
+                    return False
+                data = gnss_telemetry.snapshot(gnss_rtk)
+                depth = _handle_control_command({"cmd":"check_clearance",
+                                                 "clearance_m":cfg["clearance_m"]})
+                code, _ = hybrid_navigation.decision(data, cfg, ticket["gps_goal"], depth)
+                return code == ticket["code"]
+            except Exception:
+                return False
+
         with _serial_lock:
-            return _motion.step(doc.get("ticket"), lambda: (
-                _timed_drive_is_safe() and clearance.get("state")=="clear"
-                and latest_frame_ts and 0<=time.time()-latest_frame_ts<=MAX_FRAME_AGE_S
-                and not (_active_timed_drive and _active_timed_drive.is_alive())
-                and not _drive_pulse.deadline>time.monotonic()
-                and not _metric.active
-                and (_motion.owner or last_cmd=="S")),
+            return _motion.step(doc.get("ticket"),
+                lambda: common_safe() and clearance.get("state")=="clear",
                 native_guard=(lambda ticket: _sensor_worker is not None and
                     native_clear(ticket, _sensor_worker.feed, localization_producer.runtime()))
-                    if _native_rgbd else None)
+                    if _native_rgbd else None,
+                gps_guard=gps_guard, gps_safe=common_safe)
 
     if cmd == "get_safe_distance":
         return _metric_snapshot()
@@ -1313,6 +1365,11 @@ def _handle_control_command(doc):
             return _metric.start("calibrate" if cmd=="metric_calibrate" else "move", doc)
     if _metric.active and cmd in ("drive","drive_timed","third_motor","set_third_speed","set_precision","capture_image","enter_maintenance","exit_maintenance"):
         return {"msg":"error","data":"metric job active; stop first"}
+    if cmd == "get_navigation_source":
+        source, rtab_ready = _navigation_source()
+        return {"msg":"navigation_source", "navigation_source":source, "rtabmap_ready":rtab_ready,
+                "gps_navigation_live":os.getenv("ROVER_GNSS_NAV") == "1"}
+
     if cmd == "get_status":
         return {
             "msg": "status",
@@ -1325,7 +1382,8 @@ def _handle_control_command(doc):
             "mode": MODE,
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
-            "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
+            "gps_pos_ok": gnss_telemetry.position_ready(gnss_rtk),
+            "gps_navigation_live": os.getenv("ROVER_GNSS_NAV") == "1",
             "maintenance_mode": maintenance_mode,
             "metric_active": _metric.active,
             # Obstacle distances (left_dist/center_dist/right_dist) live only
@@ -1559,6 +1617,25 @@ def _handle_control_command(doc):
 
     # ---- Mission-level lifecycle ----
 
+    if cmd in ("mission_nav_claim", "mission_nav_release", "mission_nav_step"):
+        if cmd == "mission_nav_claim":
+            result = _mission.claim_navigation(doc.get("owner"))
+        elif cmd == "mission_nav_release":
+            result = _mission.release_navigation(doc.get("owner"))
+        else:
+            result = _mission.navigation_step(
+                doc.get("owner"), doc.get("mission_id"), doc.get("index"),
+                doc.get("task_id"), doc.get("operation"))
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        if cmd == "mission_nav_step" and doc.get("operation") == "arrived":
+            try:
+                _log_event(f"mission:{result['completed_task']['id']}", "success",
+                           "verified navigation executor arrival", None)
+            except Exception:
+                pass  # the persisted mission update is authoritative
+        return {"msg": "mission_progress", **result}
+
     if cmd == "mission_create":
         result = _mission.create(doc.get("tasks"))
         if "error" in result:
@@ -1603,7 +1680,10 @@ def _handle_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_reset":
-        return {"msg": "mission_progress", **_mission.reset()}
+        result = _mission.reset()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
 
     # ---- Task-level status ----
 
@@ -1667,7 +1747,12 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
             self._write_json(400, {"msg": "error", "data": f"invalid JSON body: {e}"})
             return
         try:
-            reply = _handle_control_command(doc)
+            # Serialize mission mutations and observations across bridge clients.
+            if str(doc.get("cmd", "")).startswith("mission_"):
+                with _mission_lock:
+                    reply = _handle_control_command(doc)
+            else:
+                reply = _handle_control_command(doc)
         except Exception as e:
             log_fault("platform_comms", str(e), cmd=doc.get("cmd"))
             reply = {"msg": "error", "data": str(e)}
@@ -1804,9 +1889,10 @@ def visualization_tick():
         else:
             vis = visL
 
-        gps_pos_ok = (gnss_rtk.lat is not None and gnss_rtk.lon is not None)
-        heading_ready = (getattr(gnss_rtk, "last_hpr_ts", 0.0) > 0.0)
-        fq = getattr(gnss_rtk, "fix_quality", 0)
+        gps_data = gnss_telemetry.snapshot(gnss_rtk) or {}
+        gps_pos_ok = gps_data.get("position_fresh", False)
+        heading_ready = gps_data.get("heading_fresh", False)
+        fq = gps_data.get("fix_quality", 0)
 
         txt = f"L:{Ld:.2f} C:{Cd:.2f} R:{Rd:.2f} ROI:{closest_roi:.2f} TH:{obs_thr:.2f} BAND:{band_half} GPS:{gps_pos_ok} HPR:{heading_ready} FQ:{fq} Prec:{precision_state['on']}"
         cv2.putText(vis, txt, (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,255), 2)
@@ -1885,9 +1971,9 @@ def autonomous_loop():
         now = time.time()
 
         # GNSS readiness
-        gps_pos_ok = (gnss_rtk.lat is not None and gnss_rtk.lon is not None)
-        gga_ts = getattr(gnss_rtk, "last_gga_ts", 0.0)
-        hpr_ts = getattr(gnss_rtk, "last_hpr_ts", 0.0)
+        gps_pos_ok = (_legacy_gnss.lat is not None and _legacy_gnss.lon is not None)
+        gga_ts = getattr(_legacy_gnss, "last_gga_ts", 0.0)
+        hpr_ts = getattr(_legacy_gnss, "last_hpr_ts", 0.0)
         heading_ready = (hpr_ts > 0.0) and ((now - hpr_ts) < 2.0)
         gps_steer_ok = gps_pos_ok and heading_ready
 
@@ -1899,10 +1985,10 @@ def autonomous_loop():
         if gps_pos_ok and new_gga:
             if prev_lat is not None and prev_lon is not None and prev_ts is not None:
                 dt = max(0.05, gga_ts - prev_ts)
-                d = gnss_rtk.haversine(prev_lat, prev_lon, gnss_rtk.lat, gnss_rtk.lon)
+                d = _legacy_gnss.haversine(prev_lat, prev_lon, _legacy_gnss.lat, _legacy_gnss.lon)
                 inst = d / dt
                 speed_mps = 0.7 * speed_mps + 0.3 * inst
-            prev_lat, prev_lon, prev_ts = gnss_rtk.lat, gnss_rtk.lon, gga_ts
+            prev_lat, prev_lon, prev_ts = _legacy_gnss.lat, _legacy_gnss.lon, gga_ts
 
         # Speed-aware ROI params
         dyn_band = int(clamp(BAND_BASE + BAND_GAIN_PER_MPS * speed_mps, BAND_MIN, BAND_MAX))
@@ -1936,38 +2022,38 @@ def autonomous_loop():
             time.sleep(0.02)
             continue
 
-        fq = getattr(gnss_rtk, "fix_quality", 0)
+        fq = getattr(_legacy_gnss, "fix_quality", 0)
         NAV_HOLD, TURN_HOLD = quality_pacing(fq)
 
         # Update GPS error only when we have new GGA + valid heading
         if gps_steer_ok and new_gga:
-            heading = gnss_rtk.get_heading(gnss_rtk.lat, gnss_rtk.lon)
+            heading = _legacy_gnss.get_heading(_legacy_gnss.lat, _legacy_gnss.lon)
             last_heading = heading
 
             wp_lat, wp_lon = (
-                gnss_rtk.MISSION[gnss_rtk.waypoint_index]
-                if gnss_rtk.waypoint_index < len(gnss_rtk.MISSION)
-                else (gnss_rtk.lat, gnss_rtk.lon)
+                _legacy_gnss.MISSION[_legacy_gnss.waypoint_index]
+                if _legacy_gnss.waypoint_index < len(_legacy_gnss.MISSION)
+                else (_legacy_gnss.lat, _legacy_gnss.lon)
             )
 
-            dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
+            dist_to_wp = _legacy_gnss.haversine(_legacy_gnss.lat, _legacy_gnss.lon, wp_lat, wp_lon)
             last_dist_to_wp = dist_to_wp
 
             if dist_to_wp < WAYPOINT_RADIUS:
-                gnss_rtk.waypoint_index += 1
-                if hasattr(gnss_rtk, "save_progress"):
-                    gnss_rtk.save_progress(gnss_rtk.waypoint_index)
+                _legacy_gnss.waypoint_index += 1
+                if hasattr(_legacy_gnss, "save_progress"):
+                    _legacy_gnss.save_progress(_legacy_gnss.waypoint_index)
 
-                if gnss_rtk.waypoint_index >= len(gnss_rtk.MISSION):
+                if _legacy_gnss.waypoint_index >= len(_legacy_gnss.MISSION):
                     stop()
                     break
 
-                wp_lat, wp_lon = gnss_rtk.MISSION[gnss_rtk.waypoint_index]
-                dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
+                wp_lat, wp_lon = _legacy_gnss.MISSION[_legacy_gnss.waypoint_index]
+                dist_to_wp = _legacy_gnss.haversine(_legacy_gnss.lat, _legacy_gnss.lon, wp_lat, wp_lon)
                 last_dist_to_wp = dist_to_wp
 
-            desired_bearing = gnss_rtk.bearing(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
-            last_gps_err = float(TURN_SIGN * gnss_rtk.angle_error(desired_bearing, heading))
+            desired_bearing = _legacy_gnss.bearing(_legacy_gnss.lat, _legacy_gnss.lon, wp_lat, wp_lon)
+            last_gps_err = float(TURN_SIGN * _legacy_gnss.angle_error(desired_bearing, heading))
 
         # Debug prints
         dbg_i += 1
@@ -2050,12 +2136,12 @@ def autonomous_loop():
             print("--------------------------")
 
         # Optional log
-        if gps_pos_ok and hasattr(gnss_rtk, "log_event"):
-            gnss_rtk.log_event(
-                gnss_rtk.lat, gnss_rtk.lon, last_heading, last_dist_to_wp, state,
+        if gps_pos_ok and hasattr(_legacy_gnss, "log_event"):
+            _legacy_gnss.log_event(
+                _legacy_gnss.lat, _legacy_gnss.lon, last_heading, last_dist_to_wp, state,
                 center_dist, left_dist, right_dist,
                 f"FQ={fq} v={speed_mps:.2f} thr={dyn_thresh:.2f}",
-                gnss_rtk.waypoint_index
+                _legacy_gnss.waypoint_index
             )
 
         time.sleep(0.02)

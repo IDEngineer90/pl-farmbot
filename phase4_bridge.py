@@ -28,7 +28,7 @@ class MotionWindow:
             if self.timer and self.ticket == ticket:
                 self.halt("phase4_watchdog")
 
-    def step(self, ticket, safe, native_guard=None):
+    def step(self, ticket, safe, native_guard=None, gps_guard=None, gps_safe=None):
         normal = os.getenv("ROVER_PHASE4_LIVE") == "1"
         survey = os.getenv("ROVER_FIRST_MAP_LIVE") == "1"
         if normal == survey:
@@ -42,8 +42,11 @@ class MotionWindow:
         path.unlink()
         code = doc["code"]
         first = doc.get("first_map") is True
+        gps = doc.get("gps_outdoor") is True
         if (
             first != survey
+            or (gps and (not normal or first or doc.get("native_session") or
+                         os.getenv("ROVER_GNSS_NAV") != "1" or gps_guard is None or gps_safe is None))
             or (first and (not doc.get("native_session") or native_guard is None))
             or (self.owner and time.monotonic() >= self.deadline)
             or self.epoch != doc["epoch"]
@@ -51,11 +54,14 @@ class MotionWindow:
             or code not in ("L", "R", "F", "S")
             or not 0 <= time.monotonic() - doc["issued"] <= 0.15
             or (doc.get("native_session") and native_guard is None)
-            or (native_guard is not None and not native_guard(doc))
-            or not safe()
+            or (gps and (not gps_guard(doc) or not gps_safe()))
+            or (not gps and ((native_guard is not None and not native_guard(doc)) or not safe()))
         ):
             self.halt("phase4_interlock")
             raise ValueError("expired or unsafe navigation request")
+        if gps and not 0 <= time.monotonic() - doc["issued"] <= 0.15:
+            self.halt("gps_ticket_expired_during_check")
+            raise ValueError("GPS ticket expired during checks")
         if self.timer:
             self.timer.cancel()
         self.active_native = doc if code!="S" and doc.get("native_session") else None
