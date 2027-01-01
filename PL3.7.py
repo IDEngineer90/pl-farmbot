@@ -1246,6 +1246,7 @@ def _log_event(task, outcome, notes, capture_id):
 # waypoint_index/save_progress() - this is agent-driven, not
 # distance-triggered, so it works the same whether or not GPS is live.
 _mission = MissionTracker()
+_mission_lock = threading.RLock()
 
 _OUTCOME_TO_LOG = {"done": "success", "failed": "failure", "skipped": "info"}
 
@@ -1616,6 +1617,25 @@ def _handle_control_command(doc):
 
     # ---- Mission-level lifecycle ----
 
+    if cmd in ("mission_nav_claim", "mission_nav_release", "mission_nav_step"):
+        if cmd == "mission_nav_claim":
+            result = _mission.claim_navigation(doc.get("owner"))
+        elif cmd == "mission_nav_release":
+            result = _mission.release_navigation(doc.get("owner"))
+        else:
+            result = _mission.navigation_step(
+                doc.get("owner"), doc.get("mission_id"), doc.get("index"),
+                doc.get("task_id"), doc.get("operation"))
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        if cmd == "mission_nav_step" and doc.get("operation") == "arrived":
+            try:
+                _log_event(f"mission:{result['completed_task']['id']}", "success",
+                           "verified navigation executor arrival", None)
+            except Exception:
+                pass  # the persisted mission update is authoritative
+        return {"msg": "mission_progress", **result}
+
     if cmd == "mission_create":
         result = _mission.create(doc.get("tasks"))
         if "error" in result:
@@ -1660,7 +1680,10 @@ def _handle_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_reset":
-        return {"msg": "mission_progress", **_mission.reset()}
+        result = _mission.reset()
+        if "error" in result:
+            return {"msg": "error", "data": result["error"]}
+        return {"msg": "mission_progress", **result}
 
     # ---- Task-level status ----
 
@@ -1724,7 +1747,12 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
             self._write_json(400, {"msg": "error", "data": f"invalid JSON body: {e}"})
             return
         try:
-            reply = _handle_control_command(doc)
+            # Serialize mission mutations and observations across bridge clients.
+            if str(doc.get("cmd", "")).startswith("mission_"):
+                with _mission_lock:
+                    reply = _handle_control_command(doc)
+            else:
+                reply = _handle_control_command(doc)
         except Exception as e:
             log_fault("platform_comms", str(e), cmd=doc.get("cmd"))
             reply = {"msg": "error", "data": str(e)}

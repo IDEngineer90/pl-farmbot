@@ -9,6 +9,7 @@ from .arm_state import ARM_STATE
 from .autonomy_tools import battery
 from autonomy_envelope import check_config, arm_parked, require, check_goal
 import hybrid_navigation as gpsnav
+from mission_navigation import ProgressWatch
 
 
 def bridge(cmd, **kw):
@@ -120,6 +121,7 @@ def run(plan, token, run_id, ready):
                 deadline = time.monotonic() + env["max_duration_s"]
                 travel = 0.0
                 previous = plan["start"]
+                progress = ProgressWatch()
                 while time.monotonic() < deadline:
                     ops.authorize(token)
                     require(ops.digest(ops.lease()) == plan["lease_digest"], "lease changed")
@@ -140,8 +142,11 @@ def run(plan, token, run_id, ready):
                     require(travel < env["max_distance_m"], "GPS distance budget reached")
                     depth = bridge("check_clearance", clearance_m=cfg["clearance_m"])
                     code, reason = gpsnav.decision(gps, cfg, plan["goal"], depth)
-                    record(distance_m=gpsnav.distance(point, plan["goal"]), travel_m=travel,
-                           reason=reason)
+                    remaining = gpsnav.distance(point, plan["goal"])
+                    record(distance_m=remaining, travel_m=travel, reason=reason)
+                    if code != "S" and progress.blocked(time.monotonic(), remaining):
+                        record(state="stopped", reason="no_waypoint_progress")
+                        break
                     if code == "S":
                         record(state="arrived" if reason == "arrived" else "stopped")
                         break
