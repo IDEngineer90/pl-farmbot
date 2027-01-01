@@ -20,11 +20,13 @@ from datetime import datetime
 import serial_ports
 
 # ================= CONFIG =================
-RTK_BAUD = 115200
+RTK_BAUD = int(os.environ.get("RTK_BAUD", "115200"))
 # Auto-detected (the port streaming NMEA sentences), not a fixed
 # /dev/ttyUSBx - see serial_ports.py. Set the RTK_PORT env var to pin it
 # if auto-detection ever picks wrong.
-RTK_PORT = serial_ports.find_gnss_port(baud=RTK_BAUD)
+RTK_PORT = serial_ports.find_gnss_port(
+    baud=RTK_BAUD, exclude=[os.environ["ARDUINO_PORT"]] if os.environ.get("ARDUINO_PORT") else None
+)
 
 NTRIP_HOST = "clients.onocoy.com"
 NTRIP_PORT = 2101
@@ -191,12 +193,12 @@ def parse_gga(sentence: str):
     parts = sentence.split(",")
     if len(parts) < 10:
         return
-    if parts[6] == "0":
-        return
     try:
-        la = nmea_to_decimal(parts[2], parts[3])
-        lo = nmea_to_decimal(parts[4], parts[5])
         fq = int(parts[6]) if parts[6] else 0
+        la = nmea_to_decimal(parts[2], parts[3]) if fq > 0 else None
+        lo = nmea_to_decimal(parts[4], parts[5]) if fq > 0 else None
+        if fq > 0 and (la is None or lo is None or not -90 <= la <= 90 or not -180 <= lo <= 180):
+            return
         st = int(parts[7]) if parts[7] else 0
         hp = float(parts[8]) if parts[8] else None
 
@@ -228,7 +230,7 @@ def parse_gnhpr(sentence: str):
         q = int(parts[5]) if len(parts) > 5 and parts[5] else None
         st = int(parts[6]) if len(parts) > 6 and parts[6] else None
 
-        if hdg is None:
+        if hdg is None or not math.isfinite(hdg):
             return
 
         now = time.time()
@@ -292,7 +294,7 @@ def gnss_reader():
                     continue
 
                 # Position (any talker)
-                if "GGA" in line:
+                if line[3:6] == "GGA":
                     parse_gga(line)
                     continue
 
@@ -301,9 +303,14 @@ def gnss_reader():
                     parse_gnhpr(line)
                     continue
 
+            if len(buffer) > 8192:
+                buffer = b""
+
         except Exception:
-            pass
+            # USB disconnects otherwise spin and starve camera processing.
+            time.sleep(0.25)
 
 # Start threads automatically on import
-threading.Thread(target=ntrip_thread, daemon=True).start()
+if NTRIP_USER and NTRIP_PASSWORD:
+    threading.Thread(target=ntrip_thread, daemon=True).start()
 threading.Thread(target=gnss_reader, daemon=True).start()
