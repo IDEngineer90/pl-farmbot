@@ -104,7 +104,16 @@ def free(safe,p):
     return 0<=y<safe.shape[0] and 0<=x<safe.shape[1] and bool(safe[y,x])
 
 
-def astar(safe,start,goal):
+def astar(safe,start,goal,preferred_side="auto"):
+    # Advisory tie/route bias relative to the start-to-goal line. Never
+    # changes which cells are traversable; cost is still >= unit distance.
+    if preferred_side not in ("auto","left","right"):
+        raise ValueError("invalid route side preference")
+    gx,gy=goal[0]-start[0],goal[1]-start[1]
+    def step_cost(q):
+        cross=gx*(q[1]-start[1])-gy*(q[0]-start[0])
+        penalized=(preferred_side=="left" and cross<0) or (preferred_side=="right" and cross>0)
+        return 2 if penalized else 1
     if not free(safe,start) or not free(safe,goal):
         raise ValueError("start or goal outside conservatively free footprint")
     todo=[(0,0,start)]
@@ -121,11 +130,12 @@ def astar(safe,start,goal):
             return path[::-1]
         for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
             nxt=p[0]+dx,p[1]+dy
-            if not free(safe,nxt) or (nxt in costs and costs[nxt]<=cost+1):
+            new_cost=cost+step_cost(nxt)
+            if not free(safe,nxt) or (nxt in costs and costs[nxt]<=new_cost):
                 continue
-            costs[nxt]=cost+1
+            costs[nxt]=new_cost
             came[nxt]=p
-            heapq.heappush(todo,(cost+1+abs(nxt[0]-goal[0])+abs(nxt[1]-goal[1]),cost+1,nxt))
+            heapq.heappush(todo,(new_cost+abs(nxt[0]-goal[0])+abs(nxt[1]-goal[1]),new_cost,nxt))
     raise ValueError("no conservatively free path")
 
 
@@ -154,3 +164,4 @@ def compare(a,b):
             "newly_occupied_examples_m":positions(appeared),"newly_free_examples_m":positions(disappeared),
             "unknown_transition_count":int(((ga==-1)!=(gb==-1)).sum()),
             "note":"Unknown cells are not treated as cleared obstacles."}
+

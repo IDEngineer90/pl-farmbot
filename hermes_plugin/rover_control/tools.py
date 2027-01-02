@@ -272,6 +272,20 @@ def platform_get_status(args, **kw):
         return _error(f"platform bridge unreachable: {e}")
 
 
+
+def rtk_detour_assist(args, **kw):
+    """Ask the locally authorized controller to stop and replan an active detour."""
+    try:
+        keys=("mission_id","run_id","current_index","event_seq","preferred_side")
+        if not isinstance(args,dict) or set(args)!=set(keys):
+            return _error("exact assist arguments required; read platform_get_status first")
+        reply=_bridge_call({"cmd":"rtk_detour_assist",**{k:args[k] for k in keys}})
+        if not isinstance(reply,dict) or reply.get("msg")!="rtk_detour_assist" or reply.get("accepted") is not True:
+            return _error(str(reply.get("data","assist rejected")) if isinstance(reply,dict) else "invalid bridge response")
+        return _ok(reply)
+    except Exception as e:
+        return _error(str(e))
+
 def platform_get_gps(args, **kw):
     try:
         return _ok(_bridge_call_require_ack({"cmd":"get_gps"}))
@@ -465,42 +479,67 @@ def platform_describe_image(args, **kw):
         return _error(str(e))
 
 
+def _mission_reply(command):
+    """Never present a bridge-level mission error as a successful action."""
+    try:
+        result=_bridge_call(command)
+        if not isinstance(result,dict) or result.get("msg")!="mission_progress":
+            return _error(str(result.get("data","mission request rejected")) if isinstance(result,dict) else "invalid mission reply")
+        return _ok(result)
+    except Exception as exc:
+        return _error(str(exc))
+
+
 @_control_action
 def mission_create(args, **kw):
-    try:
-        return _ok(_bridge_call({"cmd": "mission_create", "tasks": args["tasks"]}))
-    except Exception as e:
-        return _error(str(e))
+    command={"cmd":"mission_create","tasks":args["tasks"]}
+    if "expected_mission_id" in args:
+        command["expected_mission_id"]=args["expected_mission_id"]
+    return _mission_reply(command)
 
 
 @_control_action
+def _mission_start_legacy(args, **kw):
+    return _mission_reply({"cmd":"mission_start"})
+
+
 def mission_start(args, **kw):
-    try:
-        return _ok(_bridge_call({"cmd": "mission_start"}))
-    except Exception as e:
-        return _error(str(e))
+    # Locally authorized RTK start acquires the PL action lock itself.
+    # Taking a second lock in this process would block physical activation.
+    if "mission_id" in args:
+        return _mission_reply({"cmd":"mission_start","mission_id":args["mission_id"]})
+    return _mission_start_legacy(args,**kw)
 
 
 def mission_pause(args, **kw):
-    try:
-        return _ok(_bridge_call({"cmd": "mission_pause"}))
-    except Exception as e:
-        return _error(str(e))
+    command={"cmd":"mission_pause"}
+    if "mission_id" in args:
+        command["mission_id"]=args["mission_id"]
+    return _mission_reply(command)
 
 
 @_control_action
+def _mission_resume_legacy(args, **kw):
+    return _mission_reply({"cmd":"mission_resume"})
+
+
 def mission_resume(args, **kw):
-    try:
-        return _ok(_bridge_call({"cmd": "mission_resume"}))
-    except Exception as e:
-        return _error(str(e))
+    if "mission_id" in args:
+        return _mission_reply({"cmd":"mission_resume","mission_id":args["mission_id"]})
+    return _mission_resume_legacy(args,**kw)
 
 
 def mission_cancel(args, **kw):
-    try:
-        return _ok(_bridge_call({"cmd": "mission_cancel"}))
-    except Exception as e:
-        return _error(str(e))
+    command={"cmd":"mission_cancel"}
+    if "mission_id" in args:
+        command["mission_id"]=args["mission_id"]
+    return _mission_reply(command)
+
+
+@_control_action
+def mission_delete(args, **kw):
+    return _mission_reply({"cmd":"mission_delete","mission_id":args["mission_id"],
+                           "confirm_delete":args.get("confirm_delete") is True})
 
 
 def mission_get_progress(args, **kw):
@@ -2013,6 +2052,14 @@ def guarded_handler(name,handler):
     # Emergency stop never waits behind a blocked serial move.
     @functools.wraps(handler)
     def wrapped(args,**kw):
+        # Scoped RTK cancellation is administrative only. Never invoke an
+        # arm/base stop implicitly from the Mission Analyst's tool call.
+        if name=="mission_cancel":
+            if not isinstance(args.get("mission_id"),str):
+                return _error("exact mission_id required for administrative cancellation")
+            if _task_active():
+                return _error("supervised arm task active; Robot Operator must stop first")
+            return handler(args,**kw)
         if name in ("arm_stop","robot_stop","platform_stop","mission_pause","mission_cancel","arm_task_cancel"):
             _TASK_CANCEL.set()
             if name in ("platform_stop","mission_pause","mission_cancel") and _task_active():
@@ -2029,3 +2076,4 @@ def guarded_handler(name,handler):
             return handler(args,**kw)
         finally: _TASK_LOCK.release()
     return wrapped
+

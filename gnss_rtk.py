@@ -18,6 +18,7 @@ import threading
 from datetime import datetime
 
 import serial_ports
+import nmea_rtk
 
 # ================= CONFIG =================
 RTK_BAUD = 115200
@@ -34,8 +35,6 @@ MOUNTPOINT = "NRBY_ADV"
 NTRIP_USER = os.environ.get("NTRIP_USER", "")
 NTRIP_PASSWORD = os.environ.get("NTRIP_PASSWORD", "")
 
-MISSION_FILE = "mission.json"
-PROGRESS_FILE = "progress.json"
 LOG_FILE = "robot_log.csv"
 
 # Heading freshness / COG fallback
@@ -43,7 +42,7 @@ HEADING_TIMEOUT_S = 2.0
 MIN_COG_MOVE_M = 0.30
 
 # ================= SERIAL =================
-rtk = serial.Serial(RTK_PORT, RTK_BAUD, timeout=1)
+rtk = serial.Serial(RTK_PORT, RTK_BAUD, timeout=1, exclusive=True)
 time.sleep(2)
 
 # ================= STATE =================
@@ -53,6 +52,7 @@ state_lock = threading.Lock()
 lat = None
 lon = None
 last_gga_ts = 0.0
+gga_epoch = None
 
 # GGA quality fields
 fix_quality = 0
@@ -62,6 +62,7 @@ hdop = None
 # Heading (from GNHPR)
 current_heading = None
 last_hpr_ts = 0.0
+hpr_epoch = None
 hpr_quality = None
 hpr_sats = None
 pitch = None
@@ -72,30 +73,7 @@ prev_lat = None
 prev_lon = None
 gps_heading = None
 
-# Mission progress
-waypoint_index = 0
-
-# ================= MISSION =================
-def load_mission():
-    if not os.path.exists(MISSION_FILE):
-        return []
-    with open(MISSION_FILE, "r") as f:
-        return json.load(f)
-
-def save_progress(idx: int):
-    with open(PROGRESS_FILE, "w") as f:
-        json.dump({"index": int(idx)}, f)
-
-def load_progress():
-    if not os.path.exists(PROGRESS_FILE):
-        return 0
-    try:
-        return int(json.load(open(PROGRESS_FILE)).get("index", 0))
-    except Exception:
-        return 0
-
-MISSION = load_mission()
-waypoint_index = load_progress()
+# Mission and waypoint state belongs exclusively to MissionTracker.
 
 # ================= LOGGING =================
 if not os.path.exists(LOG_FILE):
@@ -182,65 +160,42 @@ def nmea_to_decimal(raw, direction):
         dec *= -1
     return dec
 
-def parse_gga(sentence: str):
-    """
-    $GNGGA,time,lat,N,lon,E,fix,sats,hdop,alt,M,...
-    talker may be GN/GP/GA/etc. We match by 'GGA' in caller.
-    """
-    global lat, lon, last_gga_ts, fix_quality, sats, hdop
-    parts = sentence.split(",")
-    if len(parts) < 10:
-        return
-    if parts[6] == "0":
-        return
+def parse_gga(sentence):
+    global lat, lon, last_gga_ts, fix_quality, sats, hdop, gga_epoch
     try:
-        la = nmea_to_decimal(parts[2], parts[3])
-        lo = nmea_to_decimal(parts[4], parts[5])
-        fq = int(parts[6]) if parts[6] else 0
-        st = int(parts[7]) if parts[7] else 0
-        hp = float(parts[8]) if parts[8] else None
-
-        now = time.time()
-        with state_lock:
-            lat = la
-            lon = lo
-            fix_quality = fq
-            sats = st
-            hdop = hp
-            last_gga_ts = now
-    except Exception:
-        pass
-
-def parse_gnhpr(sentence: str):
-    """
-    UM982 attitude sentence:
-      $GNHPR,utc,heading,pitch,roll,quality,sats,...*CS
-    """
-    global current_heading, last_hpr_ts, hpr_quality, hpr_sats, pitch, roll
-    main = sentence.split("*", 1)[0]
-    parts = main.split(",")
-    if len(parts) < 5:
-        return
-    try:
-        hdg = float(parts[2]) % 360 if parts[2] else None
-        pit = float(parts[3]) if parts[3] else None
-        rol = float(parts[4]) if parts[4] else None
-        q = int(parts[5]) if len(parts) > 5 and parts[5] else None
-        st = int(parts[6]) if len(parts) > 6 and parts[6] else None
-
-        if hdg is None:
+        p = nmea_rtk.parse_gga(sentence)
+    except (TypeError, ValueError, OverflowError):
+        return  # invalid checksum/fields never extend freshness
+    with state_lock:
+        # Duplicate UTC samples never extend freshness. A fix-loss report
+        # still invalidates position immediately, including at the same UTC.
+        if not nmea_rtk.newer_epoch(p["epoch"], gga_epoch):
+            if p["quality"] != 4:
+                fix_quality = p["quality"]
+                if p["quality"] == 0:
+                    lat = lon = None
             return
+        lat, lon = p["lat"], p["lon"]
+        fix_quality, sats, hdop = p["quality"], p["satellites"], p["hdop"]
+        gga_epoch, last_gga_ts = p["epoch"], time.time()
 
-        now = time.time()
-        with state_lock:
-            current_heading = hdg
-            last_hpr_ts = now
-            pitch = pit
-            roll = rol
-            hpr_quality = q
-            hpr_sats = st
-    except Exception:
-        pass
+
+def parse_gnhpr(sentence):
+    global current_heading, last_hpr_ts, hpr_quality, hpr_sats, pitch, roll, hpr_epoch
+    try:
+        p = nmea_rtk.parse_hpr(sentence)
+    except (TypeError, ValueError, OverflowError):
+        return
+    with state_lock:
+        if not nmea_rtk.newer_epoch(p["epoch"], hpr_epoch):
+            if p["quality"] != hpr_quality or p["heading"] is None:
+                current_heading = None
+                hpr_quality = p["quality"]
+            return
+        current_heading, hpr_quality, hpr_sats = p["heading"], p["quality"], p["satellites"]
+        pitch, roll = p["pitch"], p["roll"]
+        hpr_epoch, last_hpr_ts = p["epoch"], time.time()
+
 
 # ================= GNSS THREADS =================
 def _connect_ntrip():
@@ -285,6 +240,9 @@ def gnss_reader():
                 continue
 
             buffer += data
+            if len(buffer) > 16384 and b"\n" not in buffer:
+                buffer = b""
+                continue
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
                 line = line.decode(errors="ignore").strip()
@@ -292,7 +250,7 @@ def gnss_reader():
                     continue
 
                 # Position (any talker)
-                if "GGA" in line:
+                if len(line) >= 7 and line[3:6] == "GGA" and line[6] == ",":
                     parse_gga(line)
                     continue
 
@@ -307,3 +265,4 @@ def gnss_reader():
 # Start threads automatically on import
 threading.Thread(target=ntrip_thread, daemon=True).start()
 threading.Thread(target=gnss_reader, daemon=True).start()
+

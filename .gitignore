@@ -79,3 +79,7 @@ supervisor_schedule.json
 /RobotTraining/
 /.venv-training/
 *.safetensors
+
+# Local reviewed RTK working-area measurements; never commit.
+rtk_mission_config.json
+

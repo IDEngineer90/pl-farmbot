@@ -11,8 +11,9 @@ TOOL_SCHEMAS = {
         "description": (
             "Read the mobile platform's current mode (AUTO/MANUAL), "
             "precision-mode state, last drive command sent, and whether "
-            "GPS has a position fix. Read-only, no motion. Does NOT "
-            "include obstacle distances yet."
+            "GPS has a position fix. rtk_mission reports detour state, run ID, "
+            "event sequence and recent events, assist availability and hold reason. "
+            "Read-only; check this before suggesting a detour or reporting arrival."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -271,7 +272,8 @@ TOOL_SCHEMAS = {
             "do anything - both are rejected while the mission is "
             "not_started, paused, cancelled, or completed. Fails if the "
             "mission was cancelled or already completed - create or reset "
-            "one first."
+            "one first. This only changes logical mission state; physical RTK "
+            "navigation requires a separate local reviewed AUTO start."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -338,7 +340,8 @@ TOOL_SCHEMAS = {
             "need two separate calls - pass capture_id here too if you "
             "have evidence to archive with it. Does NOT retry a failed "
             "task automatically - that decision is yours. Requires the "
-            "mission to be running."
+            "mission to be running. A GPS goto cannot be marked done by this tool; "
+            "only the local RTK navigator can commit verified arrival."
         ),
         "parameters": {
             "type": "object",
@@ -1026,3 +1029,65 @@ TOOL_SCHEMAS["arm_task_step"] = {"name":"arm_task_step","description":"Run exact
 TOOL_SCHEMAS["arm_get_task_status"] = {"name":"arm_get_task_status","description":"Read persistent task progress; interrupted jobs never auto-resume.","parameters":{"type":"object","properties":{},"required":[]}}
 
 TOOL_SCHEMAS["arm_task_cancel"] = {"name":"arm_task_cancel","description":"Cancel task and send stop to platform and arm; inspect held object manually.","parameters":{"type":"object","properties":{},"required":[]}}
+
+
+
+TOOL_SCHEMAS["rtk_detour_assist"] = {
+    "name":"rtk_detour_assist",
+    "description":(
+        "Ask the local controller to STOP and replan an active, locally commissioned "
+        "RTK detour. Read platform_get_status first and copy rtk_mission mission_id, "
+        "run_id, current_index and event_seq exactly. Only when agent_assist_available "
+        "is true. preferred_side is an advisory bias (left/right relative to goal "
+        "or auto); the controller validates all safety limits. No direct drive, no "
+        "new goal, no restart from HOLD. Accepted is not proof of motion/arrival."
+    ),
+    "parameters":{"type":"object","properties":{
+        "mission_id":{"type":"string"},"run_id":{"type":"string"},
+        "current_index":{"type":"integer","minimum":0},
+        "event_seq":{"type":"integer","minimum":1},
+        "preferred_side":{"type":"string","enum":["auto","left","right"]}
+    },"required":["mission_id","run_id","current_index","event_seq","preferred_side"],
+       "additionalProperties":False}
+}
+
+
+# GPS mission lifecycle extension. Legacy action callers retain their old
+# fields; managed RTK agents always use the scoped identity arguments.
+_MISSION_ID = {"type":"string","description":"Exact mission_id from fresh mission_get_progress."}
+TOOL_SCHEMAS["mission_create"]["description"] = (
+    "Save a validated mission without motion. RTK agents must read mission_get_progress "
+    "and pass expected_mission_id (null if no mission). Submit 1..20 goto tasks, each "
+    "with id,type=goto,lat,lon,radius_m. Do not replace a saved pending/running/paused mission."
+)
+TOOL_SCHEMAS["mission_create"]["parameters"]["properties"]["expected_mission_id"] = {
+    "type":["string","null"],"description":"Current mission_id from fresh progress, null for a deleted mission."}
+for _name in ("mission_start","mission_pause","mission_resume","mission_cancel"):
+    TOOL_SCHEMAS[_name]["parameters"]["properties"]["mission_id"] = dict(_MISSION_ID)
+TOOL_SCHEMAS["mission_start"]["description"] = (
+    "Activate exact GPS mission_id only after the local UI issues one-use START authorization. "
+    "Uses commissioned RTK executor. No grant or lost interlock means error. Legacy calls without "
+    "mission_id change logical state only outside dedicated RTK mode."
+)
+TOOL_SCHEMAS["mission_resume"]["description"] = (
+    "Resume the exact paused GPS mission_id from its saved unfinished waypoint after fresh local "
+    "one-use RESUME authorization. Never automatically restart a fault or skip a waypoint."
+)
+TOOL_SCHEMAS["mission_pause"]["description"] = "Pause and stop the current mission; supply exact mission_id. Preserves all completed tasks and progress."
+TOOL_SCHEMAS["mission_cancel"]["description"] = "Cancel and stop the exact mission_id permanently; retains the record until explicit deletion."
+TOOL_SCHEMAS["mission_delete"] = {
+    "name":"mission_delete",
+    "description":"After explicit user request, delete the exact stopped saved mission and clear all current route/progress. Not a reset. Refuses moving/running missions. Does not erase unrelated history.",
+    "parameters":{"type":"object","properties":{"mission_id":dict(_MISSION_ID),
+        "confirm_delete":{"type":"boolean","const":True},
+        "control_token":{"type":"string","description":"Own token only if a shared lease requires one."}},
+        "required":["mission_id","confirm_delete"],"additionalProperties":False}
+}
+
+# RTK administrative cancellation v1
+TOOL_SCHEMAS["mission_cancel"]["description"] = (
+    "Administrative cancellation of an exact stopped GPS mission_id; ask Robot Operator to pause first. "
+    "Refuses running or moving missions. Retains saved record until explicit deletion. "
+    "Requires fresh mission_id. Legacy bridge cancellation outside dedicated RTK mode is separate."
+)
+TOOL_SCHEMAS["mission_cancel"]["parameters"]["required"] = ["mission_id"]
