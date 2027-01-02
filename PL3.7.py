@@ -1112,7 +1112,7 @@ frame.pack(pady=10)
 
 tk.Button(frame, text="Forward", width=10, command=lambda: _local_manual_command("F")).grid(row=0, column=1)
 tk.Button(frame, text="Left",    width=10, command=lambda: _local_manual_command("L")).grid(row=1, column=0)
-tk.Button(frame, text="STOP ALL", width=10, command=lambda: _local_manual_command("S")).grid(row=1, column=1)
+tk.Button(frame, text="STOP BASE", width=10, command=lambda: _local_manual_command("S")).grid(row=1, column=1)
 tk.Button(frame, text="Right",   width=10, command=lambda: _local_manual_command("R")).grid(row=1, column=2)
 tk.Button(frame, text="Back",    width=10, command=lambda: _local_manual_command("B")).grid(row=2, column=1)
 tk.Button(frame, text="Up",      width=10, command=lambda: _local_aux_command("U")).grid(row=3, column=0)
@@ -1292,7 +1292,7 @@ def _local_manual_command(code):
                     if "error" in result:
                         raise RuntimeError(result["error"])
                 except Exception as exc:
-                    manual_status.config(text="Stopped; mission pause unconfirmed")
+                    manual_status.config(text="Stop sent; mission pause unconfirmed")
                     _log_motion_event("local_pause_failed",error=str(exc))
                     return False
             manual_status.config(text=("Manual hold — resolve stop fault before jogging" if _rtk_stop_failed
