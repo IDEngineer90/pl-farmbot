@@ -21,5 +21,26 @@
   "heading_offset_deg": null,
   "turn_sign": null,
   "allow_turns": false,
-  "turn_swept_area_verified": false
+  "turn_swept_area_verified": false,
+  "detour": {
+    "enabled": false,
+    "survey_verified": false,
+    "gnss_base_reference_verified": false,
+    "camera_projection_verified": false,
+    "controlled_area_verified": false,
+    "reviewed_at": null,
+    "camera_serial": null,
+    "footprint_radius_m": null,
+    "height_m": null,
+    "floor_tolerance_m": null,
+    "projection_error_m": null,
+    "max_attempts": null,
+    "max_extra_distance_m": null,
+    "max_detour_s": null,
+    "R_body_camera": null,
+    "t_body_camera_m": null,
+    "survey": null,
+    "static_projection_error_m": null,
+    "max_turn_rate_deg_s": null
+  }
 }

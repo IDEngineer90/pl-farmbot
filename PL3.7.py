@@ -497,6 +497,7 @@ if right_serial is not None:
 latest_left = None
 latest_right = None
 latest_metric_ts = None
+latest_left_intrinsics = None
 latest_frame_ts = None  # time.time() of the last successful frame grab - see MAX_FRAME_AGE_S
 frame_lock = threading.Lock()
 
@@ -542,7 +543,7 @@ if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rt
         print("Optional localization unavailable:",exc)
 
 def realsense_thread():
-    global latest_left, latest_right, latest_frame_ts, latest_metric_ts, RUNNING
+    global latest_left, latest_right, latest_frame_ts, latest_metric_ts, latest_left_intrinsics, RUNNING
     while RUNNING:
         try:
             with camera_reconfig_lock:
@@ -552,6 +553,15 @@ def realsense_thread():
                 acquired = time.time()
                 dL = fL.get_depth_frame()
                 arrL = np.asanyarray(dL.get_data()).copy() if dL else None
+                intr = None
+                if dL:
+                    try:
+                        di = dL.profile.as_video_stream_profile().get_intrinsics()
+                        intr = (di.fx,di.fy,di.ppx,di.ppy)
+                    except Exception:
+                        # Normal sector-only mode still works; detour projection
+                        # refuses to use a frame without its own intrinsics.
+                        pass
                 if dL and _sensor_worker and not _scan_hold():
                     try:
                         # Only synchronized while LEFT's own IR stream is
@@ -572,6 +582,7 @@ def realsense_thread():
 
             with frame_lock:
                 latest_left = arrL
+                latest_left_intrinsics = intr
                 latest_right = arrR
                 latest_frame_ts = acquired
                 latest_metric_ts = time.monotonic()
@@ -1923,11 +1934,19 @@ def _rtk_depth(policy):
         left = None if latest_left is None else latest_left.copy()
         right = None if latest_right is None else latest_right.copy()
         stamp = latest_frame_ts
-    return dict(describe_clearance(left,right,depth_scales.get(left_serial),
+        intr = latest_left_intrinsics
+    result = dict(describe_clearance(left,right,depth_scales.get(left_serial),
                 depth_scales.get(right_serial),frame_ts=stamp,now=time.time(),
                 max_age_s=.35,expect_right=right_serial is not None,band_half=100,
                 clearance_m=policy.clearance_m,minimum_valid_fraction=.80),
                 frame_timestamp=stamp)
+    if policy.detour is not None:
+        from rtk_detours import project
+        if right_serial is not None:
+            raise ValueError("detour projection is commissioned for one camera only")
+        if result["fresh"]:
+            result["detour_points"] = project(left,intr,policy.detour,depth_scales.get(left_serial),left_serial)
+    return result
 
 def _rtk_power_ok(policy):
     # Reuse the existing battery monitor's timestamped observation. Unknown

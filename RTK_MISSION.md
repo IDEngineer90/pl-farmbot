@@ -45,9 +45,11 @@ segment are handled automatically.
   not independent wheel-speed measurement.
 - Stale, obstructed or unknown perception, RTK degradation, loss of heading,
   suspected stall/jump, timeout, operator stop, or interruption pauses the
-  mission. No automatic resumption. The first implementation deliberately
-  stops for obstacles instead of making unverified detours. Use an approved
-  alternative route after inspection.
+  mission. No automatic resumption after a HOLD. With the optional detour
+  controller enabled, an ordinary obstacle inside the reviewed test area
+  can first trigger a stop-and-plan sequence; details in [RTK_DETOURS.md](RTK_DETOURS.md).
+  Emergency stops, unobserved/unsafe routes and lost evidence still pause
+  and require local review. Default detour mode is disabled.
 - Turning is disabled unless separately commissioned. A front/wrist camera
   does not by itself prove complete swept-volume clearance; leave turning
   disabled until the swept area and the sensing geometry are verified.
@@ -65,6 +67,7 @@ git pull --ff-only
 python3 -m unittest discover -s tests -p 'test_rtk_mission.py' -v
 python3 -m unittest discover -s tests -p 'test_goal_coordinator.py' -v
 python3 -m unittest discover -s tests -p 'test_rtk_pl_wiring.py' -v
+python3 -m unittest discover -s tests -p 'test_rtk_detours.py' -v
 ```
 
 These test simulated sensor observations, the pure decision logic, tracker

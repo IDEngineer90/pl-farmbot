@@ -26,9 +26,22 @@ def main():
     p.add_argument("--duration",type=float,default=30)
     p.add_argument("--camera",action="store_true")
     p.add_argument("--camera-serial",help="optional specific RealSense device")
+    p.add_argument("--detour-geometry",help="optional local JSON containing measured detour camera geometry; read-only projection check")
     a=p.parse_args()
     if not math.isfinite(a.duration) or not 5<=a.duration<=300:
         p.error("duration 5..300 seconds")
+    geometry=None
+    if a.detour_geometry:
+        if not a.camera:
+            p.error("--detour-geometry requires --camera")
+        from pathlib import Path
+        from rtk_detours import _num, mount
+        geometry=json.loads(Path(a.detour_geometry).read_text())
+        geometry=geometry.get("detour",geometry)
+        mount(geometry)
+        if not all(_num(geometry.get(k),lo,hi) for k,lo,hi in
+                   (("height_m",.15,4),("floor_tolerance_m",.005,.05),("projection_error_m",.05,.75))):
+            p.error("measured height, floor tolerance and projection error required")
     # Existing module owns receiver and NTRIP only; deliberately not PL.
     import gnss_rtk
     pipeline=None
@@ -46,6 +59,7 @@ def main():
                 profile=candidate.start(cfg)
                 pipeline=candidate
                 scale=profile.get_device().first_depth_sensor().get_depth_scale()
+                serial=profile.get_device().get_info(rs.camera_info.serial_number)
             except Exception as e:
                 camera_error=str(e)
                 if pipeline:
@@ -66,6 +80,19 @@ def main():
                         now=time.time(),max_age_s=.35,expect_right=False,band_half=100,
                         clearance_m=1.0,minimum_valid_fraction=.80)
                     report["depth"]["commissioned"]=False
+                    if frame:
+                        intr=frame.profile.as_video_stream_profile().get_intrinsics()
+                        report["camera_geometry"]={"serial":serial,"depth_scale":scale,
+                            "fx":intr.fx,"fy":intr.fy,"cx":intr.ppx,"cy":intr.ppy,
+                            "distortion":str(intr.model)}
+                        if geometry is not None:
+                            from rtk_detours import project
+                            started=time.monotonic()
+                            points=project(raw,(intr.fx,intr.fy,intr.ppx,intr.ppy),geometry,scale,serial)
+                            report["detour_projection"]={"obstacle_points":len(points),
+                                "projection_ms":round((time.monotonic()-started)*1000,2),
+                                "bounds_xy_m":[points.min(0).tolist(),points.max(0).tolist()] if len(points) else None,
+                                "motion_authorized":False}
                 except Exception as e:
                     report["depth"]={"state":"unknown","error":str(e)}
             print(json.dumps(report,allow_nan=False),flush=True)

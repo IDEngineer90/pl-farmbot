@@ -116,6 +116,32 @@ class Wiring(unittest.TestCase):
         self.blocked=False
         self.step(.3)
         self.assertEqual(self.arduino.writes[-1],b"S\n")
+    def test_actual_pl_detour_stop_turn_then_emergency_latch(self):
+        from test_rtk_detours import detour_config, observation
+        (self.root/"rtk_mission_config.json").write_text(json.dumps(detour_config(self.clock.time())))
+        self.ns["_rtk_depth"]=lambda p:observation(self.clock.time(),
+                [(2,0)] if self.blocked else [],self.blocked)
+        self.start(5)
+        self.step(.1)
+        self.assertEqual(self.arduino.writes[-1],b"F\n")
+        self.blocked=True
+        self.step(.2)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.assertTrue(self.ns["_rtk_status"]()["detour"]["active"])
+        self.step(.4)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.step(.75)
+        self.assertIn(self.arduino.writes[-1],(b"L\n",b"R\n"))
+        self.assertEqual(self.tr.progress()["done_count"],0)
+        self.ns["_obstacle_tripped_event"].set()
+        self.step(.8)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.assertEqual(self.tr.progress()["mission_status"],"paused")
+        self.assertTrue(self.ns["_obstacle_tripped_event"].is_set())
+        count=len(self.arduino.writes)
+        self.step(.9)
+        self.assertEqual(len(self.arduino.writes),count)
+
     def test_operator_stop_latches_and_failed_stop_withholds_heartbeat(self):
         self.start(1)
         self.step(.1)

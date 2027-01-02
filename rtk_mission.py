@@ -47,6 +47,7 @@ class Policy:
     turn_sign: int
     allow_turns: bool
     valid_until: float
+    detour: dict | None = None
 
     @classmethod
     def from_dict(cls, p, now):
@@ -76,10 +77,18 @@ class Policy:
         if p["allow_turns"]:
             require(p.get("turn_swept_area_verified") is True,
                     "turning requires separately reviewed swept-area coverage")
-        return cls((p["origin_lat"],p["origin_lon"]), p["radius_m"], p["max_distance_m"],
+        detour = p.get("detour")
+        require(detour is None or (isinstance(detour,dict) and type(detour.get("enabled")) is bool),
+                "detour enable setting must be explicit")
+        policy = cls((p["origin_lat"],p["origin_lon"]), p["radius_m"], p["max_distance_m"],
                    p["max_duration_s"],p["position_error_m"],p["stopping_margin_m"],
                    p["speed_mps"],p["clearance_m"],p["min_soc"],tuple(q),
-                   p["heading_offset_deg"],p["turn_sign"],p["allow_turns"],p["valid_until"])
+                   p["heading_offset_deg"],p["turn_sign"],p["allow_turns"],p["valid_until"],
+                   detour if detour and detour["enabled"] else None)
+        if policy.detour is not None:
+            from rtk_detours import validate
+            validate(policy.detour,policy,now)
+        return policy
 
     @property
     def margin(self):
@@ -119,7 +128,7 @@ class RtkMission:
     """Bound to one immutable mission ID and contiguous goto segment."""
     def __init__(self, progress, policy, fix, depth, wall, mono):
         self.p = policy
-        position, _ = fix_check(fix, policy, wall)
+        position, hdg = fix_check(fix, policy, wall)
         depth_check(depth,policy,wall)
         require(progress.get("mission_status")=="running", "MISSION_NOT_RUNNING")
         require(policy.inside(position), "OUTSIDE_REVIEWED_AREA")
@@ -156,11 +165,25 @@ class RtkMission:
         self.arrival_samples = []
         self.settle = None
         self.last_arrival = None
+        self.detour = None
+        if policy.detour is not None:
+            from rtk_detours import Detour
+            self.detour = Detour(policy,wall)
+            self.detour.observe(position,hdg,fix,depth,wall)
+            # All waypoints must be inside the surveyed free area.
+            from robot_navigation import cell, free
+            for task in self.tasks[self.index:]:
+                if task["type"]!="goto":
+                    break
+                point=(task["lat"],task["lon"])
+                require(free(self.detour.safe(),cell(self.detour.map,self.detour.xy(point))),
+                        "DETOUR_WAYPOINT_NOT_SURVEYED_FREE")
 
     def status(self):
         return {"state":self.state,"reason":self.reason,"mission_id":self.mission_id,
                 "current_index":self.index,"command":self.command,
-                "travel_m":round(self.travel,3),"arrival_samples":len(self.arrival_samples)}
+                "travel_m":round(self.travel,3),"arrival_samples":len(self.arrival_samples),
+                "detour":self.detour.status() if self.detour else {"enabled":False}}
 
     def hold(self, reason, state="HOLD"):
         self.state, self.reason, self.command = state, reason, "S"
@@ -179,7 +202,8 @@ class RtkMission:
             t = progress["current_task"]
             require(t and t["type"]=="goto" and t["status"]=="in_progress", "GOTO_TASK_NOT_ACTIVE")
             pos, hdg = fix_check(fix,self.p,wall)
-            depth_check(depth,self.p,wall)
+            if self.detour is None:
+                depth_check(depth,self.p,wall)
             require(self.p.inside(pos), "OUTSIDE_REVIEWED_AREA")
             new_fix = fix["fix_epoch"]!=self.last_fix
             if new_fix:
@@ -196,9 +220,13 @@ class RtkMission:
                 self.last_fix, self.last_fix_ts = fix["fix_epoch"],fix["fix_ts"]
             require(self.travel+self.p.margin<self.p.max_distance_m, "DISTANCE_BUDGET_EXPIRED")
             goal = (t["lat"],t["lon"])
+            if self.detour is not None:
+                self.detour.observe(pos,hdg,fix,depth,wall)
             d = distance(pos,goal)
             require(self.travel+d+self.p.margin<=self.p.max_distance_m, "REMAINING_ROUTE_EXCEEDS_BUDGET")
             if d+self.p.position_error_m<=t["radius_m"]:
+                # Do not count final GPS arrival while perception is blocked.
+                depth_check(depth,self.p,wall)
                 # Stop first. Count distinct fresh receiver epochs only
                 # after settling; repeated control-loop ticks do not count.
                 if self.settle is None:
@@ -222,10 +250,35 @@ class RtkMission:
             self.state = "NAVIGATING"
             self.settle = None
             self.arrival_samples = []
-            err = angle(bearing(pos,goal),hdg)
+            steering_goal=goal
+            if self.detour is not None:
+                # Budget includes remaining contiguous GPS tasks, not just this detour.
+                tail=0.0
+                previous=goal
+                for task in self.tasks[self.index+1:]:
+                    if task["type"]!="goto":
+                        break
+                    point=(task["lat"],task["lon"])
+                    tail+=distance(previous,point)
+                    previous=point
+                steering_goal=self.detour.next(pos,goal,depth,mono,self.travel,tail)
+                if steering_goal is None:
+                    if self.command!="S":
+                        self.neutral_until=mono+.5
+                    self.command="S"
+                    return {"code":"S","state":"NAVIGATING","reason":"detour_stop_and_plan"}
+            err = angle(bearing(pos,steering_goal),hdg)
             code = "F" if abs(err)<=12 else ("R" if err*self.p.turn_sign>0 else "L")
             if code != "F":
                 require(self.p.allow_turns,"TURN_REQUIRES_REVIEWED_SWEEP")
+            if self.detour is not None and code=="F":
+                # A blocked forward sector is never overridden by map planning.
+                depth_check(depth,self.p,wall)
+                xy=self.detour.xy(pos)
+                rad=math.radians(hdg)
+                length=self.p.stopping_margin_m+self.p.speed_mps*.30
+                projected=(xy[0]+length*math.sin(rad),xy[1]+length*math.cos(rad))
+                require(self.detour.segment(xy,projected),"DETOUR_ACTUAL_FORWARD_SWEEP_BLOCKED")
             if self.command!="S" and self.command!=code:
                 self.command="S"
                 self.neutral_until=mono+.25
@@ -258,6 +311,8 @@ class RtkMission:
             return self.hold("mission_complete","COMPLETED")
         require(progress["current_index"]==self.index+1, "unexpected task progression")
         self.index += 1
+        if self.detour is not None:
+            self.detour.reset_goal()
         if progress["current_task"]["type"]!="goto":
             return self.hold("action_requires_its_own_executor","AWAIT_ACTION")
         self.state,self.command = "NAVIGATING","S"
