@@ -1,0 +1,8 @@
+name: goal_queue
+version: 0.1.0
+description: Submit and inspect goals in the persistent PL coordinator without motion authority.
+provides_tools:
+  - goal_submit
+  - goal_status
+requires_env: [ROVER_PROJECT_DIR]
+python_dependencies: []
