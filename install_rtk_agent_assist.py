@@ -18,8 +18,8 @@ import yaml
 HERE=Path(__file__).resolve().parent
 ROLES={"navigation":["rtk_detour_assist","platform_stop"],
        "robot-operator":["rtk_detour_assist","platform_stop","mission_create","mission_start",
-                         "mission_pause","mission_resume","mission_cancel","mission_delete"],
-       "mission-analyst":["platform_get_status","mission_create"]}
+                         "mission_pause","mission_resume"],
+       "mission-analyst":["platform_get_status","mission_create","mission_cancel","mission_delete"]}
 BEGIN="<!-- rtk-agent-assist-v1 -->"
 END="<!-- /rtk-agent-assist-v1 -->"
 STAGE=("Stage A: stationary observations only. Use only exposed tools; report unavailable capabilities and actual handler errors. "
@@ -38,11 +38,14 @@ PLAN=("On explicit assignment, plan 1..20 actual GPS waypoints in order with rev
       "(null if deleted). Saving is not execution. Return the actual mission_id to Gamma. Never invent coordinates.")
 OPERATOR=("Use mission_start or mission_resume with the exact mission_id only when platform_get_status "
           "shows available local agent_activation for that operation. A rejected activation requires local review. "
-          "Use mission_pause with mission_id to stop and retain progress. For explicit cancellation use mission_cancel. "
-          "For explicit deletion stop first, then mission_delete with exact mission_id and confirm_delete true. "
+          "Use mission_pause with mission_id to stop and retain progress. Confirm stopped status and report it "
+          "to Gamma and Mission Analyst before they cancel or delete. Do not cancel/delete mission records. "
           "Never resume from an unsafe hold without fresh local authorization; do not report completion until all original waypoints are verified.")
 ANALYST=("Read navigation events and mission progress, record obstacle, plan, rejoin, hold and verified waypoint completion. "
-         "You may save a GPS-only plan on explicit assignment. Do not activate, cancel or delete missions.")
+         "Save GPS-only plans and own administrative cancellation/deletion on explicit assignment. "
+         "Robot Operator must pause and report stopped status before cancellation or deletion. Read fresh mission/status, "
+         "then use mission_cancel with exact mission_id or mission_delete with exact mission_id and confirm_delete true. "
+         "Do not issue physical movement or activate/resume missions.")
 
 
 def fail(condition,message):
@@ -102,12 +105,32 @@ def planned_changes(root,project=HERE):
         tools_text=tools_text.rstrip()+"\n\n"+marker+"\n"+ref_block+"\n"
         ast.parse(tools_text)
         edits[tools_file]=tools_text
+    # Older installed rover_control guards treated all cancels as physical
+    # stop commands. Insert only the scoped administrative case before that
+    # legacy branch, retaining existing task/stop locking for other tools.
+    guard=function(tools_text,"guarded_handler")
+    fail(guard is not None,"existing guarded_handler missing")
+    new_guard=function(reference_tools,"guarded_handler")
+    guard_marker="        # Scoped RTK cancellation is administrative only."
+    guard_boundary='        if name in ("arm_stop","robot_stop","platform_stop","mission_pause","mission_cancel","arm_task_cancel"):'
+    guard_patch=new_guard[new_guard.index(guard_marker):new_guard.index(guard_boundary)]
+    if guard_patch not in guard:
+        fail(guard_marker not in guard and guard_boundary in guard,"unexpected existing mission cancel guard")
+        tools_text=tools_text.replace(guard,guard.replace(guard_boundary,guard_patch+guard_boundary,1),1)
+        ast.parse(tools_text)
+        edits[tools_file]=tools_text
     schema_text=edits.get(schemas_file,schemas_file.read_text())
     ref_schema=(reference/"schemas.py").read_text()
     schema_marker="# GPS mission lifecycle extension."
     extension=ref_schema[ref_schema.index(schema_marker):].strip()
     if schema_marker in schema_text:
-        fail(extension in schema_text,"existing lifecycle schema differs")
+        if extension not in schema_text:
+            admin_marker="# RTK administrative cancellation v1"
+            prior=extension[:extension.index(admin_marker)].strip()
+            fail(prior in schema_text and admin_marker not in schema_text,"existing lifecycle schema differs")
+            schema_text=schema_text.rstrip()+"\n\n"+extension[extension.index(admin_marker):]+"\n"
+            ast.parse(schema_text)
+            edits[schemas_file]=schema_text
     else:
         # Existing rover schema dictionary must contain the lifecycle
         # registrations before we append field/description extensions.
@@ -127,6 +150,9 @@ def planned_changes(root,project=HERE):
         fail(plan.get("role")==role and plan.get("toolset")=="robot_role_tools","unexpected role plan: "+role)
         match=[s for s in plan["sources"] if s["plugin"]=="rover_control"]
         fail(len(match)==1 and Path(match[0]["path"]).resolve()==source,"unexpected rover source: "+role)
+        if role=="robot-operator":
+            # Remove previous installer-owned administrative grants.
+            match[0]["tools"]=[name for name in match[0]["tools"] if name not in ("mission_cancel","mission_delete")]
         for name in extra:
             if name not in match[0]["tools"]:
                 match[0]["tools"].append(name)
@@ -155,7 +181,8 @@ def planned_changes(root,project=HERE):
         if role=="navigation":
             old=old.replace("Do not issue travel requests at this stage.","Do not issue direct travel requests.")
         if role=="mission-analyst":
-            old=old.replace("Do not start, edit, or cancel missions.","Do not start or cancel missions; save requested GPS plans only.")
+            old=old.replace("Do not start, edit, or cancel missions.","Do not activate or resume missions; own requested administrative lifecycle.")
+            old=old.replace("Do not start or cancel missions; save requested GPS plans only.","Do not activate or resume missions; own requested administrative lifecycle.")
             guidance=PLAN+"\n"+ANALYST
         elif role=="robot-operator":
             guidance=PLAN+"\n"+OPERATOR+"\n"+ASSIST

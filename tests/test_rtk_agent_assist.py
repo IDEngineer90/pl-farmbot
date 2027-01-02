@@ -51,13 +51,28 @@ class AgentTests(unittest.TestCase):
         self.assertIn("error",json.loads(ns["rtk_detour_assist"]({**req,"cmd":"drive"})))
         self.assertEqual(len(calls),1)
 
+    def test_cancel_guard_never_stops_arm(self):
+        import functools
+        text=(setup.HERE/"hermes_plugin"/"rover_control"/"tools.py").read_text()
+        called=[]
+        ns={"functools":functools,"_error":lambda s:{"error":s},
+            "_task_active":lambda:True}
+        exec(setup.function(text,"guarded_handler"),ns)
+        guard=ns["guarded_handler"]("mission_cancel",lambda a,**kw:called.append(a) or "ok")
+        self.assertIn("error",guard({}))
+        self.assertIn("error",guard({"mission_id":"m"}))
+        self.assertEqual(called,[])
+        ns["_task_active"]=lambda:False
+        self.assertEqual(guard({"mission_id":"m"}),"ok")
+        self.assertEqual(called,[{"mission_id":"m"}])
+
     def test_managed_profile_install_and_idempotence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);source=root/"plugins"/"rover_control";source.mkdir(parents=True)
             (source/"__init__.py").write_text("def register(ctx):\n    for name in TOOL_SCHEMAS: ctx.register_tool(handler=tool_impl)\n")
             (source/"tools.py").write_text("\n".join("def "+n+"(*args): pass" for n in
                        ("platform_get_status","platform_stop","_bridge_call","_ok","_error","_control_action",
-                        "mission_create","mission_start","mission_pause","mission_resume","mission_cancel"))+"\n")
+                        "mission_create","mission_start","mission_pause","mission_resume","mission_cancel"))+"\n"+'def guarded_handler(name,handler):\n    def wrapped(args,**kw):\n        if name in ("arm_stop","robot_stop","platform_stop","mission_pause","mission_cancel","arm_task_cancel"):\n            return handler(args,**kw)\n        return handler(args,**kw)\n    return wrapped\n'.lstrip())
             (source/"schemas.py").write_text("TOOL_SCHEMAS="+repr({
                 name:{"name":name,"parameters":{"type":"object","properties":{},"required":[]}}
                 for name in ("mission_create","mission_start","mission_pause","mission_resume","mission_cancel")
@@ -68,7 +83,7 @@ class AgentTests(unittest.TestCase):
                 (home/"config.yaml").write_text("key: KEEP\n")
                 (home/"SOUL.md").write_text("Role guidance\n\n"+setup.STAGE+"\n")
                 (adapter/"role.json").write_text(json.dumps({"role":role,"toolset":"robot_role_tools",
-                     "sources":[{"plugin":"rover_control","path":str(source),"tools":["mission_get_progress"]}]}))
+                     "sources":[{"plugin":"rover_control","path":str(source),"tools":["mission_get_progress"]+(["mission_cancel","mission_delete"] if role=="robot-operator" else [])}]}))
                 (adapter/"plugin.yaml").write_text(yaml.safe_dump({"name":"robot-role-tools","provides_tools":["mission_get_progress"]}))
             edits=setup.planned_changes(root)
             self.assertTrue(edits)

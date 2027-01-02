@@ -2052,6 +2052,14 @@ def guarded_handler(name,handler):
     # Emergency stop never waits behind a blocked serial move.
     @functools.wraps(handler)
     def wrapped(args,**kw):
+        # Scoped RTK cancellation is administrative only. Never invoke an
+        # arm/base stop implicitly from the Mission Analyst's tool call.
+        if name=="mission_cancel":
+            if not isinstance(args.get("mission_id"),str):
+                return _error("exact mission_id required for administrative cancellation")
+            if _task_active():
+                return _error("supervised arm task active; Robot Operator must stop first")
+            return handler(args,**kw)
         if name in ("arm_stop","robot_stop","platform_stop","mission_pause","mission_cancel","arm_task_cancel"):
             _TASK_CANCEL.set()
             if name in ("platform_stop","mission_pause","mission_cancel") and _task_active():

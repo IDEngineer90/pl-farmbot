@@ -74,7 +74,7 @@ class Wiring(unittest.TestCase):
         tree=ast.parse(src)
         names={"stop","send_heartbeat","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
                "_rtk_finish","_rtk_start_local","_rtk_tick","_rtk_agent_assist",
-               "_rtk_revoke_grant","_rtk_policy_snapshot","_rtk_grant_local","_rtk_activate_agent","_rtk_delete_mission","_rtk_save_mission"}
+               "_rtk_revoke_grant","_rtk_policy_snapshot","_rtk_grant_local","_rtk_activate_agent","_rtk_delete_mission","_rtk_save_mission","_rtk_mission_edit_safe","_rtk_cancel_saved_mission"}
         nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in names)
                or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
                    t.id in {"_rtk_session","_rtk_activation_grant","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
@@ -120,6 +120,9 @@ class Wiring(unittest.TestCase):
         self.step(1.2)
         self.assertEqual(self.arduino.writes[-1],b"F\n")
         self.assertEqual(self.ns["_rtk_delete_mission"]({**req,"confirm_delete":True})["msg"],"error")
+        count=len(self.arduino.writes)
+        self.assertEqual(self.ns["_rtk_cancel_saved_mission"](req)["msg"],"error")
+        self.assertEqual(len(self.arduino.writes),count)
         self.ns["stop"]("operator_pause")
         paused=self.tr.progress()
         self.assertEqual(paused["mission_status"],"paused")
@@ -132,6 +135,10 @@ class Wiring(unittest.TestCase):
         self.assertEqual(self.tr.progress()["current_index"],1)
         self.ns["stop"]("operator_pause")
         self.assertEqual(self.ns["_rtk_delete_mission"]({**req,"confirm_delete":False})["msg"],"error")
+        count=len(self.arduino.writes)
+        cancelled=self.ns["_rtk_cancel_saved_mission"](req)
+        self.assertEqual(cancelled["mission_status"],"cancelled")
+        self.assertEqual(len(self.arduino.writes),count)
         deleted=self.ns["_rtk_delete_mission"]({**req,"confirm_delete":True})
         self.assertEqual(deleted["total_tasks"],0)
         self.assertIsNone(deleted["mission_id"])

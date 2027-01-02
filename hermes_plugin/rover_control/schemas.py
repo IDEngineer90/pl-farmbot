@@ -1083,3 +1083,11 @@ TOOL_SCHEMAS["mission_delete"] = {
         "control_token":{"type":"string","description":"Own token only if a shared lease requires one."}},
         "required":["mission_id","confirm_delete"],"additionalProperties":False}
 }
+
+# RTK administrative cancellation v1
+TOOL_SCHEMAS["mission_cancel"]["description"] = (
+    "Administrative cancellation of an exact stopped GPS mission_id; ask Robot Operator to pause first. "
+    "Refuses running or moving missions. Retains saved record until explicit deletion. "
+    "Requires fresh mission_id. Legacy bridge cancellation outside dedicated RTK mode is separate."
+)
+TOOL_SCHEMAS["mission_cancel"]["parameters"]["required"] = ["mission_id"]

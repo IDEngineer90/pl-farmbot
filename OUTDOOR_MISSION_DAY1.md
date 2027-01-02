@@ -4,8 +4,7 @@
 
 Gamma is the **Paperclip coordinator**, not a Hermes profile or a process on
 the Pi. She delegates through the already configured authenticated Hermes
-gateway to the existing Pi agents. Mission Analyst and Robot Operator are
-the only roles receiving mission planning/lifecycle tools. Navigation and
+gateway to the existing Pi agents. Mission Analyst owns planning, saving, administrative cancellation and deletion; Robot Operator owns physical start, pause and resume. Navigation and
 Vision monitor localization and obstacles. Systems Engineer checks hardware,
 power and services. PL/Python, not any language model, owns the real-time
 GNSS, camera, movement, arrival, detour and emergency-stop loop.
@@ -42,10 +41,12 @@ GNSS, camera, movement, arrival, detour and emergency-stop loop.
   controller resumes at the saved unfinished waypoint, not the beginning.
   New run time/travel budgets are reviewed locally. A fault HOLD must be
   investigated first. No automatic replay after reboot or a stop.
-- **Cancel:** mission_cancel(mission_id) ends the mission and preserves the
-  record; cannot resume it.
-- **Delete:** On an explicit user deletion request, first pause/cancel and
-  confirm stopped, then call mission_delete with exact mission_id and
+- **Cancel:** Robot Operator pauses and confirms stopped. Mission Analyst
+  calls mission_cancel(mission_id) to administratively end the mission and
+  preserve the record; it cannot be resumed. The analyst cannot issue
+  physical stop commands through scoped cancellation.
+- **Delete:** On an explicit user deletion request, Robot Operator confirms
+  stopped, then Mission Analyst calls mission_delete with exact mission_id and
   confirm_delete=true. The active saved plan, task progress and RTK status
   are cleared, the checkpoint is persisted empty with mission_id=null,
   and it cannot reappear on restart. A stale mission ID is rejected.
@@ -140,8 +141,10 @@ START authorization. Request mission_start through Robot Operator.
 Monitor original waypoint completion and automatic detours. Upon stop
 request use mission_pause, retain progress, and verify stopped status.
 Upon resume request wait for a fresh local RESUME grant and continue
-the same unfinished waypoint. Cancel or delete only on my explicit
-instruction; deletion must clear the stopped mission, not recreate it.
+the same unfinished waypoint. On my explicit cancel or delete request,
+delegate physical stop to Robot Operator and administrative cancellation
+or deletion to Mission Analyst. Deletion must clear the stopped mission,
+not recreate it.
 Never retry movement automatically after HOLD, change coordinates,
 override a safety guard or claim a waypoint reached without evidence.
 
@@ -153,7 +156,7 @@ approval. Keep the arm and auxiliary drive out of this test.
 
 ## Verified versus pending
 
-73 focused unit/integration tests pass using synthetic GNSS/depth and a
+74 focused unit/integration tests pass using synthetic GNSS/depth and a
 mocked Arduino; included are early obstacle detours, bounded AI assistance,
 exact mission save, single-use activation, pause/resume without losing
 progress, stale identity/config veto and persistent deletion.

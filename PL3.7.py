@@ -1708,8 +1708,8 @@ def _dispatch_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_cancel":
-        if "mission_id" in doc and doc["mission_id"]!=_mission.progress()["mission_id"]:
-            return {"msg":"error","data":"MISSION_ID_CHANGED"}
+        if "mission_id" in doc or os.getenv("ROVER_RTK_MISSION_LIVE")=="1":
+            return _rtk_cancel_saved_mission(doc)
         _rtk_revoke_grant()
         with _serial_lock:
             if globals().get("_rtk_session") is not None:
@@ -2168,14 +2168,31 @@ def _rtk_save_mission(doc):
             return {"msg":"error","data":result["error"]}
         return {"msg":"mission_progress",**result}
 
+def _rtk_mission_edit_safe():
+    return (_rtk_session is None and MODE=="MANUAL" and last_cmd=="S" and not _rtk_stop_failed
+            and not _motion.owner and not _metric.active and _drive_pulse.deadline<=time.monotonic()
+            and not (_active_timed_drive and _active_timed_drive.is_alive()))
+
+def _rtk_cancel_saved_mission(doc):
+    """Administrative cancel: never issues a stop or other motor command."""
+    with _serial_lock:
+        current=_mission.progress()
+        if not isinstance(doc.get("mission_id"),str) or doc["mission_id"]!=current["mission_id"] or not current["total_tasks"]:
+            return {"msg":"error","data":"MISSION_ID_CHANGED_OR_EMPTY"}
+        if not _rtk_mission_edit_safe() or current["mission_status"]=="running":
+            return {"msg":"error","data":"Robot Operator must pause and confirm stopped before administrative cancellation"}
+        _rtk_revoke_grant()
+        result=_mission.cancel()
+        if "error" in result:
+            return {"msg":"error","data":result["error"]}
+        return {"msg":"mission_progress",**result}
+
 def _rtk_delete_mission(doc):
     global _rtk_last_status
     with _serial_lock:
         if doc.get("confirm_delete") is not True:
             return {"msg":"error","data":"explicit confirm_delete true required"}
-        if (_rtk_session is not None or MODE!="MANUAL" or last_cmd!="S" or _rtk_stop_failed
-                or _motion.owner or _metric.active or _drive_pulse.deadline>time.monotonic()
-                or (_active_timed_drive and _active_timed_drive.is_alive())):
+        if not _rtk_mission_edit_safe():
             return {"msg":"error","data":"stop and confirm the platform before deleting the mission"}
         result=_mission.delete(doc.get("mission_id"))
         if "error" in result:
