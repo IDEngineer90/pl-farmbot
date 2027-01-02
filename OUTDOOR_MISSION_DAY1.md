@@ -1,8 +1,8 @@
-# January 2 — outdoor waypoint mission with Paperclip Gemma
+# January 2 — outdoor waypoint mission with Paperclip Gamma
 
 ## Architecture
 
-Gemma is the **Paperclip coordinator**, not a Hermes profile or a process on
+Gamma is the **Paperclip coordinator**, not a Hermes profile or a process on
 the Pi. She delegates through the already configured authenticated Hermes
 gateway to the existing Pi agents. Mission Analyst and Robot Operator are
 the only roles receiving mission planning/lifecycle tools. Navigation and
@@ -91,8 +91,8 @@ done
 
 Reload idle Hermes gateway workers via the existing procedure if needed.
 Check expected and registered tool lists, missing/errors, then make
-authenticated read-only calls from Paperclip Gemma. No gateway key, model
-endpoint or Paperclip secret changes; no new Gemma profile on the Pi.
+authenticated read-only calls from Paperclip Gamma. No gateway key, model
+endpoint or Paperclip secret changes; no new Gamma profile on the Pi.
 The direct saved-mission workflow does not require the optional goal
 coordinator daemon or its extra goal tools.
 
@@ -104,7 +104,7 @@ actual slow speed and stopping distance, RTK FIXED and verified dual-antenna
 heading, fresh adequate depth, inspected clear work area and exact GPS targets.
 
 1. Save one short GPS waypoint and review it.
-2. Grant START locally and ask Gemma to have Robot Operator activate it.
+2. Grant START locally and ask Gamma to have Robot Operator activate it.
 3. Verify arrival via three distinct fresh RTK FIXED observations after stop.
 4. Save a 3-point route in the same reviewed area. Start, stop between
    points, verify progress retained, grant RESUME locally, continue.
@@ -118,11 +118,11 @@ For optional event notifications, after PL runs:
 python3 rtk_agent_watch.py --notify-hermes
 ```
 This wakes the Pi's Navigation profile through its local CLI; it does NOT
-wake Paperclip Gemma directly. Gemma obtains status via the existing
+wake Paperclip Gamma directly. Gamma obtains status via the existing
 gateway agents. Python does not wait on agents, the Samsung 0.8B model,
 or the future GPU host.
 
-## Copy into Paperclip Gemma
+## Copy into Paperclip Gamma
 
 Title: Outdoor RTK waypoint navigation and mission lifecycle.
 

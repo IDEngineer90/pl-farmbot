@@ -35,7 +35,7 @@ ASSIST=("If an active detour genuinely needs help and agent_assist_available is 
         "or resume HOLD. Report a hold reason and propose inspection or validated scanning for local review.")
 PLAN=("On explicit assignment, plan 1..20 actual GPS waypoints in order with reviewed arrival radii. "
       "Read mission_get_progress, then call mission_create with tasks and expected_mission_id exactly as read "
-      "(null if deleted). Saving is not execution. Return the actual mission_id to Gemma. Never invent coordinates.")
+      "(null if deleted). Saving is not execution. Return the actual mission_id to Gamma. Never invent coordinates.")
 OPERATOR=("Use mission_start or mission_resume with the exact mission_id only when platform_get_status "
           "shows available local agent_activation for that operation. A rejected activation requires local review. "
           "Use mission_pause with mission_id to stop and retain progress. For explicit cancellation use mission_cancel. "
