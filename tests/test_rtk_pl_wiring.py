@@ -72,7 +72,7 @@ class Wiring(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/"PL3.7.py").read_text()
         tree=ast.parse(src)
         names={"stop","send_heartbeat","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
-               "_rtk_finish","_rtk_start_local","_rtk_tick"}
+               "_rtk_finish","_rtk_start_local","_rtk_tick","_rtk_agent_assist"}
         nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in names)
                or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
                    t.id in {"_rtk_session","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
@@ -141,6 +141,42 @@ class Wiring(unittest.TestCase):
         count=len(self.arduino.writes)
         self.step(.9)
         self.assertEqual(len(self.arduino.writes),count)
+
+    def test_agent_request_stops_and_replans_without_mission_change(self):
+        from test_rtk_detours import detour_config, observation
+        (self.root/"rtk_mission_config.json").write_text(json.dumps(
+            detour_config(self.clock.time(),allow_agent_assist=True)))
+        self.ns["_rtk_depth"]=lambda p:observation(self.clock.time(),
+                [(2,0)] if self.blocked else [],self.blocked)
+        self.start(5)
+        self.step(.1)
+        self.blocked=True
+        self.step(.2)
+        self.step(.75)
+        self.assertIn(self.arduino.writes[-1],(b"L\n",b"R\n"))
+        status=self.ns["_rtk_status"]()
+        self.assertTrue(status["detour"]["agent_assist_available"])
+        req={k:status[k] for k in ("mission_id","run_id","current_index","event_seq")}
+        req["preferred_side"]="right"
+        result=self.ns["_rtk_agent_assist"](req)
+        self.assertTrue(result["accepted"],result)
+        self.assertFalse(result["motion_dispatched"])
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.assertEqual(self.tr.progress()["mission_id"],req["mission_id"])
+        self.assertEqual(self.tr.progress()["done_count"],0)
+        count=len(self.arduino.writes)
+        self.assertEqual(self.ns["_rtk_agent_assist"](req)["msg"],"error")
+        self.assertEqual(len(self.arduino.writes),count)
+        self.step(1.0)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.step(1.3)
+        self.assertIn(self.arduino.writes[-1],(b"L\n",b"R\n"))
+        self.assertEqual(self.ns["_rtk_status"]()["detour"]["run_attempts"],2)
+        self.ns["_obstacle_tripped_event"].set()
+        self.step(1.35)
+        self.assertEqual(self.tr.progress()["mission_status"],"paused")
+        self.assertEqual(self.ns["_rtk_agent_assist"](req)["msg"],"error")
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
 
     def test_operator_stop_latches_and_failed_stop_withholds_heartbeat(self):
         self.start(1)

@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import math
 import threading
+import uuid
+from collections import deque
 
 from mission_tracker import number
 
@@ -150,6 +152,11 @@ class RtkMission:
             prev = point
         require(remaining+policy.margin<=policy.max_distance_m, "ROUTE_EXCEEDS_DISTANCE_BUDGET")
         self.started = mono
+        self.run_id = uuid.uuid4().hex
+        self.event_seq = 0
+        self.events = deque(maxlen=8)
+        self.observed_at = wall
+        self.depth_summary = self._depth_summary(depth)
         self.travel = 0.0
         self.last_position = position
         self.travel_anchor = position
@@ -178,18 +185,115 @@ class RtkMission:
                 point=(task["lat"],task["lon"])
                 require(free(self.detour.safe(),cell(self.detour.map,self.detour.xy(point))),
                         "DETOUR_WAYPOINT_NOT_SURVEYED_FREE")
+        self._event("run_started",wall)
+
+    @staticmethod
+    def _depth_summary(depth):
+        if not isinstance(depth,dict):
+            return {"state":"unknown"}
+        zones={}
+        source=depth.get("zones",{})
+        if not isinstance(source,dict):
+            source={}
+        for key in ("left","center","right"):
+            z=source.get(key,{})
+            d=z.get("distance_m") if isinstance(z,dict) else None
+            zones[key]=round(d,2) if number(d,0,6) else None
+        stamp=depth.get("frame_timestamp")
+        state=depth.get("state")
+        return {"state":state if state in ("clear","blocked","unknown") else "unknown",
+                "distances_m":zones,"observed_at":stamp if number(stamp,0,1e12) else None}
+
+    def _event(self,kind,wall,reason=None):
+        self.event_seq+=1
+        record={"seq":self.event_seq,"at":wall,"kind":kind,"index":self.index}
+        if reason is not None:
+            record["reason"]=str(reason)[:200]
+        if kind in ("detour_stop_and_plan","detour_plan_ready","detour_rejoined","hold","agent_replan_requested"):
+            record["depth"]=dict(self.depth_summary)
+            if self.detour is not None:
+                d=self.detour.status()
+                record["detour"]={k:d[k] for k in ("phase","target","planned_length_m","run_attempts","preferred_side","remaining_local_waypoints")}
+        self.events.append(record)
 
     def status(self):
+        detour=self.detour.status() if self.detour else {"enabled":False}
+        if self.state!="NAVIGATING":
+            detour["agent_assist_available"]=False
         return {"state":self.state,"reason":self.reason,"mission_id":self.mission_id,
+                "run_id":self.run_id,"event_seq":self.event_seq,"events":list(self.events),
+                "observed_at":self.observed_at,"depth":self.depth_summary,
+                "original_goal":{"lat":self.tasks[self.index]["lat"],"lon":self.tasks[self.index]["lon"]}
+                    if self.tasks[self.index]["type"]=="goto" else None,
                 "current_index":self.index,"command":self.command,
                 "travel_m":round(self.travel,3),"arrival_samples":len(self.arrival_samples),
-                "detour":self.detour.status() if self.detour else {"enabled":False}}
+                "detour":detour}
 
     def hold(self, reason, state="HOLD"):
         self.state, self.reason, self.command = state, reason, "S"
         return {"code":"S","state":state,"reason":reason}
 
+    def check_assist(self,request,progress,wall,mono):
+        require(isinstance(request,dict)
+                and request.get("run_id")==self.run_id
+                and request.get("mission_id")==self.mission_id
+                and type(request.get("current_index")) is int and request["current_index"]==self.index
+                and type(request.get("event_seq")) is int and request["event_seq"]==self.event_seq,
+                "ASSIST_STALE_RUN_OR_EVENT")
+        require(request.get("preferred_side") in ("auto","left","right"),"ASSIST_INVALID_SIDE")
+        require(self.state=="NAVIGATING" and self.detour is not None and self.detour.can_assist(),
+                "DETOUR_ASSIST_NOT_AVAILABLE")
+        require(0<=wall-self.observed_at<=1.0 and wall<=self.p.valid_until
+                and 0<=mono-self.started<self.p.max_duration_s,"ASSIST_RUN_STALE_OR_EXPIRED")
+        require(progress.get("mission_id")==self.mission_id and progress.get("current_index")==self.index
+                and progress.get("mission_status")=="running" and progress.get("tasks_spec")==self.tasks,
+                "ASSIST_MISSION_CHANGED")
+
+    def accept_assist(self,request,progress,wall,mono):
+        # PL calls only after its stop writer succeeds. No actuator access.
+        self.check_assist(request,progress,wall,mono)
+        self.detour.assist(request["preferred_side"],mono)
+        self.command="S"
+        self.neutral_until=mono+.5
+        self.observed_at=wall
+        self._event("agent_replan_requested",wall,request["preferred_side"])
+
     def tick(self, progress, fix, depth, wall, mono, interlock=True):
+        self.depth_summary=self._depth_summary(depth)
+        before=self.detour.status() if self.detour else {}
+        old_state=self.state
+        result=self._tick(progress,fix,depth,wall,mono,interlock)
+        self.observed_at=wall
+        if self.detour is not None:
+            after=self.detour.status()
+            if after["phase"]=="settling" and (before.get("phase")!="settling" or before.get("trigger")!=after["trigger"]):
+                self._event("detour_stop_and_plan",wall,after["trigger"])
+            if after["run_attempts"]!=before.get("run_attempts") and after["phase"]=="following":
+                self._event("detour_plan_ready",wall,after["preferred_side"])
+            if after["rejoined"]!=before.get("rejoined"):
+                self._event("detour_rejoined",wall)
+        if self.state!=old_state:
+            if self.state=="HOLD":
+                self._event("hold",wall,self.reason)
+            elif self.state=="ARRIVED":
+                self._event("arrival_evidence_ready",wall)
+        return result
+
+    def finalize_status(self,reason,pause,wall,stop_failed=False):
+        # Used by PL's local stop/finish path, after the stop write attempt.
+        if pause:
+            if self.state!="HOLD" or self.reason!=str(reason):
+                self._event("hold",wall,reason)
+            self.state="HOLD"
+            self.reason=str(reason)
+        else:
+            self._event("segment_finished",wall,reason)
+        if stop_failed:
+            self._event("stop_unconfirmed",wall,reason)
+        self.command="UNKNOWN" if stop_failed else "S"
+        self.observed_at=wall
+
+    def _tick(self, progress, fix, depth, wall, mono, interlock=True):
         if self.state not in ("NAVIGATING","VERIFYING"):
             return {"code":"S","state":self.state,"reason":self.reason}
         try:
@@ -307,6 +411,7 @@ class RtkMission:
         require(self.state=="ARRIVED" and progress["mission_id"]==self.mission_id,
                 "arrival not committed")
         require(progress["tasks"][self.index]["status"]=="done", "tracker did not commit arrival")
+        self._event("waypoint_committed",self.observed_at)
         if progress["mission_status"]=="completed":
             return self.hold("mission_complete","COMPLETED")
         require(progress["current_index"]==self.index+1, "unexpected task progression")

@@ -272,6 +272,20 @@ def platform_get_status(args, **kw):
         return _error(f"platform bridge unreachable: {e}")
 
 
+
+def rtk_detour_assist(args, **kw):
+    """Ask the locally authorized controller to stop and replan an active detour."""
+    try:
+        keys=("mission_id","run_id","current_index","event_seq","preferred_side")
+        if not isinstance(args,dict) or set(args)!=set(keys):
+            return _error("exact assist arguments required; read platform_get_status first")
+        reply=_bridge_call({"cmd":"rtk_detour_assist",**{k:args[k] for k in keys}})
+        if not isinstance(reply,dict) or reply.get("msg")!="rtk_detour_assist" or reply.get("accepted") is not True:
+            return _error(str(reply.get("data","assist rejected")) if isinstance(reply,dict) else "invalid bridge response")
+        return _ok(reply)
+    except Exception as e:
+        return _error(str(e))
+
 def platform_get_gps(args, **kw):
     try:
         return _ok(_bridge_call_require_ack({"cmd":"get_gps"}))
@@ -2029,3 +2043,4 @@ def guarded_handler(name,handler):
             return handler(args,**kw)
         finally: _TASK_LOCK.release()
     return wrapped
+

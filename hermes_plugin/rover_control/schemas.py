@@ -11,8 +11,9 @@ TOOL_SCHEMAS = {
         "description": (
             "Read the mobile platform's current mode (AUTO/MANUAL), "
             "precision-mode state, last drive command sent, and whether "
-            "GPS has a position fix. Read-only, no motion. Does NOT "
-            "include obstacle distances yet."
+            "GPS has a position fix. rtk_mission reports detour state, run ID, "
+            "event sequence and recent events, assist availability and hold reason. "
+            "Read-only; check this before suggesting a detour or reporting arrival."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -1029,3 +1030,23 @@ TOOL_SCHEMAS["arm_get_task_status"] = {"name":"arm_get_task_status","description
 
 TOOL_SCHEMAS["arm_task_cancel"] = {"name":"arm_task_cancel","description":"Cancel task and send stop to platform and arm; inspect held object manually.","parameters":{"type":"object","properties":{},"required":[]}}
 
+
+
+TOOL_SCHEMAS["rtk_detour_assist"] = {
+    "name":"rtk_detour_assist",
+    "description":(
+        "Ask the local controller to STOP and replan an active, locally commissioned "
+        "RTK detour. Read platform_get_status first and copy rtk_mission mission_id, "
+        "run_id, current_index and event_seq exactly. Only when agent_assist_available "
+        "is true. preferred_side is an advisory bias (left/right relative to goal "
+        "or auto); the controller validates all safety limits. No direct drive, no "
+        "new goal, no restart from HOLD. Accepted is not proof of motion/arrival."
+    ),
+    "parameters":{"type":"object","properties":{
+        "mission_id":{"type":"string"},"run_id":{"type":"string"},
+        "current_index":{"type":"integer","minimum":0},
+        "event_seq":{"type":"integer","minimum":1},
+        "preferred_side":{"type":"string","enum":["auto","left","right"]}
+    },"required":["mission_id","run_id","current_index","event_seq","preferred_side"],
+       "additionalProperties":False}
+}

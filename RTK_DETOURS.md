@@ -35,7 +35,11 @@ Detours are OFF in the supplied example commissioning file.
 The existing bridge get_status and rtk_mission_status expose the detour
 phase, current temporary target, remaining local waypoints, added obstacle
 cells, run attempt count, planned route length and number of rejoins.
-No new motion API or tool permission is granted to Hermes/Paperclip.
+Agent-facing status also includes original target, observed depth zones,
+run identity, event sequence and bounded recent navigation events.
+Optional agent-assisted replanning and asynchronous notification are described
+in [RTK_AGENT_ASSIST.md](RTK_AGENT_ASSIST.md). No direct motor command or
+new motion authorization is granted by the assist tool.
 
 ## First open-field commissioning prerequisites
 

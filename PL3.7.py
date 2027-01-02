@@ -1314,7 +1314,7 @@ def _evict_old_captures():
 
 def _handle_control_command(doc):
     # Lifecycle updates must not race an arrival checkpoint or local review.
-    if str(doc.get("cmd","")).startswith("mission_") or doc.get("cmd") in ("rtk_mission_status","get_status"):
+    if str(doc.get("cmd","")).startswith("mission_") or doc.get("cmd") in ("rtk_mission_status","rtk_detour_assist","get_status"):
         with _serial_lock:
             return _dispatch_control_command(doc)
     return _dispatch_control_command(doc)
@@ -1339,6 +1339,9 @@ def _dispatch_control_command(doc):
         with _serial_lock:
             return {"msg":"rtk_mission_status","navigation":_rtk_status(),
                     "mission":_mission.progress()}
+
+    if cmd == "rtk_detour_assist":
+        return _rtk_agent_assist(doc)
 
     if globals().get("_rtk_stop_failed", False) and cmd not in (
             "hello","get_status","check_clearance","mission_get_progress","stop","stop_all","mission_pause","mission_cancel"):
@@ -2011,8 +2014,8 @@ def _rtk_finish(reason,pause=True):
         except Exception as e:
             reason = str(reason)+"; stop unconfirmed: "+str(e)
         finally:
-            _rtk_last_status = dict(session.status(),state="HOLD" if pause else session.state,
-                                    reason=str(reason),command="S" if not _rtk_stop_failed else "UNKNOWN")
+            session.finalize_status(reason,pause,time.time(),_rtk_stop_failed)
+            _rtk_last_status = session.status()
             try:
                 if pause and _mission.progress()["mission_status"]=="running":
                     _mission.pause(reason)
@@ -2023,6 +2026,29 @@ def _rtk_finish(reason,pause=True):
 
 _rtk_window = RtkPulseWindow(_serial_lock,_rtk_write,
                              lambda reason:_rtk_finish(reason,pause=True),time.monotonic)
+
+def _rtk_agent_assist(doc):
+    # Nothing here can start/resume a mission, change the destination, or
+    # bypass detour/turn/power/pose/depth/stop interlocks. Only an already
+    # locally reviewed and explicitly assist-enabled detour can accept it.
+    with _serial_lock:
+        session=_rtk_session
+        try:
+            if session is None or MODE!="AUTO" or _rtk_stop_failed:
+                raise ValueError("NO_ACTIVE_AUTHORIZED_RTK_RUN")
+            session.check_assist(doc,_mission.progress(),time.time(),time.monotonic())
+            if not _rtk_interlocks(session.p):
+                raise ValueError("LOCAL_INTERLOCK_LOST")
+        except (ValueError,TypeError,KeyError) as e:
+            return {"msg":"error","data":str(e)}
+        try:
+            _rtk_zero(force=True)
+            session.accept_assist(doc,_mission.progress(),time.time(),time.monotonic())
+            return {"msg":"rtk_detour_assist","accepted":True,"motion_dispatched":False,
+                    "navigation":session.status()}
+        except Exception as e:
+            _rtk_finish("agent replan stop/accept failed: "+str(e),pause=True)
+            return {"msg":"error","data":str(e)}
 
 def _rtk_start_local(reviewed):
     global _rtk_session,_rtk_action_file,MODE

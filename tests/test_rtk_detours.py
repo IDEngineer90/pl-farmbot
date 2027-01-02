@@ -71,6 +71,20 @@ class DetourTests(unittest.TestCase):
         w=self.now+t
         return c.tick(self.tr.progress(),point_fix(w,xy,heading,str(t)),
                       observation(w,pts,blocked,**kw),w,t)
+    def test_detect_and_plan_at_2_8_m_before_sector_stop_threshold(self):
+        c=self.begin()
+        self.assertEqual(self.tick(c,.1)["code"],"F")
+        w=self.now+.2
+        d=observation(w,[(2.8,0)],False)
+        d["zones"]["center"]["distance_m"]=2.8
+        r=c.tick(self.tr.progress(),point_fix(w,(0,0),epoch="early"),d,w,.2)
+        self.assertEqual(r["code"],"S")
+        self.assertEqual(c.status()["events"][-1]["kind"],"detour_stop_and_plan")
+        self.assertEqual(c.status()["events"][-1]["depth"]["distances_m"]["center"],2.8)
+        r=self.tick(c,.8,pts=[(2.8,0)])
+        self.assertNotEqual(r["state"],"HOLD",r)
+        self.assertEqual(c.status()["events"][-1]["kind"],"detour_plan_ready")
+
     def test_blocked_stop_before_plan_then_turn(self):
         c=self.begin()
         self.assertEqual(self.tick(c,.1)["code"],"F")

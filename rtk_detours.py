@@ -39,6 +39,7 @@ def gps(origin, xy):
 def validate(cfg, p, now):
     _need(isinstance(cfg, dict) and cfg.get("enabled") is True and p.allow_turns,
           "DETOUR_REQUIRES_REVIEWED_TURNS")
+    _need(type(cfg.get("allow_agent_assist",False)) is bool,"DETOUR_AGENT_ASSIST_SETTING_INVALID")
     for key in ("survey_verified", "gnss_base_reference_verified", "camera_projection_verified",
                 "controlled_area_verified"):
         _need(cfg.get(key) is True, "DETOUR_COMMISSIONING_REQUIRED: "+key)
@@ -137,6 +138,9 @@ class Detour:
         self.started=None
         self.attempts=0
         self.run_attempts=0
+        self.assist_requests=0
+        self.preferred_side="auto"
+        self.assist_pending=False
         self.planned_length_m=None
         self.trigger=None
         self.target=None
@@ -214,6 +218,8 @@ class Detour:
         return True
 
     def reset_goal(self):
+        self.preferred_side="auto"
+        self.assist_pending=False
         self.path=[]
         self.active=False
         self.pending=None
@@ -233,12 +239,39 @@ class Detour:
         self.target=None
         self.trigger=reason
 
+    def can_assist(self):
+        return bool(self.cfg.get("allow_agent_assist") is True and self.active
+                    and not self.assist_pending and self.run_attempts<self.cfg["max_attempts"]
+                    and self.assist_requests<self.cfg["max_attempts"])
+
+    def assist(self,side,mono):
+        _need(side in ("auto","left","right") and self.can_assist(), "DETOUR_ASSIST_NOT_AVAILABLE")
+        self.assist_requests+=1
+        self.preferred_side=side
+        self.assist_pending=True
+        self.request(mono,"agent_replan")
+
     def _plan(self,a,b,travel,remaining,mono):
         _need(self.run_attempts<self.cfg["max_attempts"],"DETOUR_ATTEMPTS_EXHAUSTED")
         self.attempts+=1
         self.run_attempts+=1
         # Select continuous safe segments through A*'s known-free cells.
-        route=astar(self.safe(),cell(self.map,a),cell(self.map,b))
+        path,length=self._candidate(a,b,self.preferred_side)
+        if self.preferred_side!="auto" and (
+                length>math.dist(a,b)+self.cfg["max_extra_distance_m"] or
+                travel+length+remaining+self.p.margin>self.p.max_distance_m):
+            path,length=self._candidate(a,b,"auto")
+            self.preferred_side="auto"
+        _need(length<=math.dist(a,b)+self.cfg["max_extra_distance_m"],"DETOUR_EXTRA_DISTANCE_EXCEEDED")
+        _need(travel+length+remaining+self.p.margin <= self.p.max_distance_m,
+              "DETOUR_DISTANCE_BUDGET_EXCEEDED")
+        self.path=path
+        self.pending=None
+        self.assist_pending=False
+        self.planned_length_m=length
+
+    def _candidate(self,a,b,side):
+        route=astar(self.safe(),cell(self.map,a),cell(self.map,b),side)
         candidates=[tuple(world(self.map,q)) for q in route[1:]]+[b]
         path=[]
         start=a
@@ -254,12 +287,7 @@ class Detour:
             path.append(best)
             start=best
         length=sum(math.dist(x,y) for x,y in zip([a]+path,path))
-        _need(length<=math.dist(a,b)+self.cfg["max_extra_distance_m"],"DETOUR_EXTRA_DISTANCE_EXCEEDED")
-        _need(travel+length+remaining+self.p.margin <= self.p.max_distance_m,
-              "DETOUR_DISTANCE_BUDGET_EXCEEDED")
-        self.path=path
-        self.pending=None
-        self.planned_length_m=length
+        return path,length
 
     def next(self,pos,goal,depth,mono,travel,remaining):
         """Return temporary GPS target or None to issue/maintain a stop."""
@@ -310,5 +338,8 @@ class Detour:
                 ("following" if self.active else "direct"),"attempts":self.attempts,
                 "run_attempts":self.run_attempts,"rejoined":self.rejoined,"added_obstacle_cells":self.obstacles,
                 "trigger":self.trigger,"remaining_local_waypoints":len(self.path),
+                "agent_assist_enabled":self.cfg.get("allow_agent_assist",False),
+                "agent_assist_available":self.can_assist(),"agent_assist_requests":self.assist_requests,
+                "preferred_side":self.preferred_side,
                 "planned_length_m":self.planned_length_m,
                 "target":list(self.target) if self.target is not None else None}
