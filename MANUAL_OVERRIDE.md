@@ -36,9 +36,22 @@ grant.
 - The local console remains available on a missing/failed RealSense
   startup, with the manual latch set and automation release refused until
   restarting with working camera acquisition. No new sensor owner is started.
+- Arm scanning is not a permission veto for either local manual mode,
+  including local Precision selection. Local direct recovery may jog the
+  base while a scan hold exists, without opening the Teensy, requesting a
+  new arm stop from PL or waiting for arm acknowledgment. The scan hold
+  stays intact for autonomous motion. The console warns the arm may still
+  be moving. The scan worker rejects further scan steps when it observes
+  manual ownership, and scan captures acquired during takeover are rejected.
+  An already dispatched joint movement can remain in flight: the existing
+  scan worker's exception/stop handling still applies but is not synchronized
+  with the human's base command. Do not infer simultaneous arm/base
+  collision clearance. Physically inspect the entire swept area before
+  each local recovery jog. The scanner's existing requirement for physical
+  base/aux isolation is not overridden by software.
 - Actual device constraints remain: Arduino communication/maintenance, a
-  previous unconfirmed stop, watchdog health, physically active arm scan
-  hold or a settling controller. These are not agent permissions. A
+  previous unconfirmed stop, watchdog health, or a settling controller.
+  These are not agent permissions. A
   physically disconnected, faulty or reflashing motor controller cannot
   safely be steered by software. The independent base/arm emergency stop
   must remain effective separately. The camera override stays base-only.
@@ -48,7 +61,11 @@ grant.
   and `camera_start_error`; agents must report local ownership to Gamma.
   Stop commands remain permitted. The bridge cannot release the local latch.
 - Stop the machine and click **Release manual override (stopped)** locally.
-  A new review and grant are needed for RTK start/resume. No automatic replay.
+  An existing scan hold still blocks returning control to autonomy until the
+  arm is physically parked and the existing scan-release tool verifies
+  parked state and fresh clearance; that administrative release can run
+  with the manual latch set when the base is stopped. A new review and
+  grant are needed for RTK start/resume. No automatic replay.
   This is a process-local latch, not a safety-rated hardware emergency stop.
   The separate Teensy arm and isolated auxiliary are not enabled by a base
   jog. Existing auxiliary controls remain restricted during configured
@@ -82,3 +99,9 @@ grant.
 
 Tests: `python3 -m unittest discover -s tests -p 'test_rtk_pl_wiring.py' -v`
 and `python3 -m unittest discover -s tests -p 'test_manual_drive_pulse.py' -v`.
+
+The existing backup-first `install_rtk_agent_assist.py` installer also patches
+the existing scan/sequence plugin guards if those modules are installed.
+It does not add scanner tools or replace unrelated local implementations.
+Restart idle Hermes workers only after reviewing the dry run. Test
+`python3 -m unittest discover -s tests -p 'test_scan_manual_priority.py' -v`.

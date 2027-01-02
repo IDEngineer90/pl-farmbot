@@ -117,9 +117,11 @@ def mapping_off():
         raise ValueError("stop mapping before moving the wrist")
 
 
-def base(serial, expected):
+def base(serial, expected, *, allow_local_park_release=False):
     mapping_off()
     status = core._bridge_call_require_ack({"cmd": "get_status"})
+    if status.get("local_manual_override") is not False and not allow_local_park_release:
+        raise ValueError("local operator has control; scan interrupted; do not continue")
     if (
         status.get("scan_hold", "unsupported") != expected
         or status.get("camera_serial") != serial
@@ -383,6 +385,11 @@ class Survey:
         self.save(waypoint=index + 1)
         self.guard(self.plan["waypoints"][index - 1] if index else self.plan["start"]["joints"])
 
+    def before_dispatch(self):
+        # Recheck immediately after expensive trajectory validation. The
+        # human's base jog does not acquire/wait for this arm worker lock.
+        base(self.meta["config"]["camera_serial"], self.key)
+
     def after_step(self, index):
         target = self.plan["waypoints"][index]
         first = self.guard(target)
@@ -418,6 +425,8 @@ def arm_scan_execute(args):
         ACTIVE = scan
     try:
         result = adv._execute_checked(args, scan)
+        if result["success"]:
+            base(scan.meta["config"]["camera_serial"], scan.key)
         with LOCK:
             if scan.cancel.is_set():
                 raise ValueError("stop requested")
@@ -481,7 +490,7 @@ def arm_scan_release(args):
     record = run_data(key)
     if any(cfg[k] != record["source"][k] for k in cfg):
         raise ValueError("scan configuration changed")
-    base(cfg["config"]["camera_serial"], key)
+    base(cfg["config"]["camera_serial"], key, allow_local_park_release=True)
     snap = core._checked_snapshot()
     if not arm_parked(snap, cfg["park"]):
         raise ValueError("arm is not parked")
@@ -496,7 +505,7 @@ def arm_scan_release(args):
         or core._checked_snapshot() != snap
     ):
         raise ValueError("fresh clear navigation view and stationary park required")
-    base(cfg["config"]["camera_serial"], key)
+    base(cfg["config"]["camera_serial"], key, allow_local_park_release=True)
     hold().unlink()
     return dict(
         released=True, next_action="Verify localization before navigation. No movement resumed."

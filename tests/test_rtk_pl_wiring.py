@@ -339,13 +339,30 @@ class Wiring(unittest.TestCase):
         self.ns["_rtk_watchdog_ok_at"]=0
         self.assertFalse(self.ns["_local_manual_command"]("F"))
         self.ns["_rtk_watchdog_ok_at"]=self.clock.monotonic()
-        self.ns["_scan_hold"]=lambda:True
-        self.assertFalse(self.ns["_local_manual_command"]("F"))
-        self.ns["_scan_hold"]=lambda:False
+        self.ns["_scan_hold"]=lambda:"scan-active"
+        self.assertTrue(self.ns["_local_manual_command"]("F"))
+        self.ns["_local_manual_command"]("S")
         self.ns["_rtk_stop_failed"]=True
         self.assertFalse(self.ns["_local_manual_command"]("F"))
         self.ns["_local_manual_command"]("S")
         self.assertEqual(self.arduino.writes[-2:],[b"S\n",b"X\n"])
+
+    def test_scan_hold_never_vetoes_local_precision_or_steering(self):
+        self.ns["_scan_hold"]=lambda:"scan-active"
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.ns["precision_state"]["on"]=False
+        self.assertTrue(self.ns["_local_precision_toggle"]())
+        self.blocked=True
+        self.assertTrue(self.ns["_local_manual_command"]("B"))
+        self.assertEqual(self.arduino.writes[-1],b"B\n")
+        self.assertEqual(self.ns["_scan_hold"](),"scan-active")
+        self.assertEqual(self.ns["_handle_control_command"]({"cmd":"drive","dir":"forward"})["msg"],"error")
+        self.assertEqual(self.ns["_handle_control_command"]({"cmd":"capture_image","scan_id":"scan-active"})["msg"],"error")
+        self.ns["_local_manual_command"]("S")
+        self.assertFalse(self.ns["_local_release_manual"]()) # keep automation locked
+        self.assertTrue(self.ns["_local_select_direct"](False))
+        self.blocked=False
+        self.assertTrue(self.ns["_local_manual_command"]("F")) # assisted manual also ignores scan permission
 
     def test_switching_to_assisted_restores_depth_veto_and_release_clears_direct(self):
         self.assertTrue(self.ns["_local_select_direct"](True))

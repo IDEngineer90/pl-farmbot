@@ -70,6 +70,58 @@ def schema_entry(text):
     return None
 
 
+def scan_priority_changes(source, reference):
+    """Patch only existing scan/sequence guards, leaving local toolsets intact."""
+    scan=source/"scan_tools.py"
+    if not scan.is_file():
+        return {}  # scanner is not installed; do not add it
+    advanced=source/"advanced_tools.py"
+    fail(advanced.is_file(),"scan_tools installed without advanced_tools")
+    edits={}
+    original=scan.read_text()
+    updated=original
+    ref=(reference/"scan_tools.py").read_text()
+    # Known function-local changes only. Refuse to replace an edited
+    # implementation rather than overwriting custom hardware behavior.
+    for name,before in (
+        ("base",lambda new: new.replace(", *, allow_local_park_release=False","",1)
+            .replace('    if status.get("local_manual_override") is not False and not allow_local_park_release:\n'
+                     '        raise ValueError("local operator has control; scan interrupted; do not continue")\n',"",1)),
+        ("arm_scan_execute",lambda new: new.replace('        if result["success"]:\n'
+                 '            base(scan.meta["config"]["camera_serial"], scan.key)\n',"",1)),
+        ("arm_scan_release",lambda new: new.replace(", allow_local_park_release=True","")),
+    ):
+        installed=function(updated,name)
+        new=function(ref,name)
+        fail(installed and new,"scan priority: missing "+name)
+        if installed!=new:
+            fail(ast.dump(ast.parse(installed))==ast.dump(ast.parse(before(new))),
+                 "custom scan implementation differs; inspect "+name)
+            updated=updated.replace(installed,new,1)
+    method='    def before_dispatch(self):\n        # Recheck immediately after expensive trajectory validation. The\n        # human\'s base jog does not acquire/wait for this arm worker lock.\n        base(self.meta["config"]["camera_serial"], self.key)\n\n'
+    if method not in updated:
+        fail("    def before_dispatch(" not in updated and updated.count("    def after_step(self, index):")==1,
+             "unexpected scan dispatch implementation")
+        updated=updated.replace("    def after_step(self, index):",method+"    def after_step(self, index):",1)
+    if updated!=original:
+        ast.parse(updated)
+        edits[scan]=updated
+    original=advanced.read_text()
+    updated=original
+    guard=function(updated,"_execute_checked")
+    fail(guard,"missing existing checked sequence executor")
+    old='                raise ValueError("approved scene or trajectory changed")\n            with core._arm_connect_lock:'
+    new='                raise ValueError("approved scene or trajectory changed")\n            if scan:\n                scan.before_dispatch()\n            with core._arm_connect_lock:'
+    if new not in guard:
+        fail(guard.count(old)==1 and "scan.before_dispatch()" not in guard,
+             "custom sequence dispatch differs; inspect before modifying")
+        updated=updated.replace(guard,guard.replace(old,new,1),1)
+    if updated!=original:
+        ast.parse(updated)
+        edits[advanced]=updated
+    return edits
+
+
 def planned_changes(root,project=HERE):
     source=(root/"plugins"/"rover_control").resolve()
     fail((source/"__init__.py").is_file(),"existing rover_control plugin not found")
@@ -80,7 +132,7 @@ def planned_changes(root,project=HERE):
     handler=function((reference/"tools.py").read_text(),"rtk_detour_assist")
     schema=schema_entry((reference/"schemas.py").read_text())
     fail(handler and schema,"checkout lacks new assist extension")
-    edits={}
+    edits=scan_priority_changes(source,reference)
     for f,new,extract in ((source/"tools.py",handler,lambda s:function(s,"rtk_detour_assist")),
                           (source/"schemas.py",schema,schema_entry)):
         old=f.read_text()

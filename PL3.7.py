@@ -1265,8 +1265,8 @@ def _manual_block_reason():
         return "Arduino serial owned by firmware maintenance"
     if _rtk_stop_failed:
         return "previous hardware stop/write unconfirmed"
-    if _scan_hold():
-        return "arm scan hold; confirm arm secured before base movement"
+    # A scan hold is an autonomy/admission restriction, not permission
+    # for a human to steer. Keep the marker intact for autonomous paths.
     if _metric.active:
         return "waiting for previous physical controller to settle"
     if not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5:
@@ -1302,7 +1302,7 @@ def _local_precision_toggle():
     global _rtk_stop_failed
     with _serial_lock:
         if (not _local_manual_override or last_cmd!="S" or _manual_pulse.deadline
-                or maintenance_mode or _rtk_stop_failed or _metric.active or _scan_hold()
+                or maintenance_mode or _rtk_stop_failed or _metric.active
                 or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5):
             manual_status.config(text="Stop and resolve hardware interlock before changing precision")
             return False
@@ -1882,11 +1882,15 @@ def _dispatch_control_command(doc):
 
     if cmd == "capture_image":
         scan_id = doc.get("scan_id")
+        if scan_id is not None and _local_manual_override:
+            return {"msg":"error","data":"LOCAL_MANUAL_OVERRIDE_ACTIVE; scan capture invalidated"}
         if scan_id is not None and (not scan_id or scan_id != _scan_hold()):
             return {"msg": "error", "data": "missing matching arm scan hold"}
         _evict_old_captures()
 
         color_image, depth_frame, intrinsics, frame_id = get_latest_eye_in_hand_frame()
+        if scan_id is not None and _local_manual_override:
+            return {"msg":"error","data":"LOCAL_MANUAL_OVERRIDE_ACTIVE; scan capture invalidated"}
         if color_image is None:
             return {"msg": "error", "data": "no color frame available from eye-in-hand camera"}
 
@@ -2194,8 +2198,9 @@ def visualization_tick():
                      or is_frame_stale(frame_ts,time.time(),MAX_FRAME_AGE_S)
                      or _obstacle_tripped_event.is_set())
     direct_warning = " — DIRECT RECOVERY / DEPTH " + ("WARNING" if depth_warning else "MONITORING")
+    scan_warning = (" — ARM SCAN HOLD / arm may be moving" if _local_manual_override and _scan_hold() else "")
     mode_label.config(text=f"Mode: {MODE}" + (direct_warning if _direct_recovery_active()
-                        else " — local priority" if _local_manual_override else ""))
+                        else " — local priority" if _local_manual_override else "") + scan_warning)
     if dL is not None:
         band_half = int(globals().get("_dyn_band_half", BAND_BASE))
         obs_thr = float(globals().get("_dyn_obs_thresh", THRESH_BASE))

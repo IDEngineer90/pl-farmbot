@@ -173,6 +173,8 @@ def _execute_checked(args, scan=None):
             if (not check["path_validated"] or check["scene_sha256"]!=approval["scene_sha256"]
                     or check["geometry_sha256"]!=approval["geometry_sha256"]):
                 raise ValueError("approved scene or trajectory changed")
+            if scan:
+                scan.before_dispatch()
             with core._arm_connect_lock:
                 if core._arm_stop_generation!=start["stop_generation"] or ARM_STATE.get()!="READY" or core._ARM_MAINTENANCE or not core._arm.is_connected():
                     raise ValueError("sequence interrupted")
