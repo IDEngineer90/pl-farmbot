@@ -109,9 +109,26 @@ class Bridge:
 
     def get(self, cmd):
         require(cmd in self.COMMANDS, "not an observation")
+        return self._request({"cmd": cmd})
+
+    def prepare_mission(self, tasks, runtime):
+        """Explicit local staging only. Existing cooperative lock and lease apply."""
+        require(runtime is not None, "runtime directory required")
+        runtime.mkdir(parents=True, exist_ok=True)
+        from mission_tracker import validate_tasks
+        validate_tasks(tasks)
+        with (runtime / "action.lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            require(not (runtime/"control.json").exists(), "release existing control lease first")
+            current = self.get("mission_get_progress")
+            require(current.get("mission_status") in ("not_started","cancelled","completed"),
+                    "finish or cancel prior mission before staging")
+            return self._request({"cmd":"mission_create","tasks":tasks})
+
+    def _request(self, doc):
         conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=3)
         try:
-            conn.request("POST", "/command", encode({"cmd": cmd}), {"Content-Type": "application/json"})
+            conn.request("POST", "/command", encode(doc), {"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(MAX_RECORD + 1)
             require(response.status == 200 and len(raw) <= MAX_RECORD, "bridge response invalid")
@@ -163,9 +180,10 @@ class Observer:
             health = self.health()
             return {"health": health, "ready_for_motion": False}
         if k == "gps_waypoint":
-            raise Blocked("GPS_DISPATCH_UNCOMMISSIONED",
-                          "Legacy GPS AUTO is not bound to MissionTracker and can fall back to vision-only. "
-                          "Commission a stopped-on-loss GPS executor before physical dispatch.")
+            return {"handoff": {"tool":"mission_create","arguments":{"tasks":p["legacy_mission"]["mission"]},
+                                "local_stage_command":"stage-rtk","local_start":"PL AUTO button"},
+                    "execution_authorized":False,
+                    "note":"Stage the exact mission, attach the tracker mission ID, then review and start locally."}
         if k == "task_tree":
             if goal["kind"] in ("pick", "plant"):
                 raise Blocked("SKILL_UNCOMMISSIONED", "Existing pick/plant task-tree leaves are preview only.")
@@ -389,7 +407,7 @@ class Coordinator:
                 if self.backend.name == "sim":
                     require(result.get("simulated") is True, "fixture must mark simulation")
                 if "handoff" in result:
-                    self.update(gid, "awaiting_executor", result)
+                    self.update(gid, "awaiting_rtk" if g["kind"]=="waypoints" else "awaiting_executor", result)
                 else:
                     next_step = g["step"] + 1
                     done = next_step == len(g["plan"]["steps"])
@@ -472,15 +490,98 @@ class Coordinator:
                             "outcome_unknown": state != "running" or not fresh})
             return self.get(gid)
 
+    def _rtk_match(self, g, p):
+        require(p.get("msg")=="mission_progress"
+                and p.get("tasks_spec")==g["plan"]["legacy_mission"]["mission"],
+                "tracker mission differs from exact coordinator plan")
+        mid=p.get("mission_id")
+        require(isinstance(mid,str) and RUN_ID.fullmatch(mid), "invalid tracker mission ID")
+        if g["run_id"]:
+            require(mid==g["run_id"],"tracker mission ID changed")
+        return mid
+
+    def stage_rtk(self, gid):
+        """Called only by the local CLI after explicit operator confirmation."""
+        require(self.backend.name=="observe","observe mode required")
+        with self.exclusive(), self.db:
+            g=self.get(gid)
+            require(g["mode"]=="observe" and g["state"]=="awaiting_rtk" and g["kind"]=="waypoints",
+                    "goal not awaiting RTK staging")
+            p=self.backend.bridge.prepare_mission(g["plan"]["legacy_mission"]["mission"],self.runtime)
+            mid=self._rtk_match(g,p)
+            require(p.get("mission_status")=="not_started","staged mission must not start motion")
+            self.update(gid,"tracking_rtk",{"tracker_mission":p,"motion_authorized":False},run_id=mid)
+            self.event(gid,"rtk_staged",{"mission_id":mid})
+        return self.get(gid)
+
+    def attach_rtk(self,gid):
+        require(self.backend.name=="observe","observe mode required")
+        with self.exclusive(),self.db:
+            g=self.get(gid)
+            require(g["mode"]=="observe" and g["state"]=="awaiting_rtk" and g["kind"]=="waypoints",
+                    "goal not awaiting RTK mission")
+            p=self.backend.bridge.get("mission_get_progress")
+            mid=self._rtk_match(g,p)
+            self.update(gid,"tracking_rtk",{"tracker_mission":p},run_id=mid)
+            self.event(gid,"rtk_attached",{"mission_id":mid})
+        return self.poll_rtk(gid)
+
+    def poll_rtk(self,gid):
+        with self.exclusive(),self.db:
+            g=self.get(gid)
+            require(g["mode"]==self.backend.name=="observe" and g["run_id"],"not an RTK tracker goal")
+            if g["state"] in TERMINAL:
+                return g
+            require(g["state"]=="tracking_rtk","not tracking an RTK mission")
+            try:
+                p=self.backend.bridge.get("mission_get_progress")
+                self._rtk_match(g,p)
+            except Exception as exc:
+                self.update(gid,"tracking_rtk",{"outcome_unknown":True,"error":str(exc)[:300]})
+                return self.get(gid)
+            state=p.get("mission_status")
+            if state=="completed":
+                tasks=p.get("tasks",[])
+                from rtk_mission import distance
+                wanted=g["plan"]["legacy_mission"]["mission"]
+                valid=isinstance(tasks,list) and len(tasks)==len(wanted)
+                if valid:
+                    for t,w in zip(tasks,wanted):
+                        a=t.get("arrival",{}) if isinstance(t,dict) else {}
+                        if not (isinstance(t,dict) and isinstance(a,dict) and t.get("id")==w["id"] and t.get("status")=="done"
+                              and a.get("fix_quality")==4 and a.get("stationary_command") is True
+                              and type(a.get("fix_count")) is int and a["fix_count"]>=3
+                              and isinstance(a.get("fix_epochs"),list)
+                              and all(isinstance(e,str) and e for e in a["fix_epochs"])
+                              and len(set(a["fix_epochs"]))>=3
+                              and number(a.get("lat"),-90,90) and number(a.get("lon"),-180,180)
+                              and number(a.get("distance_m"),0,w["radius_m"])
+                              and distance((a["lat"],a["lon"]),(w["lat"],w["lon"]))<=w["radius_m"]):
+                            valid=False
+                            break
+                if valid:
+                    self.update(gid,"completed",{"tracker_mission":p},step=len(g["plan"]["steps"]))
+                    self.event(gid,"rtk_completed",p)
+                else:
+                    self.failure(gid,"RTK_ARRIVAL_EVIDENCE_MISSING","not every waypoint has verified arrival")
+            elif state=="cancelled":
+                self.failure(gid,"RTK_CANCELLED","original tracker cancelled mission")
+            else:
+                self.update(gid,"tracking_rtk",{"tracker_mission":p,"paused":state=="paused",
+                                                "outcome_unknown":state not in ("not_started","running","paused")})
+            return self.get(gid)
+
     def poll_all(self):
         ids = [r[0] for r in self.db.execute("SELECT id FROM goals WHERE mode=? AND state='tracking_executor'",
                                              (self.backend.name,))]
-        return [self.poll(gid) for gid in ids]
+        rtk_ids = [r[0] for r in self.db.execute("SELECT id FROM goals WHERE mode=? AND state='tracking_rtk'",
+                                                 (self.backend.name,))]
+        return [self.poll(gid) for gid in ids]+[self.poll_rtk(gid) for gid in rtk_ids]
 
     def cancel(self, gid):
         with self.exclusive(), self.db:
             g = self.get(gid)
-            require(g["mode"] == self.backend.name and g["state"] in ("queued", "running", "awaiting_executor"),
+            require(g["mode"] == self.backend.name and g["state"] in ("queued", "running", "awaiting_executor", "awaiting_rtk"),
                     "cannot cancel here; external runs must be stopped by the original executor")
             self.update(gid, "cancelled", {"reason": "operator cancelled coordinator goal"})
             self.event(gid, "cancelled", {})
@@ -513,7 +614,7 @@ def main():
     sub = subs.add_parser("serve")
     sub.add_argument("--interval", type=float, default=2)
     sub.add_argument("--monitor", type=float, help="periodically schedule read-only diagnostics")
-    for cmd in ("cancel", "retry", "attach-run"):
+    for cmd in ("cancel", "retry", "attach-run", "stage-rtk", "attach-rtk"):
         sub = subs.add_parser(cmd)
         sub.add_argument("goal")
         if cmd == "attach-run":
@@ -558,6 +659,14 @@ def main():
             engine.retry(args.goal)
         elif args.action == "attach-run":
             print(encode(engine.attach(args.goal, args.run_id)))
+        elif args.action == "attach-rtk":
+            print(encode(engine.attach_rtk(args.goal)))
+        elif args.action == "stage-rtk":
+            require(sys.stdin.isatty(), "stage-rtk requires a local operator terminal")
+            g=engine.get(args.goal)
+            print(json.dumps(g["plan"].get("legacy_mission"),indent=2))
+            require(input("Type STAGE to load the exact mission (no motion): ")=="STAGE","cancelled")
+            print(encode(engine.stage_rtk(args.goal)))
     finally:
         engine.close()
 
@@ -570,3 +679,4 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
+

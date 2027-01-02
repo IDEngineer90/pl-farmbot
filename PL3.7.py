@@ -33,14 +33,16 @@ import localization_producer
 import planting_sequence
 import serial_ports
 from mission_tracker import MissionTracker
+from rtk_mission import Policy as RtkPolicy, RtkMission, PulseWindow as RtkPulseWindow, depth_check as rtk_depth_check
+from pathlib import Path
+import fcntl
 from fault_log import log_fault
 
 
 class _GNSSDisabled:
     """Stand-in for the gnss_rtk module while the GPS is out of service.
-    lat/lon stay None, so autonomous_loop's own gps_steer_ok check fails
-    and it falls back to vision-only navigation - the AUTO state machine
-    is otherwise untouched. Manual steering never used GPS at all."""
+    RTK missions refuse to start when the receiver is unavailable.
+    Manual steering and the independent mapped executor remain separate."""
     lat = None
     lon = None
     last_gga_ts = 0.0
@@ -48,8 +50,6 @@ class _GNSSDisabled:
     fix_quality = 0
     sats = 0
     hdop = None
-    MISSION = []
-    waypoint_index = 0
 
     @staticmethod
     def haversine(lat1, lon1, lat2, lon2):
@@ -158,7 +158,7 @@ cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
 # send_heartbeat() write) when a reply is slow/missing (e.g. v1 firmware,
 # which never replies to the JSON get_status query at all). 0.3s is still
 # generous for a microcontroller reply over a local USB connection.
-arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3)
+arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3, write_timeout=0.2)
 time.sleep(2)
 
 last_cmd = None
@@ -218,7 +218,7 @@ def _scan_hold():
 def _scan_status():
     with _serial_lock:
         return {"scan_hold": _scan_hold(), "camera_serial": left_serial,
-                "drive_pending": bool(_motion.owner or
+                "drive_pending": bool(globals().get("_rtk_session") is not None or _motion.owner or
                     (_active_timed_drive and _active_timed_drive.is_alive()) or
                     _drive_pulse.deadline > time.monotonic())}
 
@@ -227,9 +227,13 @@ def send(cmd: str):
     """Send ONLY if changed (prevents Arduino accel reset)."""
     global last_cmd
     with _serial_lock:
-        if maintenance_mode or (cmd not in ("S", "X") and _scan_hold()):
+        if globals().get("_rtk_session") is not None:
+            stop("rtk_manual_override")
+            if cmd != "X":
+                return
+        if maintenance_mode or globals().get("_rtk_stop_failed", False) or (cmd not in ("S", "X") and _scan_hold()):
             return
-        if _first_map_live and cmd in ("U", "D", "1", "2", "3"):
+        if (_first_map_live or os.getenv("ROVER_RTK_MISSION_LIVE")=="1") and cmd in ("U", "D", "1", "2", "3"):
             stop("first_map_auxiliary_interlock")
             return
         if _native_rgbd and cmd in ("F", "B", "L", "R"):
@@ -255,6 +259,9 @@ def stop(reason="unspecified"):
     can be traced back to its cause after the fact."""
     global last_cmd
     with _serial_lock:
+        if globals().get("_rtk_session") is not None:
+            _rtk_finish(reason, pause=True)
+            return
         if maintenance_mode:
             return
         _motion.invalidate()
@@ -292,7 +299,7 @@ def send_heartbeat():
     """Heartbeat without breaking command de-bounce."""
     global last_heartbeat
     with _serial_lock:
-        if maintenance_mode:
+        if maintenance_mode or globals().get("_rtk_stop_failed", False):
             return
         gap = time.time() - last_heartbeat
         if gap > 0.2:
@@ -335,7 +342,7 @@ def exit_maintenance():
     with _serial_lock:
         if not maintenance_mode:
             return {"msg": "ack", "already": True}
-        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3)
+        arduino = serial.Serial(ARDUINO_PORT, ARDUINO_BAUD, timeout=0.3, write_timeout=0.2)
         time.sleep(2)  # holds _serial_lock for the settle - autonomous_loop()'s heartbeat just waits, doesn't crash
         maintenance_mode = False
         return {"msg": "ack"}
@@ -352,7 +359,7 @@ def start_ar4_homing():
     AR4 axes - press this at least once per Teensy power-up/USB
     reconnect before running the seedling program (which no longer
     homes itself - see run_ar4_homing()'s docstring)."""
-    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -363,7 +370,7 @@ def start_dig_sequence():
     """Kick off planting_sequence.run_ar4_dig_sequence() in the
     background so it doesn't block the Tk UI thread while the AR4
     homes/moves."""
-    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -373,7 +380,7 @@ def start_dig_sequence():
 def start_ar4_seedling_program():
     """Kick off planting_sequence.run_ar4_seedling_program() in the
     background so it doesn't block the Tk UI thread."""
-    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -385,7 +392,7 @@ def start_ar4_seedling_program_hardcoded():
     """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
     the background - same 10 moves as 1.ar4, hardcoded instead of loaded
     from the file (see that function's docstring for why)."""
-    if _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -670,7 +677,10 @@ ARDUINO_WATCHDOG_PROTOCOL = os.environ.get("ARDUINO_WATCHDOG_PROTOCOL", "compact
 if ARDUINO_WATCHDOG_PROTOCOL not in ("compact", "json"):
     raise ValueError("ARDUINO_WATCHDOG_PROTOCOL must be compact or json")
 
+_rtk_watchdog_ok_at = 0.0
+
 def _poll_arduino_watchdog():
+    global _rtk_watchdog_ok_at
     while RUNNING:
         time.sleep(ARDUINO_WATCHDOG_POLL_S)
         if maintenance_mode:
@@ -686,6 +696,9 @@ def _poll_arduino_watchdog():
                 latency_s = time.monotonic() - t0
                 tripped = parse_watchdog_status(line)
                 _log_motion_event("watchdog_poll", latency_s=round(latency_s, 3), got_reply=bool(line), valid_reply=tripped is not None, protocol=ARDUINO_WATCHDOG_PROTOCOL)
+                _rtk_watchdog_ok_at = time.monotonic() if tripped is False else 0.0
+                if globals().get("_rtk_session") is not None and tripped is not False:
+                    stop("rtk_watchdog_invalid")
                 if _motion.owner and tripped is not False:
                     stop("phase4_watchdog_invalid")
                 if tripped is True:
@@ -696,6 +709,9 @@ def _poll_arduino_watchdog():
             # A serial hiccup here must not take down this thread or
             # anything else - same stance as every other background loop
             # in this file (realsense_thread, the battery thread, etc.).
+            _rtk_watchdog_ok_at = 0.0
+            if globals().get("_rtk_session") is not None:
+                stop("rtk_watchdog_poll_failed")
             print(f">> [arduino_watchdog] poll failed: {e}")
 
 threading.Thread(target=_poll_arduino_watchdog, daemon=True).start()
@@ -968,20 +984,45 @@ mode_label = tk.Label(root, text=f"Mode: {MODE}", font=("Arial", 12))
 mode_label.pack(pady=5)
 
 def toggle_mode():
-    global MODE
-    if _scan_hold():
+    # Local UI confirmation, never an API motion-enable switch.
+    from tkinter import messagebox
+    if MODE == "AUTO":
+        stop("operator_manual_mode")
+        mode_label.config(text=f"Mode: {MODE}")
         return
-    MODE = "AUTO" if MODE == "MANUAL" else "MANUAL"
+    try:
+        p = _mission.progress()
+        if p["mission_status"] not in ("not_started","paused","running"):
+            raise ValueError("Load an intended nonempty mission first")
+        rows = []
+        for t in p["tasks_spec"][p["current_index"]:]:
+            if t["type"] != "goto":
+                break
+            rows.append(f"{t.get('id', 'waypoint')}: {t['lat']:.8f}, {t['lon']:.8f} (radius {t['radius_m']} m)")
+        # Showing the exact route permits an informed local review; no
+        # permission is generated by a language model or by a bridge caller.
+        if not rows:
+            raise ValueError("Current mission task is not a GPS waypoint")
+        if not messagebox.askyesno("RTK mission — local authorization",
+                "Review this route and physically secure the arm/camera. Keep the test area clear, "
+                "verify the emergency stop and remain at the controls.\n\n"
+                + "\n".join(rows[:20]) + ("\n..." if len(rows)>20 else "")):
+            return
+        if len(rows)>20:
+            raise ValueError("Review at most 20 contiguous GPS waypoints")
+        _rtk_start_local(p)
+    except Exception as exc:
+        messagebox.showerror("RTK mission not started", str(exc))
     mode_label.config(text=f"Mode: {MODE}")
-    _cancel_active_timed_drive()
-    _drive_pulse.cancel()
-    stop(reason="mode_toggle")
 
 tk.Button(root, text="Toggle AUTO / MANUAL", width=25, command=toggle_mode).pack(pady=5)
 
 # Precision toggle
 precision_state = {"on": False}
 def toggle_precision():
+    if globals().get("_rtk_session") is not None:
+        stop("rtk_precision_change")
+        return
     precision_state["on"] = not precision_state["on"]
     send("P")  # Arduino toggles internally
     prec_btn.config(text=f"Precision: {'ON' if precision_state['on'] else 'OFF'}")
@@ -1128,7 +1169,7 @@ def _cancel_active_timed_drive():
             _active_timed_drive.cancel()
 
 def _timed_drive_is_safe():
-    return RUNNING and not _scan_hold() and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
+    return RUNNING and not globals().get("_rtk_stop_failed", False) and not _scan_hold() and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
 
 # Cross-process signal to battery_monitor.py (a separate OS process - see
 # that file's header for why it isn't imported here) that a mission has
@@ -1261,6 +1302,13 @@ def _evict_old_captures():
                     pass
 
 def _handle_control_command(doc):
+    # Lifecycle updates must not race an arrival checkpoint or local review.
+    if str(doc.get("cmd","")).startswith("mission_") or doc.get("cmd") in ("rtk_mission_status","get_status"):
+        with _serial_lock:
+            return _dispatch_control_command(doc)
+    return _dispatch_control_command(doc)
+
+def _dispatch_control_command(doc):
     global _active_timed_drive
     cmd = doc.get("cmd")
 
@@ -1268,19 +1316,30 @@ def _handle_control_command(doc):
         return {"msg": "hello", "board": "PL3.7_bridge"}
 
     if cmd == "get_gps":
-        if not hasattr(gnss_rtk,"state_lock"):
-            return {"msg":"error", "data":"GNSS unavailable or disabled"}
-        with gnss_rtk.state_lock:
-            now = time.time()
-            return {"msg":"gps", "mock":False, "verified":False,
-                    "lat":gnss_rtk.lat, "lon":gnss_rtk.lon,
-                    "heading_deg":gnss_rtk.current_heading,
-                    "fix_quality":gnss_rtk.fix_quality, "satellites":gnss_rtk.sats,
-                    "heading_quality":gnss_rtk.hpr_quality,
-                    "fix_age_s":now-gnss_rtk.last_gga_ts,
-                    "heading_age_s":now-gnss_rtk.last_hpr_ts}
+        try:
+            fix = _rtk_fix()
+        except Exception as exc:
+            return {"msg":"error","data":str(exc)}
+        now = time.time()
+        return {"msg":"gps","mock":False,"verified":False,**fix,
+                "fix_age_s":now-fix["fix_ts"],"heading_age_s":now-fix["heading_ts"]}
+
+    if cmd == "rtk_mission_status":
+        with _serial_lock:
+            return {"msg":"rtk_mission_status","navigation":_rtk_status(),
+                    "mission":_mission.progress()}
+
+    if globals().get("_rtk_stop_failed", False) and cmd not in (
+            "hello","get_status","check_clearance","mission_get_progress","stop","stop_all","mission_pause","mission_cancel"):
+        return {"msg":"error","data":"RTK stop unconfirmed; isolate motion power and inspect before restarting"}
+    if globals().get("_rtk_session") is not None and cmd not in (
+            "get_status","check_clearance","mission_get_progress","hello",
+            "stop","stop_all","mission_pause","mission_cancel"):
+        return {"msg":"error","data":"RTK owns the platform; pause or stop before other actions"}
 
     if cmd == "phase4_step":
+        if os.getenv("ROVER_RTK_MISSION_LIVE")=="1":
+            return {"msg":"error","data":"dedicated RTK controller selected"}
         clearance = (_survey_sector_clearance() if _first_map_live
                      else _handle_control_command({"cmd":"check_clearance"}))
         from mapping.frame_feed import native_clear
@@ -1303,7 +1362,7 @@ def _handle_control_command(doc):
     if cmd == "metric_rotate":
         return {"msg":"error","data":"rotation disabled until swept-volume sensing and angular odometry are installed"}
     if cmd in ("metric_calibrate", "metric_move"):
-        if _first_map_live:
+        if _first_map_live or os.getenv("ROVER_RTK_MISSION_LIVE")=="1":
             return {"msg": "error", "data": "first-map mode blocks metric commands"}
         with _serial_lock:
             if _active_timed_drive is not None and _active_timed_drive.is_alive():
@@ -1323,6 +1382,7 @@ def _handle_control_command(doc):
             "native_rgbd": _native_rgbd,
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
+            "rtk_mission": _rtk_status(),
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
@@ -1431,7 +1491,7 @@ def _handle_control_command(doc):
             toggle_precision()
         return {"msg": "ack", "precision": precision_state["on"]}
 
-    if _first_map_live and cmd in ("third_motor", "set_third_speed"):
+    if (_first_map_live or os.getenv("ROVER_RTK_MISSION_LIVE")=="1") and cmd in ("third_motor", "set_third_speed"):
         return {"msg": "error", "data": "first-map mode blocks auxiliary motor commands"}
     if cmd == "third_motor":
         direction = doc.get("dir")
@@ -1581,6 +1641,10 @@ def _handle_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_pause":
+        with _serial_lock:
+            if globals().get("_rtk_session") is not None:
+                _rtk_finish("operator_pause", pause=True)
+                return {"msg":"mission_progress",**_mission.progress()}
         result = _mission.pause()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
@@ -1598,12 +1662,21 @@ def _handle_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_cancel":
+        with _serial_lock:
+            if globals().get("_rtk_session") is not None:
+                _rtk_session.hold("operator_cancel","CANCELLED")
+                _rtk_finish("operator_cancel", pause=False)
         result = _mission.cancel()
+        if "error" in result:
+            return {"msg":"error","data":result["error"]}
         stop()  # same reasoning as mission_pause - cancelling stops the platform
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_reset":
-        return {"msg": "mission_progress", **_mission.reset()}
+        result = _mission.reset()
+        if "error" in result:
+            return {"msg":"error","data":result["error"]}
+        return {"msg":"mission_progress",**result}
 
     # ---- Task-level status ----
 
@@ -1701,7 +1774,7 @@ def _metric_snapshot():
     return clearance(frames, time.monotonic(), _metric_reserve, _metric_verified)
 
 def _metric_permitted():
-    return RUNNING and MODE == "MANUAL" and not maintenance_mode and _metric_verified and not _first_map_live
+    return RUNNING and not globals().get("_rtk_stop_failed", False) and MODE == "MANUAL" and not maintenance_mode and _metric_verified and not _first_map_live
 
 def _metric_exchange(doc):
     with _serial_lock:
@@ -1722,7 +1795,6 @@ def _metric_halt():
 _metric = MetricController(_metric_snapshot, _metric_exchange, _metric_halt,
                            _metric_permitted,
                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "metric_calibration.json"))
-start_control_listener()
 
 # ================= Shared "dynamic" params for visualization =================
 _dyn_band_half = BAND_BASE
@@ -1733,6 +1805,7 @@ def visualization_tick():
     global RUNNING
     if not RUNNING:
         return
+    mode_label.config(text=f"Mode: {MODE}")
 
     with frame_lock:
         dL = None if latest_left is None else latest_left.copy()
@@ -1819,248 +1892,228 @@ def visualization_tick():
 # Start visualization shortly after UI starts
 root.after(100, visualization_tick)
 
-# ================= Autonomous loop =================
-def autonomous_loop():
-    global RUNNING, _dyn_band_half, _dyn_obs_thresh
+# ================= Unified RTK mission executor =================
+# Existing PL process remains the sole base and camera owner. AUTO never uses
+# gnss_rtk.MISSION or a vision-only fallback. It requires local authorization.
+_rtk_session = None
+_rtk_action_file = None
+_rtk_stop_failed = False
+_rtk_dispatch_deadline = 0.0
+_rtk_last_status = {"state":"IDLE","reason":"no locally reviewed RTK run"}
 
-    state = "NAVIGATE"
-    avoid_dir = None
-    clear_count = 0
-    avoid_phase = "TURN"
-    avoid_phase_ts = time.time()
+def _rtk_status():
+    session = _rtk_session
+    return dict(session.status() if session is not None else _rtk_last_status,
+                motion_authorized=session is not None, stop_failed=_rtk_stop_failed)
 
-    steer_phase = "TURN"
-    steer_phase_ts = time.time()
+def _rtk_fix():
+    if not hasattr(gnss_rtk,"state_lock"):
+        raise ValueError("GNSS unavailable or disabled")
+    with gnss_rtk.state_lock:
+        return {"lat":gnss_rtk.lat, "lon":gnss_rtk.lon,
+                "heading_deg":gnss_rtk.current_heading, "fix_quality":gnss_rtk.fix_quality,
+                "satellites":gnss_rtk.sats, "hdop":gnss_rtk.hdop,
+                "heading_quality":gnss_rtk.hpr_quality,
+                "fix_ts":gnss_rtk.last_gga_ts, "heading_ts":gnss_rtk.last_hpr_ts,
+                "fix_epoch":gnss_rtk.gga_epoch, "heading_epoch":gnss_rtk.hpr_epoch}
 
-    dbg_i = 0
-    last_gga_seen = 0.0
+def _rtk_depth(policy):
+    from platform_clearance import describe_clearance
+    with frame_lock:
+        left = None if latest_left is None else latest_left.copy()
+        right = None if latest_right is None else latest_right.copy()
+        stamp = latest_frame_ts
+    return dict(describe_clearance(left,right,depth_scales.get(left_serial),
+                depth_scales.get(right_serial),frame_ts=stamp,now=time.time(),
+                max_age_s=.35,expect_right=right_serial is not None,band_half=100,
+                clearance_m=policy.clearance_m,minimum_valid_fraction=.80),
+                frame_timestamp=stamp)
 
-    last_cmd_sent = None
-    last_cmd_time = 0.0
+def _rtk_power_ok(policy):
+    # Reuse the existing battery monitor's timestamped observation. Unknown
+    # or stale telemetry cannot authorize a physical test.
+    try:
+        p = Path(os.environ.get("ROVER_PROJECT_DIR",str(Path(__file__).resolve().parent)))
+        value = json.loads((p/"battery_state.json").read_text())
+        soc, stamp = value.get("soc_percent"), value.get("last_reading_ts")
+        from mission_tracker import number
+        return (number(soc,policy.min_soc,100) and soc>policy.min_soc
+                and number(stamp,time.time()-30,time.time()) and value.get("stale") is not True)
+    except (OSError,ValueError,TypeError):
+        return False
 
-    # Speed estimate (from GNSS)
-    prev_lat = prev_lon = None
-    prev_ts = None
-    speed_mps = 0.0
+def _rtk_interlocks(policy):
+    return (RUNNING and not _rtk_stop_failed and not maintenance_mode and not _scan_hold()
+            and not _native_rgbd and not _first_map_live and os.getenv("ROVER_PHASE4_LIVE")!="1"
+            and not _metric.active and not _motion.owner
+            and not (_active_timed_drive and _active_timed_drive.is_alive())
+            and _drive_pulse.deadline<=time.monotonic()
+            and precision_state["on"] is True and not _obstacle_tripped_event.is_set()
+            and 0< _rtk_watchdog_ok_at and 0<=time.monotonic()-_rtk_watchdog_ok_at<=3.5
+            and _rtk_power_ok(policy))
 
-    # Keep last GPS error even between GNSS updates
-    last_gps_err = 0.0
-    last_heading = None
-    last_dist_to_wp = None
+def _rtk_write(code):
+    # Bounded renewal only from the navigator; no public command endpoint.
+    global last_cmd
+    if (not _rtk_session or MODE!="AUTO" or not _rtk_interlocks(_rtk_session.p)
+            or time.time() >= _rtk_dispatch_deadline):
+        raise RuntimeError("RTK dispatch interlock or freshness lost")
+    if code != last_cmd:
+        payload = (code+"\n").encode()
+        if arduino.write(payload)!=len(payload):
+            raise OSError("short RTK serial write")
+        last_cmd = code
+        _log_motion_event("send",cmd=code,owner="rtk_mission")
 
-    def maybe_send(cmd, now, nav_hold, turn_hold):
-        nonlocal last_cmd_sent, last_cmd_time
-        if cmd is None:
+def _rtk_zero(force=False):
+    global last_cmd, _rtk_stop_failed
+    _rtk_window.cancel()
+    if force or last_cmd!="S":
+        try:
+            if maintenance_mode or arduino.write(b"S\n")!=2:
+                raise OSError("RTK stop write failed")
+            last_cmd = "S"
+        except Exception:
+            # Withhold future heartbeat and motion writes. The independent
+            # Arduino comms watchdog must then stop the base.
+            _rtk_stop_failed = True
+            raise
+
+def _rtk_finish(reason,pause=True):
+    global _rtk_session,_rtk_action_file,_rtk_last_status,MODE
+    with _serial_lock:
+        session = _rtk_session
+        if session is None:
             return
+        _rtk_session = None
+        MODE = "MANUAL"
+        try:
+            _rtk_zero(force=True)
+        except Exception as e:
+            reason = str(reason)+"; stop unconfirmed: "+str(e)
+        finally:
+            _rtk_last_status = dict(session.status(),state="HOLD" if pause else session.state,
+                                    reason=str(reason),command="S" if not _rtk_stop_failed else "UNKNOWN")
+            try:
+                if pause and _mission.progress()["mission_status"]=="running":
+                    _mission.pause(reason)
+            finally:
+                if _rtk_action_file:
+                    _rtk_action_file.close()
+                    _rtk_action_file = None
 
-        hold = turn_hold if cmd in ("L", "R") else nav_hold
-        if last_cmd_sent is not None and cmd != last_cmd_sent:
-            if (now - last_cmd_time) < hold:
+_rtk_window = RtkPulseWindow(_serial_lock,_rtk_write,
+                             lambda reason:_rtk_finish(reason,pause=True),time.monotonic)
+
+def _rtk_start_local(reviewed):
+    global _rtk_session,_rtk_action_file,MODE
+    if os.getenv("ROVER_RTK_MISSION_LIVE")!="1" or os.getenv("ROVER_GNSS_VO")!="1":
+        raise ValueError("RTK physical mission mode is not enabled")
+    project = Path(os.environ.get("ROVER_PROJECT_DIR",str(Path(__file__).resolve().parent)))
+    runtime = Path(os.environ.get("ROVER_RUNTIME_DIR",str(project/".robot_runtime")))
+    policy = RtkPolicy.from_dict(json.loads((project/"rtk_mission_config.json").read_text()),time.time())
+    runtime.mkdir(parents=True,exist_ok=True)
+    # Same cooperative transaction lock used by existing rover_control
+    # tools, so unrelated arm/drive requests cannot claim this session.
+    action = (runtime/"action.lock").open("a")
+    try:
+        fcntl.flock(action,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with _serial_lock:
+            if _rtk_session is not None or MODE!="MANUAL" or last_cmd!="S":
+                raise ValueError("stop platform and select MANUAL before local RTK review")
+            if (runtime/"control.json").exists():
+                raise ValueError("release the existing control lease before local RTK review")
+            current = _mission.progress()
+            if current!=reviewed:
+                raise ValueError("mission changed during review")
+            fix, depth = _rtk_fix(),_rtk_depth(policy)
+            # Only a new local review + fresh, complete depth coverage
+            # may acknowledge an earlier obstacle trip. Never auto-resume.
+            rtk_depth_check(depth,policy,time.time())
+            _obstacle_tripped_event.clear()
+            if not _rtk_interlocks(policy):
+                raise ValueError("RTK readiness interlock failed: battery, watchdog, precision, depth trip or controller ownership")
+            # Run preflight before changing the mission lifecycle. Local
+            # approval may start a staged mission or explicitly resume a hold.
+            prospective = dict(current,mission_status="running")
+            session = RtkMission(prospective,policy,fix,depth,time.time(),time.monotonic())
+            _rtk_zero(force=True)
+            if current["mission_status"] in ("not_started","paused"):
+                ready = _mission.start() if current["mission_status"]=="not_started" else _mission.resume()
+                if "error" in ready:
+                    raise ValueError(ready["error"])
+            result = _mission.start_current()
+            if "error" in result:
+                raise ValueError(result["error"])
+            _rtk_action_file, _rtk_session = action, session
+            MODE = "AUTO"
+    except Exception:
+        action.close()
+        raise
+
+def _rtk_tick():
+    global _rtk_dispatch_deadline
+    # Capture depth outside serial lock; identity and interlocks are checked
+    # again before any command. Timed stops may acquire the lock independently.
+    session = _rtk_session
+    if session is None:
+        return
+    try:
+        fix, depth = _rtk_fix(),_rtk_depth(session.p)
+        with _serial_lock:
+            if _rtk_session is not session:
                 return
-
-        if cmd == "S":
-            stop()
-        else:
-            send(cmd)
-
-        if cmd != last_cmd_sent:
-            last_cmd_sent = cmd
-            last_cmd_time = now
-
-    while RUNNING:
-        send_heartbeat()
-
-        if MODE != "AUTO":
-            time.sleep(0.1)
-            continue
-
-        with frame_lock:
-            dL = None if latest_left is None else latest_left.copy()
-            dR = None if latest_right is None else latest_right.copy()
-
-        if dL is None:
-            time.sleep(0.01)
-            continue
-
-        now = time.time()
-
-        # GNSS readiness
-        gps_pos_ok = (gnss_rtk.lat is not None and gnss_rtk.lon is not None)
-        gga_ts = getattr(gnss_rtk, "last_gga_ts", 0.0)
-        hpr_ts = getattr(gnss_rtk, "last_hpr_ts", 0.0)
-        heading_ready = (hpr_ts > 0.0) and ((now - hpr_ts) < 2.0)
-        gps_steer_ok = gps_pos_ok and heading_ready
-
-        new_gga = (gga_ts > 0.0 and gga_ts != last_gga_seen)
-        if new_gga:
-            last_gga_seen = gga_ts
-
-        # Speed estimate (only when new GGA)
-        if gps_pos_ok and new_gga:
-            if prev_lat is not None and prev_lon is not None and prev_ts is not None:
-                dt = max(0.05, gga_ts - prev_ts)
-                d = gnss_rtk.haversine(prev_lat, prev_lon, gnss_rtk.lat, gnss_rtk.lon)
-                inst = d / dt
-                speed_mps = 0.7 * speed_mps + 0.3 * inst
-            prev_lat, prev_lon, prev_ts = gnss_rtk.lat, gnss_rtk.lon, gga_ts
-
-        # Speed-aware ROI params
-        dyn_band = int(clamp(BAND_BASE + BAND_GAIN_PER_MPS * speed_mps, BAND_MIN, BAND_MAX))
-        dyn_thresh = float(clamp(THRESH_BASE + THRESH_GAIN_PER_MPS * speed_mps, THRESH_BASE, THRESH_MAX))
-        _dyn_band_half = dyn_band
-        _dyn_obs_thresh = dyn_thresh
-
-        # Fused distances using LEFT/RIGHT cameras
-        if dR is None:
-            left_dist, center_dist, right_dist, wide, _meta = fused_left_center_right(dL, depth_scales[left_serial], dyn_band)
-            has_obs, _eL, _eR, closest_roi = fused_edges(dL, depth_scales[left_serial], dyn_thresh)
-        else:
-            left_dist, center_dist, right_dist, wide, _meta = fused_left_center_right(
-                dL, depth_scales[left_serial], dyn_band,
-                dR, depth_scales[right_serial]
-            )
-            has_obs, _eL, _eR, closest_roi = fused_edges(
-                dL, depth_scales[left_serial], dyn_thresh,
-                dR, depth_scales[right_serial]
-            )
-
-        # Emergency stop if too close
-        if should_emergency_stop(center_dist, closest_roi, STOP_DISTANCE):
-            state = "HOLD"
-            stop()
-            clear_count = 0
-            avoid_phase = "TURN"
-            avoid_phase_ts = now
-            steer_phase = "TURN"
-            steer_phase_ts = now
-            time.sleep(0.02)
-            continue
-
-        fq = getattr(gnss_rtk, "fix_quality", 0)
-        NAV_HOLD, TURN_HOLD = quality_pacing(fq)
-
-        # Update GPS error only when we have new GGA + valid heading
-        if gps_steer_ok and new_gga:
-            heading = gnss_rtk.get_heading(gnss_rtk.lat, gnss_rtk.lon)
-            last_heading = heading
-
-            wp_lat, wp_lon = (
-                gnss_rtk.MISSION[gnss_rtk.waypoint_index]
-                if gnss_rtk.waypoint_index < len(gnss_rtk.MISSION)
-                else (gnss_rtk.lat, gnss_rtk.lon)
-            )
-
-            dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
-            last_dist_to_wp = dist_to_wp
-
-            if dist_to_wp < WAYPOINT_RADIUS:
-                gnss_rtk.waypoint_index += 1
-                if hasattr(gnss_rtk, "save_progress"):
-                    gnss_rtk.save_progress(gnss_rtk.waypoint_index)
-
-                if gnss_rtk.waypoint_index >= len(gnss_rtk.MISSION):
-                    stop()
-                    break
-
-                wp_lat, wp_lon = gnss_rtk.MISSION[gnss_rtk.waypoint_index]
-                dist_to_wp = gnss_rtk.haversine(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
-                last_dist_to_wp = dist_to_wp
-
-            desired_bearing = gnss_rtk.bearing(gnss_rtk.lat, gnss_rtk.lon, wp_lat, wp_lon)
-            last_gps_err = float(TURN_SIGN * gnss_rtk.angle_error(desired_bearing, heading))
-
-        # Debug prints
-        dbg_i += 1
-        do_dbg = DEBUG_AUTO and (dbg_i % DEBUG_EVERY_N == 0)
-
-        if do_dbg:
-            print("\n----- AUTO LOOP BEGIN -----")
-            print(f"state={state} two_cam={dR is not None} speed={speed_mps:.2f} band={dyn_band} thr={dyn_thresh:.2f}")
-            print(f"wide={' '.join(f'{x:.2f}' for x in wide)}")
-            print(f"L={left_dist:.2f} C={center_dist:.2f} R={right_dist:.2f} ROI={closest_roi:.2f} has_obs={has_obs}")
-            print(f"gps_pos_ok={gps_pos_ok} heading_ready={heading_ready} gps_steer_ok={gps_steer_ok} new_gga={new_gga} fixQ={fq}")
-            print(f"last_gps_err={last_gps_err:.2f} last_heading={last_heading} last_dist_to_wp={last_dist_to_wp}")
-
-        cmd = None
-
-        # State machine
-        if state == "HOLD":
-            if (not has_obs) and (center_dist > dyn_thresh):
-                state = "NAVIGATE" if gps_steer_ok else "VISION_NAV"
-                cmd = None
+            result = session.tick(_mission.progress(),fix,depth,time.time(),time.monotonic(),
+                                  _rtk_interlocks(session.p))
+            code = result["code"]
+            if result["state"]=="HOLD":
+                _rtk_finish(result["reason"],pause=True)
+                return
+            if code=="S":
+                _rtk_zero()
             else:
-                if min(center_dist, closest_roi) > STOP_DISTANCE:
-                    avoid_dir = "LEFT" if left_dist > right_dist else "RIGHT"
-                    cmd = "L" if avoid_dir == "LEFT" else "R"
+                _rtk_dispatch_deadline = min(fix["fix_ts"]+1.0,fix["heading_ts"]+1.0,
+                                             depth["frame_timestamp"]+.35)
+                if not _rtk_window.renew(code):
+                    return
+            if result["state"]=="ARRIVED":
+                current = _mission.progress()["current_task"]
+                saved = _mission.complete_gps(session.mission_id,current["id"],result["arrival"])
+                if "error" in saved:
+                    raise ValueError(saved["error"])
+                # The tracker already atomically persisted arrival; a log
+                # failure cannot cause the waypoint to be repeated.
+                try:
+                    _log_event("mission:"+current["id"],"success","verified RTK arrival",None)
+                except Exception:
+                    pass
+                following = session.advance(saved)
+                if following["state"] in ("COMPLETED","AWAIT_ACTION"):
+                    _rtk_finish(session.reason,pause=False)
                 else:
-                    cmd = "S"
+                    started = _mission.start_current()
+                    if "error" in started:
+                        raise ValueError(started["error"])
+    except Exception as exc:
+        with _serial_lock:
+            if _rtk_session is session:
+                _rtk_finish("rtk_executor_error: "+str(exc),pause=True)
 
-        elif not gps_steer_ok:
-            # Vision-only navigation
-            if has_obs and center_dist < dyn_thresh:
-                avoid_dir = choose_avoid_dir(left_dist, right_dist, prev=avoid_dir)
-                state = "AVOID"
-                cmd = "S"
-                avoid_phase = "TURN"
-                avoid_phase_ts = now
-            else:
-                state = "VISION_NAV"
-                cmd = "F"
+def autonomous_loop():
+    while RUNNING:
+        try:
+            send_heartbeat()
+            if _rtk_session is not None:
+                _rtk_tick()
+        except Exception as exc:
+            with _serial_lock:
+                if _rtk_session is not None:
+                    _rtk_finish("rtk_loop_error: "+str(exc),pause=True)
+            print("Control loop:",exc)
+        time.sleep(.05)
 
-        else:
-            # GPS steering + vision weighting, unless obstacle
-            if has_obs and center_dist < dyn_thresh:
-                avoid_dir = choose_avoid_dir(left_dist, right_dist, prev=avoid_dir)
-                state = "AVOID"
-                cmd = "S"
-                avoid_phase = "TURN"
-                avoid_phase_ts = now
-                steer_phase = "TURN"
-                steer_phase_ts = now
-            else:
-                berr = blended_error_deg(last_gps_err, left_dist, center_dist, right_dist, dyn_thresh)
-                cmd, steer_phase, steer_phase_ts = steer_cycle_cmd(berr, steer_phase, steer_phase_ts, now)
-                state = "NAVIGATE"
-
-        # AVOID: pulse turn + forward until clear
-        if state == "AVOID":
-            cmd, avoid_phase, avoid_phase_ts = avoid_cycle_cmd(avoid_dir, avoid_phase, avoid_phase_ts, now)
-
-            if center_dist > dyn_thresh and not has_obs:
-                clear_count += 1
-                if clear_count >= CLEAR_FRAMES_REQUIRED:
-                    state = "REJOIN"
-                    cmd = "S"
-                    clear_count = 0
-            else:
-                clear_count = 0
-
-        # REJOIN: blended steering back to path
-        if state == "REJOIN" and gps_steer_ok:
-            berr = blended_error_deg(last_gps_err, left_dist, center_dist, right_dist, dyn_thresh)
-            cmd, steer_phase, steer_phase_ts = steer_cycle_cmd(berr, steer_phase, steer_phase_ts, now)
-            if abs(berr) <= REJOIN_ALIGN_DEG and cmd == "F":
-                state = "NAVIGATE"
-
-        maybe_send(cmd, now, NAV_HOLD, TURN_HOLD)
-
-        if do_dbg:
-            print("----- AUTO LOOP END -----")
-            print(f"cmd={cmd} new_state={state} avoid_dir={avoid_dir} clear_count={clear_count}")
-            print("--------------------------")
-
-        # Optional log
-        if gps_pos_ok and hasattr(gnss_rtk, "log_event"):
-            gnss_rtk.log_event(
-                gnss_rtk.lat, gnss_rtk.lon, last_heading, last_dist_to_wp, state,
-                center_dist, left_dist, right_dist,
-                f"FQ={fq} v={speed_mps:.2f} thr={dyn_thresh:.2f}",
-                gnss_rtk.waypoint_index
-            )
-
-        time.sleep(0.02)
-
-threading.Thread(target=autonomous_loop, daemon=True).start()
+start_control_listener()
+threading.Thread(target=autonomous_loop,daemon=True).start()
 
 # ================= CLEAN EXIT =================
 def on_close():
@@ -2089,3 +2142,4 @@ def on_close():
 
 root.protocol("WM_DELETE_WINDOW", on_close)
 root.mainloop()
+

@@ -141,24 +141,14 @@ arbitrary commands. No existing Hermes configuration is modified.
 The daemon and the plugin must share the default observe database, not
 different custom `--db` paths.
 
-## Remaining commissioning gap: GPS motion
+## Unified GPS waypoint execution
 
-Repository evidence: `PL3.7.py` exposes `get_gps` and MissionTracker
-lifecycle commands, but its legacy AUTO loop reads `gnss_rtk.MISSION` and
-`waypoint_index`, not MissionTracker's dynamically created task list.
-Additionally legacy AUTO can switch to VISION_NAV on loss of GPS heading/fix.
-The Phase 4 task executor in `autonomy_tools.py` handles verified local
-map-frame goals, not latitude/longitude waypoints. A successful mission
-creation response therefore cannot establish that the physical controller
-will follow those coordinates.
-
-The coordinator intentionally blocks physical GPS dispatch, and reports
-pick/plant as uncommissioned. Next implementation: bind the existing local
-motion owner to a commissioned GPS waypoint task, with freshly verified fix
-and heading, camera coverage, bounded motion, local stopping on stale data
-and actual arrival verification. Integrate rather than start another serial
-controller. The tested simulation is not physical authorization. Physical
-actuators remain disconnected during first integration.
+The RTK controller now consumes the authoritative MissionTracker task instead
+of the old GNSS waypoint index. The goal coordinator can stage the exact
+mission via a local terminal, track the returned mission ID, and verify each
+persisted arrival. See [RTK_MISSION.md](RTK_MISSION.md) for tests and the
+stationary-to-supervised commissioning sequence. Physical motion is not
+authorized by a queued goal or by staging. Pick/plant remain uncommissioned.
 
 No model server or Paperclip is needed for typed goals. Later a Hermes
 Mission Analyst may translate natural language into the strictly validated

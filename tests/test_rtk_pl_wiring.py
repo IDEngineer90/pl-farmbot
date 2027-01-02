@@ -1,0 +1,133 @@
+"""Execute the actual PL integration functions against fake hardware.
+Never import PL3.7.py (its module body opens serial, Tk and RealSense).
+"""
+import ast
+import fcntl
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import mission_tracker
+from mission_tracker import MissionTracker
+from rtk_mission import RtkMission, Policy, PulseWindow, depth_check
+from test_rtk_mission import config, fix, depth, wp
+
+
+class Clock:
+    def __init__(self):
+        self.base=time.time()
+        self.t=0.0
+    def time(self):return self.base+self.t
+    def monotonic(self):return self.t+10.0
+
+
+class FakeTimer:
+    def __init__(self,*args,**kw):pass
+    def start(self):pass
+    def cancel(self):pass
+
+
+class Arduino:
+    def __init__(self):
+        self.writes=[]
+        self.fail_stop=False
+    def write(self,b):
+        self.writes.append(b)
+        if self.fail_stop and b==b"S\n":
+            raise OSError("injected write failure")
+        return len(b)
+
+
+class Wiring(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.root=Path(self.tmp.name)
+        self.clock=Clock()
+        self.clock_patch=patch.object(mission_tracker,"time",self.clock)
+        self.clock_patch.start()
+        self.env_patch=patch.dict(os.environ,{"ROVER_PROJECT_DIR":str(self.root),
+                    "ROVER_RUNTIME_DIR":str(self.root/"runtime"),"ROVER_RTK_MISSION_LIVE":"1",
+                    "ROVER_GNSS_VO":"1","ROVER_PHASE4_LIVE":"0"})
+        self.env_patch.start()
+        mf=self.root/"mission.json";mf.write_text('{"mission":[]}')
+        self.tr=MissionTracker(mf,self.root/"state.json")
+        (self.root/"rtk_mission_config.json").write_text(json.dumps(config(self.clock.time())))
+        self.arduino=Arduino()
+        self.lock=threading.RLock()
+        self.ns=dict(__file__=str(self.root/"PL3.7.py"),os=os,fcntl=fcntl,Path=Path,json=json,time=self.clock,
+                     RtkPolicy=Policy,RtkMission=RtkMission,rtk_depth_check=depth_check,
+                     _serial_lock=self.lock,_mission=self.tr,arduino=self.arduino,
+                     MODE="MANUAL",RUNNING=True,last_cmd="S",maintenance_mode=False,
+                     _native_rgbd=False,_first_map_live=False,_rtk_watchdog_ok_at=10.0,
+                     _scan_hold=lambda:False,_metric=SimpleNamespace(active=False),
+                     _motion=SimpleNamespace(owner=None,invalidate=lambda:None),
+                     _active_timed_drive=None,_drive_pulse=SimpleNamespace(deadline=0),
+                     precision_state={"on":True},_obstacle_tripped_event=threading.Event(),
+                     _log_motion_event=lambda *a,**k:None,_log_event=lambda *a,**k:None)
+        src=(Path(__file__).resolve().parents[1]/"PL3.7.py").read_text()
+        tree=ast.parse(src)
+        names={"stop","send_heartbeat","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
+               "_rtk_finish","_rtk_start_local","_rtk_tick"}
+        nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in names)
+               or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
+                   t.id in {"_rtk_session","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),"<PL RTK functions>","exec"),self.ns)
+        self.ns["_rtk_window"]=PulseWindow(self.lock,self.ns["_rtk_write"],
+                           lambda reason:self.ns["_rtk_finish"](reason,True),self.clock.monotonic,FakeTimer)
+        self.position=0;self.blocked=False
+        self.ns["_rtk_fix"]=lambda:fix(self.clock.time(),self.position,str(self.clock.t))
+        self.ns["_rtk_depth"]=lambda p:depth(self.clock.time(),state="blocked" if self.blocked else "clear")
+        self.ns["_rtk_power_ok"]=lambda p:True
+    def tearDown(self):
+        if self.ns.get("_rtk_session") is not None:
+            self.ns["_rtk_finish"]("test cleanup")
+        self.env_patch.stop()
+        self.clock_patch.stop()
+        self.tmp.cleanup()
+    def start(self,n):
+        self.tr.create([wp(n)])
+        self.ns["_rtk_start_local"](self.tr.progress())
+        self.assertEqual(self.ns["MODE"],"AUTO")
+        self.assertEqual(self.tr.progress()["mission_status"],"running")
+    def step(self,t):
+        self.clock.t=t
+        self.ns["_rtk_tick"]()
+    def test_actual_pl_functions_commit_arrival(self):
+        self.start(0)
+        for t in (.1,.4,.7,.9,1.1):
+            self.step(t)
+        self.assertEqual(self.tr.progress()["mission_status"],"completed")
+        self.assertEqual(self.ns["MODE"],"MANUAL")
+        self.assertNotIn(b"F\n",self.arduino.writes)
+        self.assertIsNone(self.ns["_rtk_action_file"])
+    def test_actual_pl_functions_stop_on_obstacle(self):
+        self.start(1)
+        self.step(.1)
+        self.assertIn(b"F\n",self.arduino.writes)
+        self.blocked=True
+        self.step(.2)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+        self.assertEqual(self.tr.progress()["mission_status"],"paused")
+        self.blocked=False
+        self.step(.3)
+        self.assertEqual(self.arduino.writes[-1],b"S\n")
+    def test_operator_stop_latches_and_failed_stop_withholds_heartbeat(self):
+        self.start(1)
+        self.step(.1)
+        self.arduino.fail_stop=True
+        self.ns["stop"]("operator_stop")
+        self.assertTrue(self.ns["_rtk_stop_failed"])
+        self.assertEqual(self.tr.progress()["mission_status"],"paused")
+        self.clock.t=1
+        count=len(self.arduino.writes)
+        self.ns["send_heartbeat"]()
+        self.assertEqual(len(self.arduino.writes),count)
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -104,14 +104,15 @@ class Tests(unittest.TestCase):
         self.observe()
         self.assertIsNone(self.c.tick())
         self.assertEqual(self.c.get(gid)["state"], "queued")
-    def test_live_gps_unverified_and_blocked_execution(self):
+    def test_live_gps_unverified_and_awaits_tracker_staging(self):
         self.observe()
         gid = self.c.submit("waypoints", WPS)
         result = self.c.tick()
         self.assertFalse(result["detail"]["navigation_authorized"])
         self.assertFalse(result["detail"]["raw_gps"]["verified"])
         self.advance()
-        self.assertEqual(self.c.get(gid)["detail"]["code"], "GPS_DISPATCH_UNCOMMISSIONED")
+        self.assertEqual(self.c.get(gid)["state"], "awaiting_rtk")
+        self.assertFalse(self.c.get(gid)["detail"]["execution_authorized"])
         self.assertEqual(self.bridge.calls, ["get_gps"])
     def test_fresh_gps_check_and_retry_stale(self):
         self.observe()

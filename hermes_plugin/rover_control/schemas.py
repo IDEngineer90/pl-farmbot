@@ -271,7 +271,8 @@ TOOL_SCHEMAS = {
             "do anything - both are rejected while the mission is "
             "not_started, paused, cancelled, or completed. Fails if the "
             "mission was cancelled or already completed - create or reset "
-            "one first."
+            "one first. This only changes logical mission state; physical RTK "
+            "navigation requires a separate local reviewed AUTO start."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
@@ -338,7 +339,8 @@ TOOL_SCHEMAS = {
             "need two separate calls - pass capture_id here too if you "
             "have evidence to archive with it. Does NOT retry a failed "
             "task automatically - that decision is yours. Requires the "
-            "mission to be running."
+            "mission to be running. A GPS goto cannot be marked done by this tool; "
+            "only the local RTK navigator can commit verified arrival."
         ),
         "parameters": {
             "type": "object",
@@ -1026,3 +1028,4 @@ TOOL_SCHEMAS["arm_task_step"] = {"name":"arm_task_step","description":"Run exact
 TOOL_SCHEMAS["arm_get_task_status"] = {"name":"arm_get_task_status","description":"Read persistent task progress; interrupted jobs never auto-resume.","parameters":{"type":"object","properties":{},"required":[]}}
 
 TOOL_SCHEMAS["arm_task_cancel"] = {"name":"arm_task_cancel","description":"Cancel task and send stop to platform and arm; inspect held object manually.","parameters":{"type":"object","properties":{},"required":[]}}
+
