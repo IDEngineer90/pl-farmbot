@@ -63,20 +63,23 @@ class Wiring(unittest.TestCase):
         self.ns=dict(__file__=str(self.root/"PL3.7.py"),os=os,fcntl=fcntl,Path=Path,json=json,time=self.clock,
                      RtkPolicy=Policy,RtkMission=RtkMission,rtk_depth_check=depth_check,hashlib=hashlib,
                      _serial_lock=self.lock,_mission=self.tr,arduino=self.arduino,
-                     MODE="MANUAL",RUNNING=True,last_cmd="S",maintenance_mode=False,_local_manual_override=False,
+                     MODE="MANUAL",RUNNING=True,last_cmd="S",maintenance_mode=False,_local_manual_override=False,_local_direct_recovery=False,_camera_start_error=None,
                      _native_rgbd=False,_first_map_live=False,_rtk_watchdog_ok_at=10.0,
                      _scan_hold=lambda:False,_metric=SimpleNamespace(active=False),
                      _motion=SimpleNamespace(owner=None,invalidate=lambda:None),
                      _active_timed_drive=None,_drive_pulse=SimpleNamespace(deadline=0,cancel=lambda:None),
                      _cancel_active_timed_drive=lambda:None,manual_status=SimpleNamespace(config=lambda **kw:None),
+                     prec_btn=SimpleNamespace(config=lambda **kw:None),
                      precision_state={"on":True},_obstacle_tripped_event=threading.Event(),
                      _log_motion_event=lambda *a,**k:None,_log_event=lambda *a,**k:None)
         src=(Path(__file__).resolve().parents[1]/"PL3.7.py").read_text()
         tree=ast.parse(src)
-        names={"stop","send_heartbeat","_local_manual_command","_local_release_manual","_manual_write","_manual_stop_outputs","_handle_control_command","_dispatch_control_command","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
+        names={"stop","send_heartbeat","_local_manual_command","_local_release_manual","_manual_write","_manual_stop_outputs","_direct_recovery_active","_manual_block_reason",
+               "_local_select_direct","_local_precision_toggle","_depth_trip","_handle_control_command","_dispatch_control_command","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
                "_rtk_finish","_rtk_start_local","_rtk_tick","_rtk_agent_assist",
                "_rtk_revoke_grant","_rtk_policy_snapshot","_rtk_grant_local","_rtk_activate_agent","_rtk_delete_mission","_rtk_save_mission","_rtk_mission_edit_safe","_rtk_cancel_saved_mission"}
         nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in names)
+               or (isinstance(n,ast.ClassDef) and n.name=="ManualJogBlocked")
                or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
                    t.id in {"_rtk_session","_rtk_activation_grant","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
         exec(compile(ast.Module(body=nodes,type_ignores=[]),"<PL RTK functions>","exec"),self.ns)
@@ -87,8 +90,11 @@ class Wiring(unittest.TestCase):
         self.ns["_rtk_depth"]=lambda p:depth(self.clock.time(),state="blocked" if self.blocked else "clear")
         self.ns["_rtk_power_ok"]=lambda p:True
         self.ns["_manual_clearance"]=lambda:not self.blocked
-        self.ns["_manual_pulse"]=SimpleNamespace(deadline=0,cancel=lambda:None,
-                 renew=lambda code,duration:self.ns["_manual_write"](code))
+        self.jog_durations=[]
+        def renew(code,duration):
+            self.jog_durations.append(duration)
+            self.ns["_manual_write"](code)
+        self.ns["_manual_pulse"]=SimpleNamespace(deadline=0,cancel=lambda:None,renew=renew)
     def tearDown(self):
         if self.ns.get("_rtk_session") is not None:
             self.ns["_rtk_finish"]("test cleanup")
@@ -295,6 +301,68 @@ class Wiring(unittest.TestCase):
         self.assertFalse(self.ns["_local_manual_command"]("F"))
         self.assertEqual(self.arduino.writes[-2:],[b"S\n",b"X\n"])
         self.assertEqual(self.ns["last_cmd"],"S")
+
+    def test_direct_recovery_ignores_depth_veto_but_keeps_warning(self):
+        self.start(5)
+        self.step(.1)
+        self.blocked=True
+        self.ns["_native_rgbd"]=True
+        self.ns["_rtk_fix"]=lambda:None
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.assertEqual(self.tr.progress()["mission_status"],"paused")
+        self.ns["_depth_trip"]("obstacle")
+        self.assertTrue(self.ns["_obstacle_tripped_event"].is_set())
+        self.assertTrue(self.ns["_local_manual_command"]("B"))
+        self.assertEqual(self.jog_durations[-1],.20)
+        self.assertEqual(self.arduino.writes[-1],b"B\n")
+        self.ns["_depth_trip"]("stale_depth")
+        self.assertEqual(self.arduino.writes[-1],b"B\n")
+        self.assertEqual(self.ns["_handle_control_command"]({"cmd":"drive","dir":"forward"})["msg"],"error")
+        self.ns["_local_manual_command"]("S")
+        self.assertEqual(self.arduino.writes[-2:],[b"S\n",b"X\n"])
+
+    def test_direct_recovery_camera_never_called_and_camera_less_boot_no_release(self):
+        self.ns["_camera_start_error"]="camera unavailable"
+        self.ns["_local_manual_override"]=True
+        self.ns["_manual_clearance"]=lambda: (_ for _ in ()).throw(RuntimeError("no camera"))
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.assertTrue(self.ns["_local_manual_command"]("L"))
+        self.ns["_local_manual_command"]("S")
+        self.assertFalse(self.ns["_local_release_manual"]())
+
+    def test_direct_recovery_requires_low_speed_and_hardware_watchdog(self):
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.ns["precision_state"]["on"]=False
+        self.assertFalse(self.ns["_local_manual_command"]("F"))
+        self.assertTrue(self.ns["_local_precision_toggle"]())
+        self.assertEqual(self.arduino.writes[-1],b"P\n")
+        self.ns["_rtk_watchdog_ok_at"]=0
+        self.assertFalse(self.ns["_local_manual_command"]("F"))
+        self.ns["_rtk_watchdog_ok_at"]=self.clock.monotonic()
+        self.ns["_scan_hold"]=lambda:True
+        self.assertFalse(self.ns["_local_manual_command"]("F"))
+        self.ns["_scan_hold"]=lambda:False
+        self.ns["_rtk_stop_failed"]=True
+        self.assertFalse(self.ns["_local_manual_command"]("F"))
+        self.ns["_local_manual_command"]("S")
+        self.assertEqual(self.arduino.writes[-2:],[b"S\n",b"X\n"])
+
+    def test_switching_to_assisted_restores_depth_veto_and_release_clears_direct(self):
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.assertTrue(self.ns["_local_manual_command"]("F"))
+        self.assertTrue(self.ns["_local_select_direct"](False))
+        self.blocked=True
+        self.assertFalse(self.ns["_local_manual_command"]("F"))
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.assertTrue(self.ns["_local_release_manual"]())
+        self.assertFalse(self.ns["_local_direct_recovery"])
+
+    def test_faulty_mission_storage_does_not_prevent_local_stop_or_jog(self):
+        self.ns["_mission"]=SimpleNamespace(progress=lambda: (_ for _ in ()).throw(OSError("disk failure")),
+                                            pause=lambda reason: (_ for _ in ()).throw(OSError("disk failure")))
+        self.assertTrue(self.ns["_local_select_direct"](True))
+        self.assertTrue(self.ns["_local_manual_command"]("F"))
+        self.assertEqual(self.arduino.writes[-1],b"F\n")
 
     def test_local_stop_attempts_aux_even_if_base_stop_fails(self):
         self.arduino.fail_stop=True

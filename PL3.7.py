@@ -191,6 +191,8 @@ _native_rgbd = os.getenv("ROVER_RTAB_RGBD") == "1"
 _first_map_live = os.getenv("ROVER_FIRST_MAP_LIVE") == "1"
 # Local console latch: never set/released by an HTTP or agent request.
 _local_manual_override = False
+_local_direct_recovery = False  # only local console changes this
+_camera_start_error = None
 
 
 def _survey_sector_clearance():
@@ -417,12 +419,16 @@ def start_ar4_seedling_program_hardcoded():
                       args=(send, get_latest_eye_in_hand_frame), daemon=True).start()
 
 # ================= REALSENSE (1 or 2 cameras) =================
-ctx = rs.context()
-devs = ctx.query_devices()
-serials_all = [d.get_info(rs.camera_info.serial_number) for d in devs]
-
-if len(serials_all) < 1:
-    raise RuntimeError("No RealSense cameras detected")
+try:
+    ctx = rs.context()
+    devs = ctx.query_devices()
+    serials_all = [d.get_info(rs.camera_info.serial_number) for d in devs]
+except Exception as exc:
+    serials_all = []
+    _camera_start_error = str(exc)
+if not serials_all:
+    _camera_start_error = _camera_start_error or "No RealSense cameras detected"
+    print("Camera unavailable — local console remains available:", _camera_start_error)
 
 # Use up to 2 cameras
 serials = serials_all[:2]
@@ -432,6 +438,8 @@ print("Detected RealSense serials:", serials)
 RIGHT_SUFFIX = "3601"
 
 def order_serials_left_right(serial_list):
+    if not serial_list:
+        return None, None
     if len(serial_list) < 2:
         return serial_list[0], None
     s0, s1 = serial_list[0], serial_list[1]
@@ -500,16 +508,31 @@ def start_camera(serial_num, enable_color=False, enable_infrared=False):
 # could observe two different values if something changed it mid-startup.
 _mapping_feed_enabled = os.getenv("ROVER_RTAB_FEED") == "1" or _native_rgbd
 
-pL, scL = start_camera(left_serial, enable_color=False, enable_infrared=_mapping_feed_enabled)
-pipelines[left_serial] = pL
-depth_scales[left_serial] = scL
-align_left = rs.align(rs.stream.color)
-
-# Start RIGHT if exists
-if right_serial is not None:
-    pR, scR = start_camera(right_serial)
-    pipelines[right_serial] = pR
-    depth_scales[right_serial] = scR
+scL = None
+align_left = None
+if left_serial is not None:
+    try:
+        pL, scL = start_camera(left_serial, enable_color=False, enable_infrared=_mapping_feed_enabled)
+        pipelines[left_serial] = pL
+        depth_scales[left_serial] = scL
+        align_left = rs.align(rs.stream.color)
+        if right_serial is not None:
+            pR, scR = start_camera(right_serial)
+            pipelines[right_serial] = pR
+            depth_scales[right_serial] = scR
+    except Exception as exc:
+        _camera_start_error = str(exc)
+        for pipe in pipelines.values():
+            try:
+                pipe.stop()
+            except Exception:
+                pass
+        pipelines.clear()
+        depth_scales.clear()
+        print("Camera startup failed; automation unavailable:", exc)
+if _camera_start_error is not None:
+    # Reject agent movement on a camera-less boot. Recovery is local only.
+    _local_manual_override = True
 
 latest_left = None
 latest_right = None
@@ -553,7 +576,7 @@ def _restore_left_depth_only():
     if _mapping_feed_enabled:
         sensor.set_option(rs.option.emitter_enabled, 0)
 
-if _mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock")):
+if _camera_start_error is None and (_mapping_feed_enabled or (os.getenv("ROVER_GNSS_VO")=="1" and hasattr(gnss_rtk,"state_lock"))):
     try:
         _sensor_worker = localization_producer.start(gnss_rtk,scL,rs, left_serial if _native_rgbd else None)
     except Exception as exc:
@@ -607,7 +630,8 @@ def realsense_thread():
         except Exception:
             time.sleep(0.01)
 
-threading.Thread(target=realsense_thread, daemon=True).start()
+if _camera_start_error is None:
+    threading.Thread(target=realsense_thread, daemon=True).start()
 
 
 def _watch_native_clearance():
@@ -775,6 +799,8 @@ def get_latest_eye_in_hand_frame():
 
     Returns (None, None, None, frame_id) if no color frame came back."""
     global _eye_in_hand_frame_id
+    if _camera_start_error is not None or left_serial not in pipelines:
+        raise RuntimeError("camera unavailable; restart with camera for autonomous operation")
     with camera_reconfig_lock:
         with _serial_lock:
             if _motion.owner:
@@ -1083,7 +1109,7 @@ tk.Button(root,text="Authorize agent START / RESUME",width=29,command=authorize_
 precision_state = {"on": False}
 def toggle_precision():
     if _local_manual_override:
-        manual_status.config(text="Stop and release manual override before changing precision")
+        _local_precision_toggle()
         return
     if globals().get("_rtk_session") is not None:
         stop("rtk_precision_change")
@@ -1122,6 +1148,8 @@ for _col, _speed in enumerate(("1", "2", "3")):
     tk.Button(frame, text=_speed, width=10, command=lambda c=_speed: _local_aux_command(c)).grid(row=4, column=_col)
 manual_status = tk.Label(root, text="Local STOP / direction keys have priority")
 manual_status.pack()
+tk.Button(root, text="DIRECT MANUAL RECOVERY (no camera veto)", command=lambda: _local_select_direct(True)).pack(pady=3)
+tk.Button(root, text="Assisted manual (camera protection)", command=lambda: _local_select_direct(False)).pack(pady=3)
 tk.Button(root, text="Release manual override (stopped)", command=lambda: _local_release_manual()).pack(pady=5)
 
 def key(event):
@@ -1227,26 +1255,98 @@ def _manual_stop_outputs():
         raise OSError("; ".join(failed))
     last_cmd="S"
 
+def _direct_recovery_active():
+    return _local_manual_override and _local_direct_recovery and MODE=="MANUAL"
+
+def _manual_block_reason():
+    if not RUNNING or not _local_manual_override or MODE!="MANUAL":
+        return "local controller unavailable"
+    if maintenance_mode:
+        return "Arduino serial owned by firmware maintenance"
+    if _rtk_stop_failed:
+        return "previous hardware stop/write unconfirmed"
+    if _scan_hold():
+        return "arm scan hold; confirm arm secured before base movement"
+    if _metric.active:
+        return "waiting for previous physical controller to settle"
+    if not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5:
+        return "Arduino watchdog not confirmed healthy"
+    if _direct_recovery_active():
+        # No camera/localization/mission dependency. Firmware P is a
+        # legacy toggle: the flag is NOT measured speed. Local physical
+        # commissioning must confirm the actual slow setting before use.
+        if not precision_state["on"]:
+            return "select low-speed Precision locally before recovery"
+    elif not _manual_clearance():
+        return "assisted manual: blocked or stale depth"
+    return None
+
+class ManualJogBlocked(RuntimeError):
+    """A local pre-write guard, distinct from an uncertain hardware write."""
+
 def _manual_write(code):
     global last_cmd, _rtk_stop_failed
-    if (not RUNNING or not _local_manual_override or MODE!="MANUAL"
-            or maintenance_mode or _rtk_stop_failed or _scan_hold()
-            or _metric.active or _obstacle_tripped_event.is_set()
-            or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5
-            or code not in ("F","B","L","R") or not _manual_clearance()):
-        raise RuntimeError("local jog blocked by hardware/depth interlock")
+    reason=_manual_block_reason()
+    if code not in ("F","B","L","R") or reason or (
+            not _direct_recovery_active() and _obstacle_tripped_event.is_set()):
+        raise ManualJogBlocked(reason or "manual jog interlock")
     data=(code+"\n").encode()
     if arduino.write(data)!=len(data):
         _rtk_stop_failed=True
         raise OSError("local jog write unconfirmed")
     last_cmd=code
-    _log_motion_event("send",cmd=code,owner="local_manual")
+    _log_motion_event("send",cmd=code,owner="local_direct" if _direct_recovery_active() else "local_manual")
+
+def _local_precision_toggle():
+    """Local UI only while override owns base; never called by bridge in override."""
+    global _rtk_stop_failed
+    with _serial_lock:
+        if (not _local_manual_override or last_cmd!="S" or _manual_pulse.deadline
+                or maintenance_mode or _rtk_stop_failed or _metric.active or _scan_hold()
+                or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5):
+            manual_status.config(text="Stop and resolve hardware interlock before changing precision")
+            return False
+        try:
+            if arduino.write(b"P\n")!=2:
+                raise OSError("precision command unconfirmed")
+            precision_state["on"]=not precision_state["on"]
+            prec_btn.config(text=f"Precision: {'ON' if precision_state['on'] else 'OFF'}")
+            manual_status.config(text="Precision command sent; verify actual slow speed")
+            return True
+        except Exception as exc:
+            _rtk_stop_failed=True
+            _log_motion_event("local_precision_failed",error=str(exc))
+            return False
+
+def _local_select_direct(enabled):
+    """Explicit local-only recovery selection, stopped first in either direction."""
+    global _local_direct_recovery
+    with _serial_lock:
+        if not _local_manual_command("S") or _rtk_stop_failed:
+            return False
+        _local_direct_recovery=bool(enabled)
+        manual_status.config(text=("DIRECT RECOVERY — camera warnings only; verify slow speed and line of sight"
+                                   if enabled else "Assisted manual — depth checks active"))
+        _log_motion_event("local_recovery_selection",direct=_local_direct_recovery)
+        return True
+
+def _depth_trip(reason):
+    # Keep the obstacle indication even in direct local recovery. Never
+    # suppress the automatic trip for an agent or assisted local mode.
+    with _serial_lock:
+        _obstacle_tripped_event.set()
+        if _direct_recovery_active():
+            return
+        _cancel_active_timed_drive()
+        _drive_pulse.cancel()
+        stop(reason=reason)
 
 def _local_manual_command(code):
     """Only local Tk callbacks; no bridge permission/AI involved."""
     global _local_manual_override, MODE, last_cmd, _rtk_stop_failed
     with _serial_lock:
-        takeover=(not _local_manual_override and (
+        new_owner=not _local_manual_override
+        takeover=(new_owner and (
             MODE!="MANUAL" or _rtk_session is not None or _motion.owner
             or _metric.active or _drive_pulse.deadline>0 or last_cmd!="S"
             or (_active_timed_drive and _active_timed_drive.is_alive())))
@@ -1262,17 +1362,21 @@ def _local_manual_command(code):
             try:
                 _rtk_finish("local_manual_takeover",pause=True)
             except Exception as exc:
-                _rtk_stop_failed=True
+                # _rtk_zero independently latches actual serial failures.
                 _log_motion_event("local_takeover_checkpoint_failed",error=str(exc))
             takeover=True
         if _metric.active:
             _metric.cancel()
-        try:
-            running_mission=_mission.progress()["mission_status"]=="running"
-        except Exception:
-            running_mission=True
-        if running_mission:
-            takeover=True
+        running_mission=False
+        if new_owner or takeover or code=="S":
+            try:
+                running_mission=_mission.progress()["mission_status"]=="running"
+            except Exception:
+                # Already latched local ownership; mission storage failure
+                # must not prevent a human from stopping or later jogging.
+                running_mission=True
+            if running_mission:
+                takeover=True
         if takeover or code=="S" or last_cmd not in ("S",code):
             if maintenance_mode:
                 _rtk_stop_failed=True
@@ -1294,7 +1398,7 @@ def _local_manual_command(code):
                 except Exception as exc:
                     manual_status.config(text="Stop sent; mission pause unconfirmed")
                     _log_motion_event("local_pause_failed",error=str(exc))
-                    return False
+                    return code=="S" and not _rtk_stop_failed
             manual_status.config(text=("Manual hold — resolve stop fault before jogging" if _rtk_stop_failed
                                        else "Manual override — stop sent; press direction to jog"))
             _log_motion_event("local_manual_takeover",reason="local_button",command=code)
@@ -1303,23 +1407,34 @@ def _local_manual_command(code):
         if code not in ("F","B","L","R"):
             manual_status.config(text="Auxiliary controls require separate safe local operation")
             return False
-        if (maintenance_mode or _rtk_stop_failed or _metric.active or _scan_hold()
-                or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5
-                or not _manual_clearance()):
+        reason=_manual_block_reason()
+        if reason:
             # Renewals must not cancel their timer and leave an earlier jog running.
             try:
                 stop("local_manual_jog_blocked")
             except Exception:
                 manual_status.config(text="STOP unconfirmed — isolate motion power")
                 return False
-            manual_status.config(text="Manual override — jog blocked by hardware/depth interlock")
+            manual_status.config(text="Manual jog blocked: "+reason)
             return False
-        # Only a new human input after a fresh clear frame acknowledges a depth trip.
-        _obstacle_tripped_event.clear()
+        # In direct recovery retain the obstacle alarm as telemetry, never
+        # clear it to make autonomy appear safe.
+        if not _direct_recovery_active():
+            _obstacle_tripped_event.clear()
         try:
-            _manual_pulse.renew(code,.35)
-            manual_status.config(text="Manual override — bounded jog")
+            _manual_pulse.renew(code,.20 if _direct_recovery_active() else .35)
+            manual_status.config(text=("DIRECT RECOVERY — bounded jog, camera warnings only"
+                                       if _direct_recovery_active() else "Assisted manual — bounded jog"))
             return True
+        except ManualJogBlocked as exc:
+            _manual_pulse.cancel()
+            try:
+                _manual_stop_outputs()
+            except Exception:
+                manual_status.config(text="STOP unconfirmed — isolate motion power")
+                return False
+            manual_status.config(text="Manual jog blocked: "+str(exc))
+            return False
         except Exception as exc:
             _rtk_stop_failed=True
             _manual_pulse.cancel()
@@ -1344,15 +1459,24 @@ def _local_aux_command(code):
         return True
 
 def _local_release_manual():
-    global _local_manual_override
+    global _local_manual_override, _local_direct_recovery
     with _serial_lock:
+        if _camera_start_error is not None:
+            manual_status.config(text="Camera startup unavailable — local control only until restart")
+            return False
+        try:
+            mission_running = _mission.progress()["mission_status"]=="running"
+        except Exception:
+            manual_status.config(text="Mission checkpoint unavailable; stay in local control")
+            return False
         if (not _local_manual_override or last_cmd!="S" or _manual_pulse.deadline
                 or _rtk_stop_failed or maintenance_mode or _metric.active or _scan_hold()
                 or (_active_timed_drive and _active_timed_drive.is_alive())
-                or _mission.progress()["mission_status"]=="running"):
+                or mission_running):
             manual_status.config(text="Stop platform and resolve hardware faults before release")
             return False
         _local_manual_override=False
+        _local_direct_recovery=False
         _rtk_revoke_grant()
         _motion.invalidate()
         manual_status.config(text="Manual override released; fresh authorization required")
@@ -1622,6 +1746,8 @@ def _dispatch_control_command(doc):
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
             "local_manual_override": _local_manual_override,
+            "local_direct_recovery": _direct_recovery_active(),
+            "camera_start_error": _camera_start_error,
             "rtk_mission": _rtk_status(),
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
@@ -2022,9 +2148,9 @@ _metric_reserve = max(0.60, float(os.environ.get("ROVER_METRIC_RESERVE_M", "0.85
 
 def _metric_snapshot():
     with frame_lock:
-        frames = [(latest_left, depth_scales[left_serial], latest_metric_ts)]
+        frames = [(latest_left, depth_scales.get(left_serial), latest_metric_ts)]
         if right_serial is not None:
-            frames.append((latest_right, depth_scales[right_serial], latest_metric_ts))
+            frames.append((latest_right, depth_scales.get(right_serial), latest_metric_ts))
     return clearance(frames, time.monotonic(), _metric_reserve, _metric_verified)
 
 def _metric_permitted():
@@ -2059,13 +2185,17 @@ def visualization_tick():
     global RUNNING
     if not RUNNING:
         return
-    mode_label.config(text=f"Mode: {MODE}" + (" — local priority" if _local_manual_override else ""))
-
     with frame_lock:
         dL = None if latest_left is None else latest_left.copy()
         dR = None if latest_right is None else latest_right.copy()
         frame_ts = latest_frame_ts
 
+    depth_warning = (dL is None or _camera_start_error is not None
+                     or is_frame_stale(frame_ts,time.time(),MAX_FRAME_AGE_S)
+                     or _obstacle_tripped_event.is_set())
+    direct_warning = " — DIRECT RECOVERY / DEPTH " + ("WARNING" if depth_warning else "MONITORING")
+    mode_label.config(text=f"Mode: {MODE}" + (direct_warning if _direct_recovery_active()
+                        else " — local priority" if _local_manual_override else ""))
     if dL is not None:
         band_half = int(globals().get("_dyn_band_half", BAND_BASE))
         obs_thr = float(globals().get("_dyn_obs_thresh", THRESH_BASE))
@@ -2077,20 +2207,12 @@ def visualization_tick():
             Ld, Cd, Rd, wide, meta = fused_left_center_right(dL, depth_scales[left_serial], band_half, dR, depth_scales[right_serial])
             has_obs, eL, eR, closest_roi = fused_edges(dL, depth_scales[left_serial], obs_thr, dR, depth_scales[right_serial])
 
-        # Same tripwire autonomous_loop() uses, but checked here
-        # unconditionally every tick regardless of MODE - manual driving
-        # (UI buttons, keyboard, or a bridge/Hermes "drive" pulse) had no
-        # obstacle check at all before this; AUTO mode already has its
-        # own (richer) copy inside autonomous_loop(), this is a second,
-        # independent backstop for it, not a replacement. A stale feed
-        # (camera stalled/disconnected) counts as "too close" too - driving
-        # blind on an old frame forever is not an acceptable fallback.
+        # Autonomous and assisted manual retain the independent depth veto.
+        # Explicit local direct recovery keeps the event as a warning only,
+        # with short precision jogs and the human checking the swept area.
         stale = is_frame_stale(frame_ts, time.time(), MAX_FRAME_AGE_S)
         if _obstacle_debouncer.update(should_emergency_stop(Cd, closest_roi, STOP_DISTANCE) or stale):
-            _obstacle_tripped_event.set()
-            _cancel_active_timed_drive()
-            _drive_pulse.cancel()
-            stop(reason="stale_depth" if stale else "obstacle")
+            _depth_trip("stale_depth" if stale else "obstacle")
 
         # Build left vis
         visL = cv2.applyColorMap(cv2.convertScaleAbs(dL, alpha=0.03), cv2.COLORMAP_JET)

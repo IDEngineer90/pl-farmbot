@@ -29,6 +29,7 @@ BASE=("RTK navigation is executed by the local Python controller, not by the lan
       "Use mission_get_progress to verify the original mission; intermediate detour targets are not task arrivals. "
       "An unavailable bridge or stale status is unknown, not ready. If local_manual_override is true, the human owns the base. "
       "Do not start, resume, replan physical motion or request override release. Report LOCAL_MANUAL_OVERRIDE_ACTIVE to Gamma. "
+      "local_direct_recovery is a human-only short-jog mode; camera warnings there are not clearance for autonomy. "
       "No direct drive, calibration, arm motion or service changes.")
 ASSIST=("If an active detour genuinely needs help and agent_assist_available is true, call rtk_detour_assist once with the "
         "exact mission_id, run_id, current_index, event_seq from fresh status and preferred_side auto/left/right. "

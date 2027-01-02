@@ -16,14 +16,36 @@ grant.
   bounded 350 ms local wheel jog, not an indefinite movement command. A change
   of direction also stops first. The initial pulse length is a software default
   for bench validation, not a measured physical stopping time.
-- This override does not require GNSS, RTAB-Map, agent authorization, or
-  a valid autonomy plan. Hardware/serial/watchdog faults, stale/blocked
-  depth, active arm scan, maintenance and controller settling remain vetoes.
-  The camera check only covers its observed sectors: the operator must have
-  direct view of the base's entire intended swept area.
+- Both manual modes ignore GNSS, RTAB-Map, mission state, network and agent
+  permission. A failed mission checkpoint is logged, not a condition for
+  a human jog. The manual latch remains active and automation cannot be
+  released while mission state is unavailable.
+- **Assisted manual:** keep the existing camera freshness and obstacle veto.
+- **DIRECT MANUAL RECOVERY (no camera veto):** select this distinct local
+  console button. It first sends both base stop commands and latches manual
+  ownership. Select Precision locally if it is off; verify actual measured
+  low-speed firmware response during commissioning (the legacy P command is
+  only a toggle, not speed feedback). The W/A/S/D keys and direction buttons
+  then issue bounded 200 ms jogs independent of GPS, mapping, missing/stale
+  depth, or a front obstacle indication. The depth trip remains visible
+  as a warning and is not cleared to make an autonomous route look safe.
+  Use only under direct view of the entire intended path, with drive
+  hardware and the independent stop chain verified. Do not use as an
+  autonomous bypass. A single input changes direction only after issuing
+  stop; press the direction again after confirming standstill.
+- The local console remains available on a missing/failed RealSense
+  startup, with the manual latch set and automation release refused until
+  restarting with working camera acquisition. No new sensor owner is started.
+- Actual device constraints remain: Arduino communication/maintenance, a
+  previous unconfirmed stop, watchdog health, physically active arm scan
+  hold or a settling controller. These are not agent permissions. A
+  physically disconnected, faulty or reflashing motor controller cannot
+  safely be steered by software. The independent base/arm emergency stop
+  must remain effective separately. The camera override stays base-only.
 - While the override is active, the bridge rejects agent motion/start/resume,
   detour requests, and mode-related movement commands. The existing read-only
-  status reports `local_manual_override: true`; agents must report it to Gamma.
+  status reports `local_manual_override: true`, `local_direct_recovery`,
+  and `camera_start_error`; agents must report local ownership to Gamma.
   Stop commands remain permitted. The bridge cannot release the local latch.
 - Stop the machine and click **Release manual override (stopped)** locally.
   A new review and grant are needed for RTK start/resume. No automatic replay.
@@ -41,7 +63,13 @@ grant.
    `platform_get_status` and rejected agent movement requests.
 3. Verify the direction input after stopping sends a bounded jog, its timer
    expires, stale timer callbacks cannot undo takeover and repeated input
-   under a missing or blocked depth frame stops.
+   under a missing or blocked depth frame stops in assisted mode. On
+   isolated motor power, explicitly select direct recovery, verify that the
+   same missing/blocked camera does not prevent the local short jog, and that
+   the warning remains while a hardware watchdog/stop fault still vetoes
+   movement. With both modes test stale timer callbacks, release and the
+   agent motion rejection. Verify camera-unavailable startup with the
+   existing motor power isolated.
 4. Validate physical stop independently before enabling motors. Measure
    button-to-motor-stop time, test bus/USB failures, disconnected controllers,
    frozen UI, lost process and loss of power. A GPIO/Arduino hardware stop

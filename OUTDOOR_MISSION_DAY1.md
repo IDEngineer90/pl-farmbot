@@ -174,3 +174,10 @@ A local release and a fresh route grant are required before RTK resumes.
 The independent physical emergency stop and actual hardware test are still
 mandatory. Hybrid scene/quality selection is described in
 LOCALIZATION_SWITCH.md; live cross-source handoff is not part of Day 1.
+
+For local recovery when the camera blocks a human retreat, use the local
+**DIRECT MANUAL RECOVERY (no camera veto)** button, with the actual Precision
+slow-speed setting physically verified. This is not a Paperclip command.
+Only short locally initiated jogs are allowed; all autonomous depth guards and
+independent fault/stop checks remain. Change back to assisted manual or stop
+and explicitly release local ownership after a working camera is available.
