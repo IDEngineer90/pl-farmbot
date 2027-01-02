@@ -163,3 +163,14 @@ progress, stale identity/config veto and persistent deletion.
 No live Pi deployment, Paperclip gateway notification, hardware movement,
 actual outdoor GNSS/depth accuracy, survey or stop performance was verified
 here. The PR remains draft and the example physical settings are disabled.
+
+## Local manual takeover (must verify before moving)
+
+See MANUAL_OVERRIDE.md. Local STOP buttons, X or Escape override AI control.
+A direction input during autonomy stops and transfers ownership first; jog
+again after confirming the base is stopped. Check local_manual_override in
+platform_get_status. Gamma must not request movement while it is true.
+A local release and a fresh route grant are required before RTK resumes.
+The independent physical emergency stop and actual hardware test are still
+mandatory. Hybrid scene/quality selection is described in
+LOCALIZATION_SWITCH.md; live cross-source handoff is not part of Day 1.

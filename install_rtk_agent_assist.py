@@ -27,7 +27,9 @@ STAGE=("Stage A: stationary observations only. Use only exposed tools; report un
 BASE=("RTK navigation is executed by the local Python controller, not by the language model. "
       "Use platform_get_status to read rtk_mission, depth zones, run_id, event_seq, detour phase, target, plan and recent events. "
       "Use mission_get_progress to verify the original mission; intermediate detour targets are not task arrivals. "
-      "An unavailable bridge or stale status is unknown, not ready. No direct drive, calibration, arm motion or service changes.")
+      "An unavailable bridge or stale status is unknown, not ready. If local_manual_override is true, the human owns the base. "
+      "Do not start, resume, replan physical motion or request override release. Report LOCAL_MANUAL_OVERRIDE_ACTIVE to Gamma. "
+      "No direct drive, calibration, arm motion or service changes.")
 ASSIST=("If an active detour genuinely needs help and agent_assist_available is true, call rtk_detour_assist once with the "
         "exact mission_id, run_id, current_index, event_seq from fresh status and preferred_side auto/left/right. "
         "This is a request for a locally validated stop-and-replan, not a move or success. "
@@ -187,7 +189,7 @@ def planned_changes(root,project=HERE):
         elif role=="robot-operator":
             guidance=PLAN+"\n"+OPERATOR+"\n"+ASSIST
         else:
-            guidance=ASSIST
+            guidance=ASSIST+"\nUse platform_get_status gnss (fix quality, HDOP, satellite count, fix and heading ages) and ask Gamma to obtain a fresh stationary indoor/outdoor/transition/unknown camera assessment from Vision. Neither scene evidence nor a map pose authorizes changing an active controller. If localization becomes invalid, request stop and report evidence; never invent a map-to-GPS alignment."
         amended=old.rstrip()+"\n\n"+BEGIN+"\n"+BASE+"\n"+guidance+"\n"+END+"\n"
         if amended!=soul.read_text():
             edits[soul]=amended

@@ -189,6 +189,8 @@ maintenance_mode = False
 _serial_lock = threading.RLock()
 _native_rgbd = os.getenv("ROVER_RTAB_RGBD") == "1"
 _first_map_live = os.getenv("ROVER_FIRST_MAP_LIVE") == "1"
+# Local console latch: never set/released by an HTTP or agent request.
+_local_manual_override = False
 
 
 def _survey_sector_clearance():
@@ -221,13 +223,15 @@ def _scan_status():
         return {"scan_hold": _scan_hold(), "camera_serial": left_serial,
                 "drive_pending": bool(globals().get("_rtk_session") is not None or _motion.owner or
                     (_active_timed_drive and _active_timed_drive.is_alive()) or
-                    _drive_pulse.deadline > time.monotonic())}
+                    _manual_pulse.deadline > time.monotonic() or _drive_pulse.deadline > time.monotonic())}
 
 
 def send(cmd: str):
     """Send ONLY if changed (prevents Arduino accel reset)."""
     global last_cmd
     with _serial_lock:
+        if _local_manual_override and cmd not in ("S", "X"):
+            return
         if globals().get("_rtk_session") is not None:
             stop("rtk_manual_override")
             if cmd != "X":
@@ -258,9 +262,12 @@ def stop(reason="unspecified"):
     to stop and why - obstacle, explicit stop, mode toggle, maintenance,
     a timed-drive deadline/cancel/unsafe-check, etc.) - logged so a stop
     can be traced back to its cause after the fact."""
-    global last_cmd, _rtk_activation_grant
+    global last_cmd, _rtk_activation_grant, _rtk_stop_failed
     with _serial_lock:
         _rtk_activation_grant=None
+        manual_pulse = globals().get("_manual_pulse")
+        if manual_pulse is not None:
+            manual_pulse.cancel()
         if globals().get("_rtk_session") is not None:
             _rtk_finish(reason, pause=True)
             return
@@ -271,15 +278,23 @@ def stop(reason="unspecified"):
         if metric is not None and metric.active:
             metric.cancel()
         if last_cmd != "S" or (metric is not None and metric.active):
-            arduino.write(b"S\n")
-            last_cmd = "S"
+            try:
+                if globals().get("_local_manual_override",False):
+                    _manual_stop_outputs()
+                else:
+                    if arduino.write(b"S\n")!=2:
+                        raise OSError("short stop write")
+                    last_cmd = "S"
+            except Exception:
+                _rtk_stop_failed=True
+                raise
             print(f"{time.time():.3f} >> S  (reason={reason})")
             _log_motion_event("stop", reason=reason)
 
 def _write_navigation(code):
     global last_cmd
-    if _scan_hold():
-        stop("arm_scan_hold")
+    if _local_manual_override or _scan_hold():
+        stop("manual_override_or_arm_scan_hold")
         return
     if code != last_cmd:
         arduino.write((code + "\n").encode())
@@ -361,7 +376,7 @@ def start_ar4_homing():
     AR4 axes - press this at least once per Teensy power-up/USB
     reconnect before running the seedling program (which no longer
     homes itself - see run_ar4_homing()'s docstring)."""
-    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _local_manual_override or os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -372,7 +387,7 @@ def start_dig_sequence():
     """Kick off planting_sequence.run_ar4_dig_sequence() in the
     background so it doesn't block the Tk UI thread while the AR4
     homes/moves."""
-    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _local_manual_override or os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -382,7 +397,7 @@ def start_dig_sequence():
 def start_ar4_seedling_program():
     """Kick off planting_sequence.run_ar4_seedling_program() in the
     background so it doesn't block the Tk UI thread."""
-    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _local_manual_override or os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -394,7 +409,7 @@ def start_ar4_seedling_program_hardcoded():
     """Kick off planting_sequence.run_ar4_seedling_program_hardcoded() in
     the background - same 10 moves as 1.ar4, hardcoded instead of loaded
     from the file (see that function's docstring for why)."""
-    if os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
+    if _local_manual_override or os.getenv("ROVER_RTK_MISSION_LIVE") == "1" or globals().get("_rtk_session") is not None or _scan_hold() or _first_map_live or os.getenv("ROVER_PHASE4_LIVE") == "1":
         stop("local_arm_request")
         print("Disable phase 4 live mode before using legacy arm programs")
         return
@@ -714,6 +729,9 @@ def _poll_arduino_watchdog():
                     stop("rtk_watchdog_invalid")
                 if _motion.owner and tripped is not False:
                     stop("phase4_watchdog_invalid")
+                if (_local_manual_override and globals().get("_manual_pulse")
+                        and _manual_pulse.deadline and tripped is not False):
+                    stop("manual_watchdog_invalid")
                 if tripped is True:
                     log_fault("arduino_watchdog", "comms watchdog stopped the base Arduino's motors")
                     _log_motion_event("watchdog_tripped")
@@ -725,6 +743,11 @@ def _poll_arduino_watchdog():
             _rtk_watchdog_ok_at = 0.0
             if globals().get("_rtk_session") is not None:
                 stop("rtk_watchdog_poll_failed")
+            if (_local_manual_override and globals().get("_manual_pulse") and _manual_pulse.deadline):
+                try:
+                    stop("manual_watchdog_poll_failed")
+                except Exception:
+                    pass
             print(f">> [arduino_watchdog] poll failed: {e}")
 
 threading.Thread(target=_poll_arduino_watchdog, daemon=True).start()
@@ -1000,7 +1023,7 @@ def toggle_mode():
     # Local UI confirmation, never an API motion-enable switch.
     from tkinter import messagebox
     if MODE == "AUTO":
-        stop("operator_manual_mode")
+        _local_manual_command("S")
         mode_label.config(text=f"Mode: {MODE}")
         return
     try:
@@ -1059,6 +1082,9 @@ tk.Button(root,text="Authorize agent START / RESUME",width=29,command=authorize_
 # Precision toggle
 precision_state = {"on": False}
 def toggle_precision():
+    if _local_manual_override:
+        manual_status.config(text="Stop and release manual override before changing precision")
+        return
     if globals().get("_rtk_session") is not None:
         stop("rtk_precision_change")
         return
@@ -1084,30 +1110,29 @@ seedling_hardcoded_btn.pack(pady=5)
 frame = tk.Frame(root)
 frame.pack(pady=10)
 
-tk.Button(frame, text="Forward", width=10, command=lambda: send("F")).grid(row=0, column=1)
-tk.Button(frame, text="Left",    width=10, command=lambda: send("L")).grid(row=1, column=0)
-tk.Button(frame, text="Stop",    width=10, command=stop).grid(row=1, column=1)
-tk.Button(frame, text="Right",   width=10, command=lambda: send("R")).grid(row=1, column=2)
-tk.Button(frame, text="Back",    width=10, command=lambda: send("B")).grid(row=2, column=1)
-
-tk.Button(frame, text="Up",   width=10, command=lambda: send("U")).grid(row=3, column=0)
-tk.Button(frame, text="Down",    width=10, command=lambda: send("D")).grid(row=3, column=1)
-tk.Button(frame, text="Stop",    width=10, command=lambda: send("X")).grid(row=3, column=2)
-tk.Button(frame, text="1",   width=10, command=lambda: send("1")).grid(row=4, column=0)
-tk.Button(frame, text="2",    width=10, command=lambda: send("2")).grid(row=4, column=1)
-tk.Button(frame, text="3",   width=10, command=lambda: send("3")).grid(row=4, column=2)
+tk.Button(frame, text="Forward", width=10, command=lambda: _local_manual_command("F")).grid(row=0, column=1)
+tk.Button(frame, text="Left",    width=10, command=lambda: _local_manual_command("L")).grid(row=1, column=0)
+tk.Button(frame, text="STOP ALL", width=10, command=lambda: _local_manual_command("S")).grid(row=1, column=1)
+tk.Button(frame, text="Right",   width=10, command=lambda: _local_manual_command("R")).grid(row=1, column=2)
+tk.Button(frame, text="Back",    width=10, command=lambda: _local_manual_command("B")).grid(row=2, column=1)
+tk.Button(frame, text="Up",      width=10, command=lambda: _local_aux_command("U")).grid(row=3, column=0)
+tk.Button(frame, text="Down",    width=10, command=lambda: _local_aux_command("D")).grid(row=3, column=1)
+tk.Button(frame, text="Stop",    width=10, command=lambda: _local_manual_command("S")).grid(row=3, column=2)
+for _col, _speed in enumerate(("1", "2", "3")):
+    tk.Button(frame, text=_speed, width=10, command=lambda c=_speed: _local_aux_command(c)).grid(row=4, column=_col)
+manual_status = tk.Label(root, text="Local STOP / direction keys have priority")
+manual_status.pack()
+tk.Button(root, text="Release manual override (stopped)", command=lambda: _local_release_manual()).pack(pady=5)
 
 def key(event):
     if event.char == 'p':
         toggle_precision()
         return
-    if MODE != "MANUAL":
-        return
-    if event.char == 'w': send("F")
-    if event.char == 's': send("B")
-    if event.char == 'a': send("L")
-    if event.char == 'd': send("R")
-    if event.char == 'x': stop()
+    command = {"w":"F","s":"B","a":"L","d":"R","x":"S"}.get(event.char.lower())
+    if command is not None:
+        _local_manual_command(command)
+    elif event.keysym == "Escape":
+        _local_manual_command("S")
 
 root.bind("<Key>", key)
 
@@ -1178,10 +1203,166 @@ def _log_motion_event(event, **fields):
     except Exception:
         pass  # logging must never block/break the actual motion command
 
+def _manual_clearance():
+    # Keep existing geometry/depth veto. This is not rear/side swept-volume
+    # certification; local operator must have direct sight of the platform.
+    try:
+        result = _dispatch_control_command({"cmd":"check_clearance"})
+        return result.get("state") == "clear" and result.get("fresh") is True
+    except Exception:
+        return False
+
+def _manual_stop_outputs():
+    """Attempt both independent BASE Arduino stop commands, even if one fails."""
+    global last_cmd, _rtk_stop_failed
+    failed=[]
+    for data in (b"S\n",b"X\n"):
+        try:
+            if maintenance_mode or arduino.write(data)!=len(data):
+                raise OSError("stop write unavailable or short")
+        except Exception as exc:
+            failed.append(str(exc))
+    if failed:
+        _rtk_stop_failed=True
+        raise OSError("; ".join(failed))
+    last_cmd="S"
+
+def _manual_write(code):
+    global last_cmd, _rtk_stop_failed
+    if (not RUNNING or not _local_manual_override or MODE!="MANUAL"
+            or maintenance_mode or _rtk_stop_failed or _scan_hold()
+            or _metric.active or _obstacle_tripped_event.is_set()
+            or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5
+            or code not in ("F","B","L","R") or not _manual_clearance()):
+        raise RuntimeError("local jog blocked by hardware/depth interlock")
+    data=(code+"\n").encode()
+    if arduino.write(data)!=len(data):
+        _rtk_stop_failed=True
+        raise OSError("local jog write unconfirmed")
+    last_cmd=code
+    _log_motion_event("send",cmd=code,owner="local_manual")
+
+def _local_manual_command(code):
+    """Only local Tk callbacks; no bridge permission/AI involved."""
+    global _local_manual_override, MODE, last_cmd, _rtk_stop_failed
+    with _serial_lock:
+        takeover=(not _local_manual_override and (
+            MODE!="MANUAL" or _rtk_session is not None or _motion.owner
+            or _metric.active or _drive_pulse.deadline>0 or last_cmd!="S"
+            or (_active_timed_drive and _active_timed_drive.is_alive())))
+        _local_manual_override=True
+        MODE="MANUAL"
+        _rtk_revoke_grant()
+        _cancel_active_timed_drive()
+        _drive_pulse.cancel()
+        _manual_pulse.cancel()
+        _motion.invalidate()
+        # Exit autonomous mode before any other command can move the base.
+        if _rtk_session is not None:
+            try:
+                _rtk_finish("local_manual_takeover",pause=True)
+            except Exception as exc:
+                _rtk_stop_failed=True
+                _log_motion_event("local_takeover_checkpoint_failed",error=str(exc))
+            takeover=True
+        if _metric.active:
+            _metric.cancel()
+        try:
+            running_mission=_mission.progress()["mission_status"]=="running"
+        except Exception:
+            running_mission=True
+        if running_mission:
+            takeover=True
+        if takeover or code=="S" or last_cmd not in ("S",code):
+            if maintenance_mode:
+                _rtk_stop_failed=True
+                manual_status.config(text="Manual hold; serial unavailable — isolate motion power")
+                return False
+            try:
+                # Always transmit both stops, even if last_cmd already S.
+                _manual_stop_outputs()
+            except Exception as exc:
+                _rtk_stop_failed=True
+                manual_status.config(text="STOP unconfirmed — isolate motion power")
+                _log_motion_event("local_stop_failed",error=str(exc))
+                return False
+            if running_mission:
+                try:
+                    result=_mission.pause("local_manual_takeover")
+                    if "error" in result:
+                        raise RuntimeError(result["error"])
+                except Exception as exc:
+                    manual_status.config(text="Stopped; mission pause unconfirmed")
+                    _log_motion_event("local_pause_failed",error=str(exc))
+                    return False
+            manual_status.config(text=("Manual hold — resolve stop fault before jogging" if _rtk_stop_failed
+                                       else "Manual override — stop sent; press direction to jog"))
+            _log_motion_event("local_manual_takeover",reason="local_button",command=code)
+            return code=="S"
+        # Do not automatically reverse direction on the same input.
+        if code not in ("F","B","L","R"):
+            manual_status.config(text="Auxiliary controls require separate safe local operation")
+            return False
+        if (maintenance_mode or _rtk_stop_failed or _metric.active or _scan_hold()
+                or not 0 < _rtk_watchdog_ok_at or not 0 <= time.monotonic()-_rtk_watchdog_ok_at <= 3.5
+                or not _manual_clearance()):
+            # Renewals must not cancel their timer and leave an earlier jog running.
+            try:
+                stop("local_manual_jog_blocked")
+            except Exception:
+                manual_status.config(text="STOP unconfirmed — isolate motion power")
+                return False
+            manual_status.config(text="Manual override — jog blocked by hardware/depth interlock")
+            return False
+        # Only a new human input after a fresh clear frame acknowledges a depth trip.
+        _obstacle_tripped_event.clear()
+        try:
+            _manual_pulse.renew(code,.35)
+            manual_status.config(text="Manual override — bounded jog")
+            return True
+        except Exception as exc:
+            _rtk_stop_failed=True
+            _manual_pulse.cancel()
+            try:
+                _manual_stop_outputs()
+            except Exception:
+                pass
+            manual_status.config(text="Jog unconfirmed — isolate motion power")
+            _log_motion_event("local_jog_failed",error=str(exc))
+            return False
+
+def _local_aux_command(code):
+    with _serial_lock:
+        if (MODE!="MANUAL" or _local_manual_override or _rtk_session is not None or _motion.owner
+                or _metric.active or _first_map_live or _native_rgbd
+                or os.getenv("ROVER_PHASE4_LIVE")=="1"
+                or os.getenv("ROVER_RTK_MISSION_LIVE")=="1"):
+            _local_manual_command("S")
+            manual_status.config(text="Auxiliary isolated; local base override active")
+            return False
+        send(code)
+        return True
+
+def _local_release_manual():
+    global _local_manual_override
+    with _serial_lock:
+        if (not _local_manual_override or last_cmd!="S" or _manual_pulse.deadline
+                or _rtk_stop_failed or maintenance_mode or _metric.active or _scan_hold()
+                or (_active_timed_drive and _active_timed_drive.is_alive())
+                or _mission.progress()["mission_status"]=="running"):
+            manual_status.config(text="Stop platform and resolve hardware faults before release")
+            return False
+        _local_manual_override=False
+        _rtk_revoke_grant()
+        _motion.invalidate()
+        manual_status.config(text="Manual override released; fresh authorization required")
+        return True
+
 # Renewable (not accumulating) drive-pulse deadline - see drive_pulse.py
 # for why this logic lives in its own module and the full reasoning.
 from drive_pulse import DrivePulse
-_drive_pulse = DrivePulse(send, lambda: stop(reason="drive_pulse_expired"), BRIDGE_MAX_PULSE_S)
+_drive_pulse = DrivePulse(send, lambda: stop(reason="drive_pulse_expired"), BRIDGE_MAX_PULSE_S, lock=_serial_lock)
+_manual_pulse = DrivePulse(_manual_write, lambda: stop("local_manual_jog_expired"), .35, lock=_serial_lock)
 
 # ---- platform_drive_timed: one deterministic local controller for one
 # continuous drive request up to TIMED_DRIVE_MAX_S, independent of how
@@ -1208,7 +1389,7 @@ def _cancel_active_timed_drive():
             _active_timed_drive.cancel()
 
 def _timed_drive_is_safe():
-    return RUNNING and not globals().get("_rtk_stop_failed", False) and not _scan_hold() and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
+    return RUNNING and not _local_manual_override and not globals().get("_rtk_stop_failed", False) and not _scan_hold() and not maintenance_mode and MODE == "MANUAL" and not _obstacle_tripped_event.is_set()
 
 # Cross-process signal to battery_monitor.py (a separate OS process - see
 # that file's header for why it isn't imported here) that a mission has
@@ -1342,7 +1523,9 @@ def _evict_old_captures():
 
 def _handle_control_command(doc):
     # Lifecycle updates must not race an arrival checkpoint or local review.
-    if str(doc.get("cmd","")).startswith("mission_") or doc.get("cmd") in ("rtk_mission_status","rtk_detour_assist","get_status"):
+    if str(doc.get("cmd","")).startswith("mission_") or doc.get("cmd") in ("rtk_mission_status","rtk_detour_assist","get_status",
+            "phase4_step","drive","drive_timed","third_motor","set_third_speed","set_precision",
+            "stop","stop_all","metric_calibrate","metric_move","enter_maintenance","exit_maintenance"):
         with _serial_lock:
             return _dispatch_control_command(doc)
     return _dispatch_control_command(doc)
@@ -1351,6 +1534,12 @@ def _dispatch_control_command(doc):
     global _active_timed_drive
     cmd = doc.get("cmd")
 
+    if _local_manual_override and cmd in (
+            "phase4_step","drive","drive_timed","third_motor","set_third_speed","set_precision",
+            "metric_calibrate","metric_move","metric_rotate","enter_maintenance","mission_start",
+            "mission_resume","mission_start_current_task","mission_complete_task","rtk_detour_assist"):
+        return {"msg":"error","data":"LOCAL_MANUAL_OVERRIDE_ACTIVE"}
+    
     if cmd == "hello":
         return {"msg": "hello", "board": "PL3.7_bridge"}
 
@@ -1415,6 +1604,14 @@ def _dispatch_control_command(doc):
     if _metric.active and cmd in ("drive","drive_timed","third_motor","set_third_speed","set_precision","capture_image","enter_maintenance","exit_maintenance"):
         return {"msg":"error","data":"metric job active; stop first"}
     if cmd == "get_status":
+        try:
+            gnss_status = _rtk_fix()
+            now = time.time()
+            gnss_status.update(fix_age_s=now-gnss_status["fix_ts"],
+                               heading_age_s=now-gnss_status["heading_ts"],
+                               verified=False)
+        except Exception as exc:
+            gnss_status = {"verified":False,"reason":str(exc)}
         return {
             "msg": "status",
             **_scan_status(),
@@ -1424,10 +1621,12 @@ def _dispatch_control_command(doc):
             "native_rgbd": _native_rgbd,
             "obstacle_tripped": _obstacle_tripped_event.is_set(),
             "mode": MODE,
+            "local_manual_override": _local_manual_override,
             "rtk_mission": _rtk_status(),
             "precision": precision_state["on"],
             "last_cmd": last_cmd,
             "gps_pos_ok": gnss_rtk.lat is not None and gnss_rtk.lon is not None,
+            "gnss": gnss_status,
             "maintenance_mode": maintenance_mode,
             "metric_active": _metric.active,
             # Obstacle distances (left_dist/center_dist/right_dist) live only
@@ -1500,7 +1699,9 @@ def _dispatch_control_command(doc):
             _obstacle_tripped_event.clear()
 
             def _stop_with_reason():
-                stop(reason=f"timed_drive_{controller.stop_reason}")
+                with _serial_lock:
+                    if not _local_manual_override and _active_timed_drive is controller:
+                        stop(reason=f"timed_drive_{controller.stop_reason}")
 
             controller = TimedDrive(
                 _drive_pulse.renew, _stop_with_reason, _timed_drive_is_safe,
@@ -1827,7 +2028,7 @@ def _metric_snapshot():
     return clearance(frames, time.monotonic(), _metric_reserve, _metric_verified)
 
 def _metric_permitted():
-    return RUNNING and not globals().get("_rtk_stop_failed", False) and MODE == "MANUAL" and not maintenance_mode and _metric_verified and not _first_map_live
+    return RUNNING and not _local_manual_override and not globals().get("_rtk_stop_failed", False) and MODE == "MANUAL" and not maintenance_mode and _metric_verified and not _first_map_live
 
 def _metric_exchange(doc):
     with _serial_lock:
@@ -1858,7 +2059,7 @@ def visualization_tick():
     global RUNNING
     if not RUNNING:
         return
-    mode_label.config(text=f"Mode: {MODE}")
+    mode_label.config(text=f"Mode: {MODE}" + (" — local priority" if _local_manual_override else ""))
 
     with frame_lock:
         dL = None if latest_left is None else latest_left.copy()
@@ -2010,7 +2211,7 @@ def _rtk_power_ok(policy):
         return False
 
 def _rtk_interlocks(policy):
-    return (RUNNING and not _rtk_stop_failed and not maintenance_mode and not _scan_hold()
+    return (RUNNING and not _local_manual_override and not _rtk_stop_failed and not maintenance_mode and not _scan_hold()
             and not _native_rgbd and not _first_map_live and os.getenv("ROVER_PHASE4_LIVE")!="1"
             and not _metric.active and not _motion.owner
             and not (_active_timed_drive and _active_timed_drive.is_alive())
@@ -2110,7 +2311,7 @@ def _rtk_grant_local(reviewed):
     global _rtk_activation_grant
     with _serial_lock:
         _rtk_revoke_grant()
-        if (os.getenv("ROVER_RTK_MISSION_LIVE")!="1" or os.getenv("ROVER_GNSS_VO")!="1"
+        if (_local_manual_override or os.getenv("ROVER_RTK_MISSION_LIVE")!="1" or os.getenv("ROVER_GNSS_VO")!="1"
                 or MODE!="MANUAL" or last_cmd!="S" or _rtk_session is not None or _rtk_stop_failed):
             raise ValueError("RTK must be locally enabled, stopped and in MANUAL")
         if _mission.progress()!=reviewed or reviewed["mission_status"] not in ("not_started","paused"):
@@ -2218,7 +2419,7 @@ def _rtk_start_local(reviewed,expected_config_digest=None):
     try:
         fcntl.flock(action,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with _serial_lock:
-            if _rtk_session is not None or MODE!="MANUAL" or last_cmd!="S":
+            if _local_manual_override or _rtk_session is not None or MODE!="MANUAL" or last_cmd!="S":
                 raise ValueError("stop platform and select MANUAL before local RTK review")
             if (runtime/"control.json").exists():
                 raise ValueError("release the existing control lease before local RTK review")

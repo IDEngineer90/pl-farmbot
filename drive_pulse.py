@@ -29,11 +29,11 @@ class DrivePulse:
     class only owns the renew/cancel bookkeeping around them, not the
     serial connection itself."""
 
-    def __init__(self, send, stop, max_duration_s):
+    def __init__(self, send, stop, max_duration_s, *, lock=None):
         self._send = send
         self._stop = stop
         self.max_duration_s = max_duration_s
-        self._lock = threading.Lock()
+        self._lock = lock if lock is not None else threading.RLock()
         self._timer = None
         self.deadline = 0.0  # time.monotonic() value this pulse should stop at; 0.0 = none in flight
 
@@ -63,7 +63,9 @@ class DrivePulse:
         with self._lock:
             if self.deadline != expected_deadline:
                 return
-        self._stop()
+            self.deadline = 0.0
+            self._timer = None
+            self._stop()
 
     def cancel(self):
         """Drop any pending renewal - called on an explicit stop command
