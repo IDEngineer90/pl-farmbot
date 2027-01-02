@@ -123,7 +123,7 @@ class Bridge:
             current = self.get("mission_get_progress")
             require(current.get("mission_status") in ("not_started","cancelled","completed"),
                     "finish or cancel prior mission before staging")
-            return self._request({"cmd":"mission_create","tasks":tasks})
+            return self._request({"cmd":"mission_create","tasks":tasks,"expected_mission_id":current.get("mission_id")})
 
     def _request(self, doc):
         conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=3)
@@ -535,6 +535,10 @@ class Coordinator:
             require(g["state"]=="tracking_rtk","not tracking an RTK mission")
             try:
                 p=self.backend.bridge.get("mission_get_progress")
+                if p.get("source")=="deleted" and p.get("mission_id") is None and p.get("total_tasks")==0:
+                    self.update(gid,"cancelled",{"reason":"active tracker mission deleted; do not restage automatically"})
+                    self.event(gid,"rtk_mission_deleted",{"mission_id":g["run_id"]})
+                    return self.get(gid)
                 self._rtk_match(g,p)
             except Exception as exc:
                 self.update(gid,"tracking_rtk",{"outcome_unknown":True,"error":str(exc)[:300]})

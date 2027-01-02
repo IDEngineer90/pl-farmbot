@@ -149,6 +149,22 @@ class MissionTracker:
         return self.progress()
 
     @synchronized
+    def delete(self, mission_id):
+        """Remove the active saved plan/progress, not the audit log/template.
+
+        Persist an explicit empty checkpoint so restart cannot resurrect
+        the deleted route from mission.json.
+        """
+        if not isinstance(mission_id,str) or mission_id!=self.state.get("mission_id") or not self.state["tasks_spec"]:
+            return {"error":"mission ID mismatch or no saved mission"}
+        if self.state["mission_status"]=="running":
+            return {"error":"pause or cancel the mission before deleting"}
+        self.state=_default_state([], "deleted")
+        self.state["mission_id"]=None
+        self._save_state()
+        return self.progress()
+
+    @synchronized
     def reset(self):
         if self.state["mission_status"] in ("running", "paused"):
             return {"error": "cancel or finish the current mission before resetting"}

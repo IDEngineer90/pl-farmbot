@@ -151,3 +151,7 @@ curl -s http://127.0.0.1:8765/command -H 'Content-Type: application/json' -d '{"
 
 A stop or pause is always local and does not need the AI model or Paperclip.
 No hardware is deployed by the branch itself.
+
+## Agent-managed mission lifecycle
+
+The existing mission tools now support scoped GPS plan save, locally reviewed agent activation, pause/resume, cancellation and deletion. Gemma remains the Paperclip coordinator; the Pi's Mission Analyst and Robot Operator use the tools. See [OUTDOOR_MISSION_DAY1.md](OUTDOOR_MISSION_DAY1.md) for the exact workflow and test task.

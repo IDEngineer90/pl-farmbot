@@ -1050,3 +1050,36 @@ TOOL_SCHEMAS["rtk_detour_assist"] = {
     },"required":["mission_id","run_id","current_index","event_seq","preferred_side"],
        "additionalProperties":False}
 }
+
+
+# GPS mission lifecycle extension. Legacy action callers retain their old
+# fields; managed RTK agents always use the scoped identity arguments.
+_MISSION_ID = {"type":"string","description":"Exact mission_id from fresh mission_get_progress."}
+TOOL_SCHEMAS["mission_create"]["description"] = (
+    "Save a validated mission without motion. RTK agents must read mission_get_progress "
+    "and pass expected_mission_id (null if no mission). Submit 1..20 goto tasks, each "
+    "with id,type=goto,lat,lon,radius_m. Do not replace a saved pending/running/paused mission."
+)
+TOOL_SCHEMAS["mission_create"]["parameters"]["properties"]["expected_mission_id"] = {
+    "type":["string","null"],"description":"Current mission_id from fresh progress, null for a deleted mission."}
+for _name in ("mission_start","mission_pause","mission_resume","mission_cancel"):
+    TOOL_SCHEMAS[_name]["parameters"]["properties"]["mission_id"] = dict(_MISSION_ID)
+TOOL_SCHEMAS["mission_start"]["description"] = (
+    "Activate exact GPS mission_id only after the local UI issues one-use START authorization. "
+    "Uses commissioned RTK executor. No grant or lost interlock means error. Legacy calls without "
+    "mission_id change logical state only outside dedicated RTK mode."
+)
+TOOL_SCHEMAS["mission_resume"]["description"] = (
+    "Resume the exact paused GPS mission_id from its saved unfinished waypoint after fresh local "
+    "one-use RESUME authorization. Never automatically restart a fault or skip a waypoint."
+)
+TOOL_SCHEMAS["mission_pause"]["description"] = "Pause and stop the current mission; supply exact mission_id. Preserves all completed tasks and progress."
+TOOL_SCHEMAS["mission_cancel"]["description"] = "Cancel and stop the exact mission_id permanently; retains the record until explicit deletion."
+TOOL_SCHEMAS["mission_delete"] = {
+    "name":"mission_delete",
+    "description":"After explicit user request, delete the exact stopped saved mission and clear all current route/progress. Not a reset. Refuses moving/running missions. Does not erase unrelated history.",
+    "parameters":{"type":"object","properties":{"mission_id":dict(_MISSION_ID),
+        "confirm_delete":{"type":"boolean","const":True},
+        "control_token":{"type":"string","description":"Own token only if a shared lease requires one."}},
+        "required":["mission_id","confirm_delete"],"additionalProperties":False}
+}

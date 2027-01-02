@@ -56,8 +56,12 @@ class AgentTests(unittest.TestCase):
             root=Path(tmp);source=root/"plugins"/"rover_control";source.mkdir(parents=True)
             (source/"__init__.py").write_text("def register(ctx):\n    for name in TOOL_SCHEMAS: ctx.register_tool(handler=tool_impl)\n")
             (source/"tools.py").write_text("\n".join("def "+n+"(*args): pass" for n in
-                       ("platform_get_status","platform_stop","_bridge_call","_ok","_error"))+"\n")
-            (source/"schemas.py").write_text("TOOL_SCHEMAS={}\n")
+                       ("platform_get_status","platform_stop","_bridge_call","_ok","_error","_control_action",
+                        "mission_create","mission_start","mission_pause","mission_resume","mission_cancel"))+"\n")
+            (source/"schemas.py").write_text("TOOL_SCHEMAS="+repr({
+                name:{"name":name,"parameters":{"type":"object","properties":{},"required":[]}}
+                for name in ("mission_create","mission_start","mission_pause","mission_resume","mission_cancel")
+            })+"\n")
             for role in setup.ROLES:
                 home=root/"profiles"/role;adapter=home/"plugins"/"robot-role-tools";adapter.mkdir(parents=True)
                 (home/".robot-team-real.json").write_text(json.dumps({"role":role}))
@@ -78,7 +82,10 @@ class AgentTests(unittest.TestCase):
                 self.assertIn(setup.BEGIN,(home/"SOUL.md").read_text())
             self.assertEqual(setup.planned_changes(root),{})
             ast.parse((source/"tools.py").read_text())
-            ast.parse((source/"schemas.py").read_text())
+            schema_ns={}
+            exec((source/"schemas.py").read_text(),schema_ns)
+            self.assertIn("mission_delete",schema_ns["TOOL_SCHEMAS"])
+            self.assertIn("expected_mission_id",schema_ns["TOOL_SCHEMAS"]["mission_create"]["parameters"]["properties"])
 
 
 if __name__=="__main__":

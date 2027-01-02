@@ -50,6 +50,7 @@ class Policy:
     allow_turns: bool
     valid_until: float
     detour: dict | None = None
+    allow_agent_activation: bool = False
 
     @classmethod
     def from_dict(cls, p, now):
@@ -82,11 +83,13 @@ class Policy:
         detour = p.get("detour")
         require(detour is None or (isinstance(detour,dict) and type(detour.get("enabled")) is bool),
                 "detour enable setting must be explicit")
+        require(type(p.get("allow_agent_activation",False)) is bool,
+                "agent activation setting must be explicit")
         policy = cls((p["origin_lat"],p["origin_lon"]), p["radius_m"], p["max_distance_m"],
                    p["max_duration_s"],p["position_error_m"],p["stopping_margin_m"],
                    p["speed_mps"],p["clearance_m"],p["min_soc"],tuple(q),
                    p["heading_offset_deg"],p["turn_sign"],p["allow_turns"],p["valid_until"],
-                   detour if detour and detour["enabled"] else None)
+                   detour if detour and detour["enabled"] else None,p.get("allow_agent_activation",False))
         if policy.detour is not None:
             from rtk_detours import validate
             validate(policy.detour,policy,now)

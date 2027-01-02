@@ -17,6 +17,7 @@
 #   it doesn't block the UI.
 
 import asyncio
+import hashlib
 import os
 import threading
 import numpy as np
@@ -257,8 +258,9 @@ def stop(reason="unspecified"):
     to stop and why - obstacle, explicit stop, mode toggle, maintenance,
     a timed-drive deadline/cancel/unsafe-check, etc.) - logged so a stop
     can be traced back to its cause after the fact."""
-    global last_cmd
+    global last_cmd, _rtk_activation_grant
     with _serial_lock:
+        _rtk_activation_grant=None
         if globals().get("_rtk_session") is not None:
             _rtk_finish(reason, pause=True)
             return
@@ -1028,6 +1030,32 @@ def toggle_mode():
 
 tk.Button(root, text="Toggle AUTO / MANUAL", width=25, command=toggle_mode).pack(pady=5)
 
+def authorize_agent_mission():
+    from tkinter import messagebox
+    try:
+        p=_mission.progress()
+        if p["mission_status"] not in ("not_started","paused") or p["current_index"] is None:
+            raise ValueError("Save a nonempty GPS mission or pause it first")
+        rows=[]
+        for t in p["tasks_spec"][p["current_index"]:]:
+            if t["type"]!="goto":
+                raise ValueError("Agent authorization is for GPS-only missions")
+            rows.append(f"{t['id']}: {t['lat']:.8f}, {t['lon']:.8f} (radius {t['radius_m']} m)")
+        if not 1<=len(rows)<=20:
+            raise ValueError("Review 1..20 GPS waypoints")
+        action="START" if p["mission_status"]=="not_started" else "RESUME"
+        if messagebox.askyesno("Authorize agent "+action,
+                "Grant a single "+action+" of this exact route for up to five minutes. "
+                "Stay at the controls; verify the emergency stop, secured arm and clear test area. "
+                "This grants permission only; the controller checks all interlocks again at activation.\n\n"
+                +"\n".join(rows)):
+            _rtk_grant_local(p)
+            messagebox.showinfo("Agent mission","One-use permission issued. Agent may now request "+action+".")
+    except Exception as exc:
+        messagebox.showerror("Agent mission not authorized",str(exc))
+
+tk.Button(root,text="Authorize agent START / RESUME",width=29,command=authorize_agent_mission).pack(pady=5)
+
 # Precision toggle
 precision_state = {"on": False}
 def toggle_precision():
@@ -1634,12 +1662,11 @@ def _dispatch_control_command(doc):
     # ---- Mission-level lifecycle ----
 
     if cmd == "mission_create":
-        result = _mission.create(doc.get("tasks"))
-        if "error" in result:
-            return {"msg": "error", "data": result["error"]}
-        return {"msg": "mission_progress", **result}
+        return _rtk_save_mission(doc)
 
     if cmd == "mission_start":
+        if "mission_id" in doc or os.getenv("ROVER_RTK_MISSION_LIVE")=="1":
+            return _rtk_activate_agent(doc,"not_started")
         result = _mission.start()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
@@ -1655,10 +1682,13 @@ def _dispatch_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_pause":
+        if "mission_id" in doc and doc["mission_id"]!=_mission.progress()["mission_id"]:
+            return {"msg":"error","data":"MISSION_ID_CHANGED"}
+        _rtk_revoke_grant()
         with _serial_lock:
             if globals().get("_rtk_session") is not None:
                 _rtk_finish("operator_pause", pause=True)
-                return {"msg":"mission_progress",**_mission.progress()}
+                return {"msg":"mission_progress",**_mission.progress(),"rtk_stop_failed":_rtk_stop_failed}
         result = _mission.pause()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
@@ -1670,12 +1700,17 @@ def _dispatch_control_command(doc):
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_resume":
+        if "mission_id" in doc or os.getenv("ROVER_RTK_MISSION_LIVE")=="1":
+            return _rtk_activate_agent(doc,"paused")
         result = _mission.resume()
         if "error" in result:
             return {"msg": "error", "data": result["error"]}
         return {"msg": "mission_progress", **result}
 
     if cmd == "mission_cancel":
+        if "mission_id" in doc and doc["mission_id"]!=_mission.progress()["mission_id"]:
+            return {"msg":"error","data":"MISSION_ID_CHANGED"}
+        _rtk_revoke_grant()
         with _serial_lock:
             if globals().get("_rtk_session") is not None:
                 _rtk_session.hold("operator_cancel","CANCELLED")
@@ -1686,7 +1721,11 @@ def _dispatch_control_command(doc):
         stop()  # same reasoning as mission_pause - cancelling stops the platform
         return {"msg": "mission_progress", **result}
 
+    if cmd == "mission_delete":
+        return _rtk_delete_mission(doc)
+
     if cmd == "mission_reset":
+        _rtk_revoke_grant()
         result = _mission.reset()
         if "error" in result:
             return {"msg":"error","data":result["error"]}
@@ -1910,6 +1949,7 @@ root.after(100, visualization_tick)
 # Existing PL process remains the sole base and camera owner. AUTO never uses
 # gnss_rtk.MISSION or a vision-only fallback. It requires local authorization.
 _rtk_session = None
+_rtk_activation_grant = None
 _rtk_action_file = None
 _rtk_stop_failed = False
 _rtk_dispatch_deadline = 0.0
@@ -1917,8 +1957,13 @@ _rtk_last_status = {"state":"IDLE","reason":"no locally reviewed RTK run"}
 
 def _rtk_status():
     session = _rtk_session
+    grant=_rtk_activation_grant
+    available=bool(grant and time.time()<=grant["expires_at"] and time.monotonic()<=grant["expires_mono"])
     return dict(session.status() if session is not None else _rtk_last_status,
-                motion_authorized=session is not None, stop_failed=_rtk_stop_failed)
+                motion_authorized=session is not None, stop_failed=_rtk_stop_failed,
+                agent_activation={"available":available,"mission_id":grant["reviewed"]["mission_id"] if available else None,
+                    "operation":grant["reviewed"]["mission_status"] if available else None,
+                    "expires_at":grant["expires_at"] if available else None})
 
 def _rtk_fix():
     if not hasattr(gnss_rtk,"state_lock"):
@@ -2004,6 +2049,7 @@ def _rtk_zero(force=False):
 def _rtk_finish(reason,pause=True):
     global _rtk_session,_rtk_action_file,_rtk_last_status,MODE
     with _serial_lock:
+        _rtk_revoke_grant()
         session = _rtk_session
         if session is None:
             return
@@ -2050,13 +2096,104 @@ def _rtk_agent_assist(doc):
             _rtk_finish("agent replan stop/accept failed: "+str(e),pause=True)
             return {"msg":"error","data":str(e)}
 
-def _rtk_start_local(reviewed):
+def _rtk_revoke_grant():
+    global _rtk_activation_grant
+    _rtk_activation_grant=None
+
+def _rtk_policy_snapshot():
+    project=Path(os.environ.get("ROVER_PROJECT_DIR",str(Path(__file__).resolve().parent)))
+    data=(project/"rtk_mission_config.json").read_bytes()
+    return RtkPolicy.from_dict(json.loads(data),time.time()),hashlib.sha256(data).hexdigest()
+
+def _rtk_grant_local(reviewed):
+    """UI-only: issue a one-use grant for the displayed route, never motion."""
+    global _rtk_activation_grant
+    with _serial_lock:
+        _rtk_revoke_grant()
+        if (os.getenv("ROVER_RTK_MISSION_LIVE")!="1" or os.getenv("ROVER_GNSS_VO")!="1"
+                or MODE!="MANUAL" or last_cmd!="S" or _rtk_session is not None or _rtk_stop_failed):
+            raise ValueError("RTK must be locally enabled, stopped and in MANUAL")
+        if _mission.progress()!=reviewed or reviewed["mission_status"] not in ("not_started","paused"):
+            raise ValueError("mission changed or not ready for local review")
+        if not 1<=len(reviewed["tasks_spec"])<=20 or any(t["type"]!="goto" for t in reviewed["tasks_spec"]):
+            raise ValueError("agent authorization is for GPS-only routes")
+        policy,digest=_rtk_policy_snapshot()
+        if not policy.allow_agent_activation:
+            raise ValueError("agent activation is not enabled in local commissioning")
+        now=time.time()
+        duration=min(300,policy.valid_until-now)
+        if duration<=0:
+            raise ValueError("commissioning expired")
+        _rtk_activation_grant={"reviewed":reviewed,"digest":digest,
+            "expires_at":now+duration,"expires_mono":time.monotonic()+duration}
+        return _rtk_status()["agent_activation"]
+
+def _rtk_activate_agent(doc,expected):
+    """Bridge-only start/resume request; cannot generate its own grant."""
+    with _serial_lock:
+        grant=_rtk_activation_grant
+        try:
+            current=_mission.progress()
+            if not isinstance(doc.get("mission_id"),str) or doc["mission_id"]!=current["mission_id"]:
+                raise ValueError("MISSION_ID_CHANGED")
+            if (not grant or current!=grant["reviewed"] or current["mission_status"]!=expected
+                    or time.time()>grant["expires_at"] or time.monotonic()>grant["expires_mono"]):
+                raise ValueError("LOCAL_ROUTE_AUTHORIZATION_REQUIRED")
+            # Consume even if readiness fails. Never retry a failed start
+            # or resume without a fresh local review.
+            _rtk_revoke_grant()
+            _rtk_start_local(current,expected_config_digest=grant["digest"])
+            return {"msg":"mission_progress",**_mission.progress(),"rtk_motion_authorized":True,
+                    "navigation":_rtk_status()}
+        except Exception as e:
+            return {"msg":"error","data":str(e)}
+
+def _rtk_save_mission(doc):
+    with _serial_lock:
+        if os.getenv("ROVER_RTK_MISSION_LIVE")=="1" and "expected_mission_id" not in doc:
+            return {"msg":"error","data":"read current mission ID and pass expected_mission_id"}
+        if "expected_mission_id" in doc:
+            before=_mission.progress()
+            if doc["expected_mission_id"]!=before["mission_id"]:
+                return {"msg":"error","data":"MISSION_ID_CHANGED"}
+            tasks=doc.get("tasks")
+            if not isinstance(tasks,list) or not 1<=len(tasks)<=20 or any(
+                    not isinstance(t,dict) or t.get("type")!="goto" or set(t)!={"id","type","lat","lon","radius_m"} for t in tasks):
+                return {"msg":"error","data":"Agent plan must contain 1..20 exact GPS goto tasks"}
+            if before["total_tasks"] and before["mission_status"] not in ("completed","cancelled"):
+                return {"msg":"error","data":"Delete or finish the saved mission before replacing it"}
+        _rtk_revoke_grant()
+        result=_mission.create(doc.get("tasks"))
+        if "error" in result:
+            return {"msg":"error","data":result["error"]}
+        return {"msg":"mission_progress",**result}
+
+def _rtk_delete_mission(doc):
+    global _rtk_last_status
+    with _serial_lock:
+        if doc.get("confirm_delete") is not True:
+            return {"msg":"error","data":"explicit confirm_delete true required"}
+        if (_rtk_session is not None or MODE!="MANUAL" or last_cmd!="S" or _rtk_stop_failed
+                or _motion.owner or _metric.active or _drive_pulse.deadline>time.monotonic()
+                or (_active_timed_drive and _active_timed_drive.is_alive())):
+            return {"msg":"error","data":"stop and confirm the platform before deleting the mission"}
+        result=_mission.delete(doc.get("mission_id"))
+        if "error" in result:
+            return {"msg":"error","data":result["error"]}
+        _rtk_revoke_grant()
+        _rtk_last_status={"state":"IDLE","reason":"mission deleted"}
+        return {"msg":"mission_progress",**result}
+
+def _rtk_start_local(reviewed,expected_config_digest=None):
     global _rtk_session,_rtk_action_file,MODE
+    _rtk_revoke_grant()
     if os.getenv("ROVER_RTK_MISSION_LIVE")!="1" or os.getenv("ROVER_GNSS_VO")!="1":
         raise ValueError("RTK physical mission mode is not enabled")
     project = Path(os.environ.get("ROVER_PROJECT_DIR",str(Path(__file__).resolve().parent)))
     runtime = Path(os.environ.get("ROVER_RUNTIME_DIR",str(project/".robot_runtime")))
-    policy = RtkPolicy.from_dict(json.loads((project/"rtk_mission_config.json").read_text()),time.time())
+    policy,digest = _rtk_policy_snapshot()
+    if expected_config_digest is not None and digest!=expected_config_digest:
+        raise ValueError("local commissioning changed after route authorization")
     runtime.mkdir(parents=True,exist_ok=True)
     # Same cooperative transaction lock used by existing rover_control
     # tools, so unrelated arm/drive requests cannot claim this session.
@@ -2087,6 +2224,12 @@ def _rtk_start_local(reviewed):
                 ready = _mission.start() if current["mission_status"]=="not_started" else _mission.resume()
                 if "error" in ready:
                     raise ValueError(ready["error"])
+                if current["mission_status"]=="not_started":
+                    try:
+                        with open(MISSION_ENERGY_RESET_MARKER,"w") as f:
+                            json.dump({"ts":time.time()},f)
+                    except Exception:
+                        pass
             result = _mission.start_current()
             if "error" in result:
                 raise ValueError(result["error"])

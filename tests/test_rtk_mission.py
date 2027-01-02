@@ -80,6 +80,21 @@ class RtkTests(unittest.TestCase):
         saved=self.tr.complete_gps(c.mission_id,self.tr.progress()["current_task"]["id"],result["arrival"])
         self.assertNotIn("error",saved)
         return saved
+    def test_delete_checkpoint_does_not_reload_legacy_template(self):
+        self.tr.create([wp(1)])
+        mid=self.tr.progress()["mission_id"]
+        self.tr.start()
+        self.assertIn("error",self.tr.delete(mid))
+        self.tr.pause()
+        self.assertIn("error",self.tr.delete("old"))
+        result=self.tr.delete(mid)
+        self.assertEqual(result["tasks_spec"],[])
+        self.assertIsNone(result["mission_id"])
+        reloaded=MissionTracker(self.mfile,self.sfile)
+        self.assertEqual(reloaded.progress()["tasks_spec"],[])
+        self.assertIn("error",reloaded.start())
+        self.assertNotIn("error",reloaded.create([wp(2)]))
+
     def test_waypoint_arrival_requires_distinct_post_stop_fixes(self):
         c=self.begin([wp(0)],initial=0)
         self.assertEqual(self.tick(c,.1,0)["code"],"S")

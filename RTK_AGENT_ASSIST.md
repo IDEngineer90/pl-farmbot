@@ -35,7 +35,7 @@ installed rover_control tools and manages the known robot-role-tools
 allowlists, manifests and SOUL.md guidance. It adds no direct drive
 or arm tool. The two operating roles receive the existing platform_stop
 and the one missing rtk_detour_assist tool; Mission Analyst receives
-the existing compact platform_get_status tool for evidence. No model
+the existing compact platform_get_status tool for evidence. The updated installer also adds scoped mission lifecycle permissions to Robot Operator and GPS plan saving to Mission Analyst; see [OUTDOOR_MISSION_DAY1.md](OUTDOOR_MISSION_DAY1.md). No model
 routing, API keys, gateway configuration or physical commissioning settings
 are modified. Newly started CLI/API sessions must load the updated
 registration; restart existing idle gateway workers using the installation's

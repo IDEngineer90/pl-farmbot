@@ -43,5 +43,6 @@
     "static_projection_error_m": null,
     "max_turn_rate_deg_s": null,
     "allow_agent_assist": false
-  }
+  },
+  "allow_agent_activation": false
 }

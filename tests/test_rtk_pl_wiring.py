@@ -2,6 +2,7 @@
 Never import PL3.7.py (its module body opens serial, Tk and RealSense).
 """
 import ast
+import hashlib
 import fcntl
 import json
 import os
@@ -60,7 +61,7 @@ class Wiring(unittest.TestCase):
         self.arduino=Arduino()
         self.lock=threading.RLock()
         self.ns=dict(__file__=str(self.root/"PL3.7.py"),os=os,fcntl=fcntl,Path=Path,json=json,time=self.clock,
-                     RtkPolicy=Policy,RtkMission=RtkMission,rtk_depth_check=depth_check,
+                     RtkPolicy=Policy,RtkMission=RtkMission,rtk_depth_check=depth_check,hashlib=hashlib,
                      _serial_lock=self.lock,_mission=self.tr,arduino=self.arduino,
                      MODE="MANUAL",RUNNING=True,last_cmd="S",maintenance_mode=False,
                      _native_rgbd=False,_first_map_live=False,_rtk_watchdog_ok_at=10.0,
@@ -72,10 +73,11 @@ class Wiring(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/"PL3.7.py").read_text()
         tree=ast.parse(src)
         names={"stop","send_heartbeat","_rtk_status","_rtk_interlocks","_rtk_write","_rtk_zero",
-               "_rtk_finish","_rtk_start_local","_rtk_tick","_rtk_agent_assist"}
+               "_rtk_finish","_rtk_start_local","_rtk_tick","_rtk_agent_assist",
+               "_rtk_revoke_grant","_rtk_policy_snapshot","_rtk_grant_local","_rtk_activate_agent","_rtk_delete_mission","_rtk_save_mission"}
         nodes=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in names)
                or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
-                   t.id in {"_rtk_session","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
+                   t.id in {"_rtk_session","_rtk_activation_grant","_rtk_action_file","_rtk_stop_failed","_rtk_dispatch_deadline","_rtk_last_status","last_heartbeat"} for t in n.targets))]
         exec(compile(ast.Module(body=nodes,type_ignores=[]),"<PL RTK functions>","exec"),self.ns)
         self.ns["_rtk_window"]=PulseWindow(self.lock,self.ns["_rtk_write"],
                            lambda reason:self.ns["_rtk_finish"](reason,True),self.clock.monotonic,FakeTimer)
@@ -97,6 +99,65 @@ class Wiring(unittest.TestCase):
     def step(self,t):
         self.clock.t=t
         self.ns["_rtk_tick"]()
+    def test_agent_lifecycle_activate_pause_resume_delete(self):
+        cfg=config(self.clock.time())|{"allow_agent_activation":True}
+        (self.root/"rtk_mission_config.json").write_text(json.dumps(cfg))
+        old=self.tr.progress()["mission_id"]
+        self.assertEqual(self.ns["_rtk_save_mission"]({"tasks":[wp(0)]})["msg"],"error")
+        saved=self.ns["_rtk_save_mission"]({"expected_mission_id":old,"tasks":[wp(0,"p1"),wp(1,"p2")]})
+        self.assertEqual(saved["msg"],"mission_progress",saved)
+        self.assertEqual(self.ns["_rtk_save_mission"]({"expected_mission_id":saved["mission_id"],"tasks":[wp(3)]})["msg"],"error")
+        req={"mission_id":saved["mission_id"]}
+        self.assertEqual(self.ns["_rtk_activate_agent"](req,"not_started")["msg"],"error")
+        self.assertEqual(self.arduino.writes,[])
+        self.assertTrue(self.ns["_rtk_grant_local"](self.tr.progress())["available"])
+        started=self.ns["_rtk_activate_agent"](req,"not_started")
+        self.assertTrue(started["rtk_motion_authorized"],started)
+        self.assertFalse(self.ns["_rtk_status"]()["agent_activation"]["available"])
+        for t in (.1,.4,.7,.9,1.1):
+            self.step(t)
+        self.assertEqual(self.tr.progress()["done_count"],1)
+        self.step(1.2)
+        self.assertEqual(self.arduino.writes[-1],b"F\n")
+        self.assertEqual(self.ns["_rtk_delete_mission"]({**req,"confirm_delete":True})["msg"],"error")
+        self.ns["stop"]("operator_pause")
+        paused=self.tr.progress()
+        self.assertEqual(paused["mission_status"],"paused")
+        self.assertEqual(paused["current_index"],1)
+        self.assertEqual(self.ns["_rtk_activate_agent"](req,"paused")["msg"],"error")
+        self.ns["_rtk_grant_local"](paused)
+        self.clock.t=1.3
+        self.assertTrue(self.ns["_rtk_activate_agent"](req,"paused")["rtk_motion_authorized"])
+        self.assertEqual(self.tr.progress()["done_count"],1)
+        self.assertEqual(self.tr.progress()["current_index"],1)
+        self.ns["stop"]("operator_pause")
+        self.assertEqual(self.ns["_rtk_delete_mission"]({**req,"confirm_delete":False})["msg"],"error")
+        deleted=self.ns["_rtk_delete_mission"]({**req,"confirm_delete":True})
+        self.assertEqual(deleted["total_tasks"],0)
+        self.assertIsNone(deleted["mission_id"])
+        restarted=MissionTracker(self.root/"mission.json",self.root/"state.json")
+        self.assertEqual(restarted.progress()["tasks_spec"],[])
+        self.assertIn("error",restarted.start())
+        fresh=self.ns["_rtk_save_mission"]({"expected_mission_id":None,"tasks":[wp(2)]})
+        self.assertEqual(fresh["msg"],"mission_progress")
+        self.assertNotEqual(fresh["mission_id"],saved["mission_id"])
+        self.assertEqual(self.ns["_rtk_delete_mission"]({**req,"confirm_delete":True})["msg"],"error")
+
+    def test_grant_rejects_changed_config_and_stale_id(self):
+        cfg=config(self.clock.time())|{"allow_agent_activation":True}
+        cfgfile=self.root/"rtk_mission_config.json"
+        cfgfile.write_text(json.dumps(cfg))
+        saved=self.tr.create([wp(1)])
+        self.ns["_rtk_grant_local"](saved)
+        self.assertEqual(self.ns["_rtk_activate_agent"]({"mission_id":"old"},"not_started")["msg"],"error")
+        cfg["speed_mps"]=.1;cfgfile.write_text(json.dumps(cfg))
+        r=self.ns["_rtk_activate_agent"]({"mission_id":saved["mission_id"]},"not_started")
+        self.assertEqual(r["msg"],"error")
+        self.assertIn("commissioning changed",r["data"])
+        self.assertFalse(self.ns["_rtk_status"]()["agent_activation"]["available"])
+        self.assertEqual(self.tr.progress()["mission_status"],"not_started")
+        self.assertEqual(self.arduino.writes,[])
+
     def test_actual_pl_functions_commit_arrival(self):
         self.start(0)
         for t in (.1,.4,.7,.9,1.1):
